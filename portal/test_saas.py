@@ -684,6 +684,111 @@ class ScreeningIntegrationTests(TestCase):
             "HTTP_X_EDUCONNECT_SIGNATURE": signature,
         }
 
+    def test_admission_officer_applications_list_is_scoped_before_its_limit(self):
+        other = Institution.objects.create(
+            name="Other University", institution_code="OTHER", institution_type=Institution.Type.UNIVERSITY,
+            email="other@example.test", subdomain="other", status=Institution.Status.ACTIVE,
+        )
+        officer = User.all_objects.create_user(
+            "screen-admission-officer", password="safe-password-123",
+            role=User.Role.ADMISSION_OFFICER, institution=self.institution,
+        )
+        own_application = ScreeningApplication.objects.create(
+            institution=self.institution, external_application_id="OWN-APP-001",
+            first_name="OWN_TENANT_SENTINEL", last_name="Applicant", email="private-own@example.test",
+            programme="Own programme", status=ScreeningApplication.Status.RECEIVED,
+        )
+        # Ensure the 100-row page would contain only the newer foreign rows if
+        # the application queryset were sliced before being tenant-filtered.
+        ScreeningApplication.objects.filter(pk=own_application.pk).update(
+            created_at=timezone.now() - timedelta(days=1),
+        )
+        for index in range(105):
+            ScreeningApplication.objects.create(
+                institution=other, external_application_id=f"FOREIGN-APP-{index:03}",
+                first_name=f"FOREIGN_SENTINEL_{index:03}", last_name="Applicant",
+                email=f"private-foreign-{index:03}@example.test", programme="Other programme",
+                status=ScreeningApplication.Status.REJECTED,
+            )
+
+        self.client.force_login(officer)
+        response = self.client.get(
+            reverse("portal:role-module", kwargs={"module": "applications"}),
+            HTTP_HOST=f"screen.{settings.CORE_DOMAIN}",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "OWN-APP-001")
+        self.assertContains(response, "OWN_TENANT_SENTINEL")
+        self.assertContains(response, "Own programme")
+        self.assertNotContains(response, "FOREIGN_SENTINEL_")
+        self.assertNotContains(response, "FOREIGN-APP-")
+        self.assertNotContains(response, "private-own@example.test")
+
+    def test_admission_officer_applications_list_uses_authenticated_tenant_on_platform_host(self):
+        other = Institution.objects.create(
+            name="Other University", institution_code="OTHER", institution_type=Institution.Type.UNIVERSITY,
+            email="other@example.test", subdomain="other", status=Institution.Status.ACTIVE,
+        )
+        officer = User.all_objects.create_user(
+            "central-screen-admission-officer", password="safe-password-123",
+            role=User.Role.ADMISSION_OFFICER, institution=self.institution,
+        )
+        ScreeningApplication.objects.create(
+            institution=self.institution, external_application_id="CENTRAL-OWN-APP",
+            first_name="CENTRAL_OWN_SENTINEL", last_name="Applicant", programme="Own programme",
+        )
+        ScreeningApplication.objects.create(
+            institution=other, external_application_id="CENTRAL-FOREIGN-APP",
+            first_name="CENTRAL_FOREIGN_SENTINEL", last_name="Applicant", programme="Other programme",
+        )
+
+        self.client.force_login(officer)
+        response = self.client.get(
+            reverse("portal:role-module", kwargs={"module": "applications"}),
+            HTTP_HOST=settings.CORE_DOMAIN,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "CENTRAL-OWN-APP")
+        self.assertContains(response, "CENTRAL_OWN_SENTINEL")
+        self.assertNotContains(response, "CENTRAL-FOREIGN-APP")
+        self.assertNotContains(response, "CENTRAL_FOREIGN_SENTINEL")
+
+    def test_admission_officer_applications_fail_closed_without_request_tenant(self):
+        from .views import role_module
+
+        officer = User.all_objects.create_user(
+            "missing-context-admission-officer", password="safe-password-123",
+            role=User.Role.ADMISSION_OFFICER, institution=self.institution,
+        )
+        request = RequestFactory().get("/workspace/applications/")
+        request.user = officer
+        request.session = {}
+        request.institution = None
+
+        with self.assertRaises(Http404):
+            role_module(request, module="applications")
+
+    def test_admission_officer_applications_fail_closed_on_inconsistent_request_tenant(self):
+        from .views import role_module
+
+        other = Institution.objects.create(
+            name="Other University", institution_code="OTHER", institution_type=Institution.Type.UNIVERSITY,
+            email="other@example.test", subdomain="other", status=Institution.Status.ACTIVE,
+        )
+        officer = User.all_objects.create_user(
+            "mismatched-context-admission-officer", password="safe-password-123",
+            role=User.Role.ADMISSION_OFFICER, institution=self.institution,
+        )
+        request = RequestFactory().get("/workspace/applications/")
+        request.user = officer
+        request.session = {}
+        request.institution = other
+
+        with self.assertRaises(Http404):
+            role_module(request, module="applications")
+
     def test_ai_is_available_to_an_authorized_role_without_module_activation(self):
         user = User.all_objects.create_user("student", password="safe-password-123", role=User.Role.STUDENT, institution=self.institution)
         self.client.force_login(user)
