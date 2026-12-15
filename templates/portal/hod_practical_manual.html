@@ -9,7 +9,7 @@
     <form method="get" class="filter-form">
         <label for="course-search">Search course</label>
         <input id="course-search" class="input-field" type="search" name="search" value="{{ search }}" placeholder="Course code or title">
-        <button class="ghost-btn" type="submit">Search</button>
+        <button class="ghost-btn small" type="submit">Search</button>
         {% if search %}<a class="ghost-btn" href="{% url 'portal:hod-practical-manual' %}">Show paid courses</a>{% endif %}
     </form>
 </section>

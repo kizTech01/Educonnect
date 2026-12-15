@@ -34,7 +34,7 @@
         </div>
         <form method="get" class="stack-form">
             <label>Search students <input class="input-field" type="search" name="student_search" value="{{ student_search }}" placeholder="Name, username, or student ID"></label>
-            <button class="primary-btn" type="submit">Search</button>
+            <button class="primary-btn small" type="submit">Search</button>
         </form>
         <div class="table-wrap"><table><thead><tr><th>Name</th><th>Student ID</th><th>Level</th></tr></thead><tbody>{% for student in students %}<tr><td>{{ student.full_name }}</td><td>{{ student.id_number|default:student.username }}</td><td>{{ student.level|default:"—" }}</td></tr>{% empty %}<tr><td colspan="3">No students match this programme search.</td></tr>{% endfor %}</tbody></table></div>
     </div>
