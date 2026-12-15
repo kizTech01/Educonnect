@@ -13,6 +13,8 @@ from html.parser import HTMLParser
 
 from django.conf import settings
 
+from .models import AIDataEgressApproval
+
 
 class LogoLookupError(ValueError):
     """Raised when an official institution logo cannot be safely retrieved."""
@@ -22,11 +24,34 @@ class LogoProcessingError(ValueError):
     """Raised when an uploaded logo cannot be made presentation-ready."""
 
 
-def remove_logo_background(uploaded_logo):
+def _require_approved_openai_egress(institution, purpose, error_class):
+    if not getattr(settings, "OPENAI_API_KEY", ""):
+        raise error_class("OpenAI is not configured for this operation.")
+    if (
+        institution is None
+        or not getattr(institution, "pk", None)
+        or getattr(institution, "status", None) != "active"
+        or not getattr(settings, "OPENAI_BRANDING_ENABLED", False)
+        or purpose not in {
+            AIDataEgressApproval.Purpose.BRANDING_LOGO_PROCESSING,
+            AIDataEgressApproval.Purpose.BRANDING_LOGO_LOOKUP,
+        }
+    ):
+        raise error_class("External branding processing is disabled for this institution and purpose.")
+    grants = list(AIDataEgressApproval.all_objects.filter(
+        institution_id=institution.pk,
+        purpose=purpose,
+    ).select_related("approved_by")[:2])
+    if len(grants) != 1 or not grants[0].authorizes(institution.pk, purpose):
+        raise error_class("A current, purpose-specific institutional approval is required.")
+
+
+def remove_logo_background(uploaded_logo, *, institution):
     """Return an uploaded logo as a transparent PNG, prepared by GPT Image."""
     api_key = getattr(settings, "OPENAI_API_KEY", "")
-    if not api_key:
-        raise LogoProcessingError("Set OPENAI_API_KEY to remove a logo background automatically.")
+    _require_approved_openai_egress(
+        institution, AIDataEgressApproval.Purpose.BRANDING_LOGO_PROCESSING, LogoProcessingError,
+    )
 
     image_bytes = uploaded_logo.read()
     try:
@@ -138,13 +163,14 @@ class _LogoCandidateParser(HTMLParser):
                 self.candidates.append((2, attributes["content"]))
 
 
-def get_institution_logo(institution_name):
+def get_institution_logo(institution):
     """Find an official public logo and return ``(image_bytes, extension)``."""
     api_key = getattr(settings, "OPENAI_API_KEY", "")
-    if not api_key:
-        raise LogoLookupError("Set OPENAI_API_KEY to look up the official institution logo automatically.")
+    _require_approved_openai_egress(
+        institution, AIDataEgressApproval.Purpose.BRANDING_LOGO_LOOKUP, LogoLookupError,
+    )
 
-    website_url = _find_official_website(institution_name, api_key)
+    website_url = _find_official_website(institution, api_key)
     for candidate_url in _homepage_logo_candidates(website_url):
         image = _download_image(candidate_url)
         if image:
@@ -152,9 +178,12 @@ def get_institution_logo(institution_name):
     raise LogoLookupError("No official logo image was found on the institution's public website.")
 
 
-def _find_official_website(institution_name, api_key):
+def _find_official_website(institution, api_key):
+    _require_approved_openai_egress(
+        institution, AIDataEgressApproval.Purpose.BRANDING_LOGO_LOOKUP, LogoLookupError,
+    )
     prompt = (
-        f"Find the official public website for the university or institution named {institution_name!r}. "
+        f"Find the official public website for the university or institution named {institution.name!r}. "
         "Use web search. Return only the verified official homepage URL, beginning with https://. "
         "Return an empty response if it cannot be verified. Do not use social media, directories, "
         "Wikipedia, or third-party listing sites."

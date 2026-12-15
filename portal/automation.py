@@ -1,10 +1,9 @@
-"""Document automation for department setup.
+"""Local-first document automation for department setup.
 
-When an OPENAI_API_KEY is configured, the uploaded text is sent to the Responses
-API for structured extraction.  The local parser remains available so imports
-from CSV, TXT and DOCX keep working without a third-party AI account.
+External catalogue extraction is disabled by default and requires explicit
+privacy approval plus provider configuration. Student, result, financial,
+admissions and staff-identity documents are always processed locally.
 """
-import base64
 import csv
 import hashlib
 import json
@@ -18,11 +17,11 @@ from io import BytesIO, StringIO
 from xml.etree import ElementTree
 
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Max, Q
 from django.utils import timezone
 
-from .models import AcademicSession, AuditLog, Course, CourseAllocationUpload, CourseResult, Curriculum, CurriculumCourse, Department, LecturerCourseRegistration, Programme, RoleAssignment, StudentCourseRegistration, User, curriculum_for_department, curriculum_for_programme
+from .models import AIDataEgressApproval, AcademicSession, AuditLog, Course, CourseAllocationUpload, CourseResult, Curriculum, CurriculumCourse, Department, LecturerCourseRegistration, Programme, RoleAssignment, StudentCourseRegistration, User, curriculum_for_department, curriculum_for_programme
 from .services import issue_account_activation, provisioned_password_for, send_account_activation_email
 
 
@@ -115,23 +114,166 @@ def _xlsx_text(data):
         return "\n".join(lines)
 
 
-def _ai_extract(text, task):
+_DOCUMENT_EGRESS_PURPOSES = {
+    AIDataEgressApproval.Purpose.COURSE_CATALOGUE,
+    AIDataEgressApproval.Purpose.PROGRAMME_CATALOGUE,
+}
+_RESTRICTED_CONTENT_RE = re.compile(
+    r"\b(?:student|matric(?:ulation)?|applicant|application|admission|staff|employee|lecturer|guardian|"
+    r"parent|payment|financial|bank|tuition|fee(?:s)?|balance|mark(?:s)?|score(?:s)?|"
+    r"result(?:s)?|attendance|email|e-mail|phone|telephone|address|date of birth|dob|"
+    r"passport|national id|account number|salary|next of kin)\b",
+    re.IGNORECASE,
+)
+_EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)
+_PHONE_RE = re.compile(r"(?<!\w)(?:\+?\d[\d ()-]{7,}\d)(?!\w)")
+_COURSE_CATALOGUE_HEADER_RE = re.compile(r"\b(?:course\s*(?:code|title|outline|catalogue|catalog))\b", re.I)
+_PROGRAMME_CATALOGUE_HEADER_RE = re.compile(
+    r"\b(?:programme|program)[ _-]*(?:code|name|title)\b", re.I,
+)
+
+
+def _ai_document_egress_approved(institution, purpose):
+    """Check the operational kill switch and exactly one current tenant grant."""
+    if (
+        institution is None
+        or not getattr(institution, "pk", None)
+        or getattr(institution, "status", None) != "active"
+        or purpose not in _DOCUMENT_EGRESS_PURPOSES
+        or not getattr(settings, "OPENAI_API_KEY", "")
+        or not bool(getattr(settings, "OPENAI_DOCUMENT_EXTRACTION_ENABLED", False))
+    ):
+        return False
+    grants = list(AIDataEgressApproval.all_objects.filter(
+        institution_id=institution.pk,
+        purpose=purpose,
+    ).select_related("approved_by")[:2])
+    return len(grants) == 1 and grants[0].authorizes(institution.pk, purpose)
+
+
+def _minimized_catalogue_payload(text, purpose):
+    """Classify actual extracted content and retain only catalogue fields.
+
+    Upload names and form categories are deliberately ignored. Unknown formats,
+    probable restricted content, oversized inputs, and documents without a
+    recognizable catalogue structure are ineligible for external processing.
+    """
+    if not isinstance(text, str) or not text.strip() or len(text) > 200_000:
+        return None
+    normalized = unicodedata.normalize("NFKC", text)
+    classifier_text = re.sub(r"[_-]+", " ", normalized)
+    if (
+        _RESTRICTED_CONTENT_RE.search(classifier_text)
+        or _EMAIL_RE.search(classifier_text)
+        or _PHONE_RE.search(classifier_text)
+    ):
+        return None
+
+    if purpose == AIDataEgressApproval.Purpose.COURSE_CATALOGUE:
+        if not _COURSE_CATALOGUE_HEADER_RE.search(normalized):
+            return None
+        records = _outline_course_records(normalized) or _generic_course_records(normalized)
+        safe_records = []
+        for record in records:
+            code = re.sub(r"[^A-Z0-9]", "", str(record.get("code", "")).upper())
+            title = str(record.get("title", "")).strip()
+            if not code or not title or _RESTRICTED_CONTENT_RE.search(title) or _EMAIL_RE.search(title):
+                return None
+            safe_records.append({
+                "code": code[:16],
+                "title": title[:160],
+                "level": str(record.get("level", ""))[:8],
+                "semester": str(record.get("semester", ""))[:16],
+                "credit_units": str(record.get("credit_units", ""))[:8],
+                "requirement": str(record.get("requirement", ""))[:24],
+            })
+        if not safe_records:
+            return None
+        return {"document_type": "course_catalogue", "records": safe_records[:500]}
+
+    if purpose == AIDataEgressApproval.Purpose.PROGRAMME_CATALOGUE:
+        if not _PROGRAMME_CATALOGUE_HEADER_RE.search(normalized):
+            return None
+        rows = _rows(normalized)
+        safe_records = []
+        for row in rows:
+            code = _field(row, "programme_code", "program_code", "code")
+            name = _field(row, "programme_name", "program_name", "programme", "program", "name")
+            if not code and not name:
+                continue
+            if not code or not name or _RESTRICTED_CONTENT_RE.search(f"{code} {name}") or _EMAIL_RE.search(f"{code} {name}"):
+                return None
+            safe_records.append({
+                "programme_code": code[:30],
+                "programme_name": name[:180],
+                "award": _field(row, "award", "degree", "qualification")[:80],
+                "duration_years": _field(row, "duration_years", "duration", "years")[:8],
+            })
+        if not safe_records:
+            return None
+        return {"document_type": "programme_catalogue", "records": safe_records[:250]}
+
+    return None
+
+
+def _ai_extract(text, task, *, institution=None, purpose=None):
+    """Extract only from inspected, minimized catalogue fields; otherwise stay local."""
+    safe_payload = _minimized_catalogue_payload(text, purpose)
     key = getattr(settings, "OPENAI_API_KEY", "")
-    if not key:
+    if not safe_payload or not key or not _ai_document_egress_approved(institution, purpose):
+        return None
+    return _openai_extract(safe_payload, task, institution=institution, purpose=purpose)
+
+
+def _openai_extract(safe_payload, task, *, institution, purpose):
+    """Send a structured allowlist only, after repeating the purpose grant check."""
+    expected_type = {
+        AIDataEgressApproval.Purpose.COURSE_CATALOGUE: "course_catalogue",
+        AIDataEgressApproval.Purpose.PROGRAMME_CATALOGUE: "programme_catalogue",
+    }.get(purpose)
+    if (
+        not isinstance(safe_payload, dict)
+        or expected_type is None
+        or safe_payload.get("document_type") != expected_type
+        or not isinstance(safe_payload.get("records"), list)
+    ):
+        return None
+    allowed_fields = {
+        "course_catalogue": {"code", "title", "level", "semester", "credit_units", "requirement"},
+        "programme_catalogue": {"programme_code", "programme_name", "award", "duration_years"},
+    }[expected_type]
+    records = safe_payload["records"]
+    if not records or len(records) > 500:
+        return None
+    for record in records:
+        if not isinstance(record, dict) or set(record) != allowed_fields:
+            return None
+        values = [str(value) for value in record.values()]
+        serialized_fields = " ".join(values)
+        field_classifier_text = re.sub(r"[_-]+", " ", serialized_fields)
+        if (
+            _RESTRICTED_CONTENT_RE.search(field_classifier_text)
+            or _EMAIL_RE.search(field_classifier_text)
+            or _PHONE_RE.search(field_classifier_text)
+            or any(len(value) > 200 for value in values)
+        ):
+            return None
+    if len(json.dumps(safe_payload, ensure_ascii=False).encode("utf-8")) > 100_000:
+        return None
+    key = getattr(settings, "OPENAI_API_KEY", "")
+    if not key or not _ai_document_egress_approved(institution, purpose):
         return None
     prompt = (
-        f'Extract {task} from this university document. Return a JSON object with an "items" array of objects. '
-        "Never invent information; use empty strings for unknown values.\n\n" + text[:60000]
+        f'Normalize {task} from the inspected catalogue fields below. Return a JSON object with an "items" array. '
+        "Do not add records or invent values; retain only fields represented in the input.\n\n"
+        + json.dumps(safe_payload, ensure_ascii=False)
     )
     body = json.dumps({
         "model": getattr(settings, "OPENAI_AUTOMATION_MODEL", "gpt-4.1-mini"),
         "input": prompt,
         "text": {"format": {"type": "json_object"}},
+        "store": False,
     }).encode()
-    return _openai_extract(body, key)
-
-
-def _openai_extract(body, key):
     request = urllib.request.Request(
         "https://api.openai.com/v1/responses", data=body,
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, method="POST",
@@ -148,37 +290,19 @@ def _openai_extract(body, key):
                 if content.get("type") == "output_text"
             )
         parsed = json.loads(output)
-        items = parsed.get("items", parsed if isinstance(parsed, list) else [])
+        items = parsed.get("output", parsed.get("items", parsed if isinstance(parsed, list) else []))
         return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
     except Exception:
         return None
 
 
-def _ai_extract_image(uploaded_file, task):
-    """Use the configured vision model for scanned departmental documents."""
-    key = getattr(settings, "OPENAI_API_KEY", "")
-    if not key:
-        return None
-    uploaded_file.open("rb")
-    data = uploaded_file.read()
-    # Keep the upload open and rewound: callers may persist it after vision
-    # analysis (as the AI automation workflow does).
-    uploaded_file.seek(0)
-    suffix = os.path.splitext(uploaded_file.name)[1].lower()
-    media_type = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}[suffix]
-    prompt = (
-        f'Extract {task} from this scanned university document. Return a JSON object with an "items" array of objects. '
-        "Never invent information; use empty strings for unknown values."
-    )
-    body = json.dumps({
-        "model": getattr(settings, "OPENAI_AUTOMATION_MODEL", "gpt-4.1-mini"),
-        "input": [{"role": "user", "content": [
-            {"type": "input_text", "text": prompt},
-            {"type": "input_image", "image_url": f"data:{media_type};base64,{base64.b64encode(data).decode()}"},
-        ]}],
-        "text": {"format": {"type": "json_object"}},
-    }).encode()
-    return _openai_extract(body, key)
+def _ai_extract_image(uploaded_file, task, *, institution=None, purpose=None):
+    """Scans cannot be classified locally, so do not send image bytes externally."""
+    try:
+        uploaded_file.seek(0)
+    except (AttributeError, OSError):
+        pass
+    return None
 
 
 def _outline_title_and_units(value):
@@ -330,31 +454,19 @@ def _generic_course_records(text):
 
 
 def course_records(text):
-    ai = _ai_extract(text, "courses with code, title, level, semester, credit_units, and requirement (compulsory or elective)")
-    local_records = _outline_course_records(text) or _generic_course_records(text)
-    records_by_code = {
-        re.sub(r"[^A-Z0-9]", "", str(record.get("code", "")).upper()): record
-        for record in local_records
-        if record.get("code")
-    }
-    for record in ai or []:
-        code = re.sub(r"[^A-Z0-9]", "", str(_course_record_value(record, "code", "course_code")).upper())
-        if code:
-            records_by_code.setdefault(code, record)
-    return list(records_by_code.values())
+    """Parse catalogue rows locally; uploads do not call an external provider."""
+    return _outline_course_records(text) or _generic_course_records(text)
 
 
 def handbook_course_records(handbook):
-    """Extract handbook courses, including scanned handbooks through vision AI."""
+    """Extract local handbook text; scanned pages require human/OCR processing."""
     task = "courses with code, title, level, semester, credit_units, and requirement (compulsory or elective)"
     suffix = os.path.splitext(handbook.file.name)[1].lower()
     if suffix in IMAGE_SUFFIXES:
-        records = _ai_extract_image(handbook.file, task)
-        if records is None:
-            raise ValueError(
-                "Scanned handbook extraction requires a working OPENAI_API_KEY and a supported image file."
-            )
-        return records
+        raise ValueError(
+            "Scanned handbook pages cannot be inspected locally for personal information. "
+            "Use a text-based handbook or process the scan locally before importing."
+        )
     return course_records(extract_text(handbook.file))
 
 
@@ -563,10 +675,11 @@ def _course_allocation_records(text):
 def _records_from_upload(upload, task):
     suffix = os.path.splitext(upload.file.name)[1].lower()
     if suffix in IMAGE_SUFFIXES:
-        records = _ai_extract_image(upload.file, task)
-        if records is None and "lecturers with" in task:
-            raise ValueError("Scanned lecturer lists need a working OPENAI_API_KEY for automatic extraction.")
-        return records or []
+        if "lecturers with" in task:
+            raise ValueError(
+                "Scanned staff documents cannot be inspected locally. Upload a text-based roster or CSV instead."
+            )
+        return []
     text = extract_text(upload.file)
     local_rows = _rows(text)
     if "lecturers with" in task:
@@ -577,11 +690,11 @@ def _records_from_upload(upload, task):
         ]
     else:
         usable_rows = _course_allocation_records(text)
-    # Let AI read every supported text document when it is configured, including
-    # ordinary CSV, Word and spreadsheet uploads.  Structured source rows remain
-    # authoritative and are merged in so a partial AI response cannot omit a
-    # lecturer or a course allocation from an otherwise valid source document.
-    ai_rows = _ai_extract(text, task) or []
+    # Staff identities and course allocations stay local. These uploads can
+    # contain identifiers and personal contact details, so they are never sent
+    # through the catalogue-only external extraction gate.
+    # Lecturer identities and allocations are Restricted and remain local.
+    ai_rows = []
     if "lecturers with" in task:
         usable_ai_rows = [
             row for row in ai_rows
@@ -610,18 +723,15 @@ def _records_from_upload(upload, task):
 
 
 def _programme_records(uploaded_file):
-    """Extract programme rows without allowing an AI response to choose a department."""
+    """Parse programme rows locally; uploads do not call an external provider."""
     suffix = os.path.splitext(uploaded_file.name)[1].lower()
-    task = "programmes with programme_code, programme_name, award, duration_years, and is_active"
     if suffix in IMAGE_SUFFIXES:
-        return _ai_extract_image(uploaded_file, task) or []
+        raise ValueError(
+            "Scanned programme catalogues cannot be inspected locally for personal information. "
+            "Use a text-based catalogue or process the scan locally before importing."
+        )
 
     text = extract_text(uploaded_file)
-    # Prefer structured AI extraction when configured. Creation below still
-    # validates every row and binds it to the Institution Admin's selection.
-    ai_records = _ai_extract(text, task)
-    if ai_records:
-        return ai_records
     return _rows(text)
 
 
@@ -850,7 +960,7 @@ def import_department_lecturers(upload):
             if not rows:
                 raise ValueError(
                     "No lecturer rows could be extracted. Upload a roster with Lecturer ID and Lecturer Name columns. "
-                    "Scanned images need a working OPENAI_API_KEY."
+                    "Scanned files containing staff data must use the manual workflow."
                 )
             raise ValueError(
                 "No lecturer account was created. Check that every row includes a Lecturer ID and Lecturer Name, "
@@ -1007,39 +1117,108 @@ def import_course_results(uploaded_file, *, course, session, semester, lecturer,
     identify registered students and their marks, never redirect records to a
     different department or course.
     """
+    if (
+        institution is None
+        or course.institution_id != institution.pk
+        or course.department.institution_id != institution.pk
+        or session.institution_id != institution.pk
+        or lecturer.institution_id != institution.pk
+    ):
+        raise ValueError("Course, session, lecturer, and institution must belong to the same tenant.")
+
     text = extract_text(uploaded_file)
-    rows = _ai_extract(text, "student result rows with student_id, CA, test, other assessment, exam and total score") or _rows(text)
+    # Identifiers and marks are restricted education records. Keep this import
+    # entirely local and fail visibly when the local parser cannot read rows.
+    rows = _rows(text)
     if not rows:
         raise ValueError("No result rows were found in the uploaded file.")
     created = updated = skipped = protected = 0
     with transaction.atomic():
+        # A stable course row serializes imports for that course on databases
+        # with row locking (PostgreSQL/MySQL). The unique result constraint and
+        # insert-race recovery below protect databases where row locks are not
+        # available or when callers race across separate workers.
+        locked_course = Course.all_objects.select_for_update().filter(
+            pk=course.pk,
+            institution_id=institution.pk,
+            department__institution_id=institution.pk,
+        ).first()
+        if locked_course is None:
+            raise ValueError("The selected course is unavailable in this institution.")
+        course = locked_course
         for row in rows:
             student_id = _field(row, "student_id", "matric_no", "matric_number", "id_number", "student number", "id")
             if not student_id:
                 skipped += 1
                 continue
-            student = User.objects.filter(
-                role=User.Role.STUDENT, department=course.department,
+            student = User.all_objects.filter(
+                institution_id=institution.pk,
+                role=User.Role.STUDENT,
+                department_id=course.department_id,
+                department__institution_id=institution.pk,
             ).filter(Q(id_number__iexact=student_id) | Q(username__iexact=student_id)).first()
-            if not student or not StudentCourseRegistration.objects.filter(student=student, course=course, session=session).exists():
+            if not student or not StudentCourseRegistration.all_objects.filter(
+                institution_id=institution.pk,
+                student_id=student.pk,
+                student__institution_id=institution.pk,
+                course_id=course.pk,
+                course__institution_id=institution.pk,
+                course__department__institution_id=institution.pk,
+                session_id=session.pk,
+                session__institution_id=institution.pk,
+            ).exists():
                 skipped += 1
                 continue
             def mark(*names):
                 value = _field(row, *names).replace("%", "").strip()
+                if not value:
+                    return None
                 try:
-                    return Decimal(value) if value else Decimal("0.00")
+                    parsed = Decimal(value)
                 except InvalidOperation:
-                    return Decimal("0.00")
+                    return None
+                return parsed if Decimal("0") <= parsed <= Decimal("100") else None
+
+            raw_total = _field(row, "score", "total", "total score").replace("%", "").strip()
             ca = mark("ca", "continuous assessment")
             test = mark("test", "tests")
             other = mark("other", "assignment", "practical", "other assessment")
             exam = mark("exam", "exam score", "examination")
             total = mark("score", "total", "total score")
-            total = total if total else ca + test + other + exam
+            if raw_total:
+                if total is None:
+                    skipped += 1
+                    continue
+            else:
+                component_values = (ca, test, other, exam)
+                component_texts = (
+                    _field(row, "ca", "continuous assessment"),
+                    _field(row, "test", "tests"),
+                    _field(row, "other", "assignment", "practical", "other assessment"),
+                    _field(row, "exam", "exam score", "examination"),
+                )
+                if not any(component_texts) or any(text and value is None for text, value in zip(component_texts, component_values)):
+                    skipped += 1
+                    continue
+                total = sum((value or Decimal("0.00") for value in component_values), Decimal("0.00"))
+            ca = ca if ca is not None else Decimal("0.00")
+            test = test if test is not None else Decimal("0.00")
+            other = other if other is not None else Decimal("0.00")
+            exam = exam if exam is not None else Decimal("0.00")
             if not Decimal("0") <= total <= Decimal("100"):
                 skipped += 1
                 continue
-            existing = CourseResult.objects.filter(student=student, course=course, session=session, semester=semester).first()
+            result_scope = CourseResult.all_objects.filter(
+                institution_id=institution.pk,
+                student_id=student.pk,
+                student__institution_id=institution.pk,
+                course_id=course.pk,
+                course__institution_id=institution.pk,
+                session_id=session.pk,
+                session__institution_id=institution.pk,
+                semester=semester,
+            )
+            existing = result_scope.select_for_update().first()
             if existing and existing.status not in {CourseResult.Status.DRAFT, CourseResult.Status.RETURNED}:
                 protected += 1
                 continue
@@ -1051,7 +1230,29 @@ def import_course_results(uploaded_file, *, course, session, semester, lecturer,
             result.assessment_breakdown = {}
             result.status = CourseResult.Status.DRAFT
             result.submitted_by = lecturer
-            result.save()
+            if existing:
+                result.save()
+            else:
+                try:
+                    # Isolate the insert's uniqueness race in a savepoint so
+                    # the batch transaction remains usable for a safe retry.
+                    with transaction.atomic():
+                        result.save(force_insert=True)
+                except IntegrityError:
+                    result = result_scope.select_for_update().first()
+                    if result is None:
+                        raise
+                    if result.status not in {CourseResult.Status.DRAFT, CourseResult.Status.RETURNED}:
+                        protected += 1
+                        continue
+                    result.ca_score, result.test_score = ca, test
+                    result.other_assessment_score, result.exam_score, result.score = other, exam, total
+                    result.assessment_breakdown = {}
+                    result.status = CourseResult.Status.DRAFT
+                    result.submitted_by = lecturer
+                    result.save()
+                    updated += 1
+                    continue
             if existing:
                 updated += 1
             else:

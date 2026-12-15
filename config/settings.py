@@ -336,12 +336,19 @@ VAPID_CLAIMS_EMAIL = os.getenv("VAPID_CLAIMS_EMAIL", "").strip()
 # endpoint fails closed when it is not configured.
 EDUCONNECT_CRON_SECRET = os.getenv("EDUCONNECT_CRON_SECRET", "").strip()
 
-# Optional OpenAI-powered structured extraction for handbook and departmental
-# import files. The portal keeps a local parser as a fallback when this is blank.
+# These independent feature switches are operational kill switches, not privacy
+# approval. Each external purpose also requires a current, tenant-specific
+# AIDataEgressApproval record. Both features remain disabled by default.
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_AUTOMATION_MODEL = os.getenv("OPENAI_AUTOMATION_MODEL", "gpt-4.1-mini").strip()
 OPENAI_LOGO_LOOKUP_MODEL = os.getenv("OPENAI_LOGO_LOOKUP_MODEL", "gpt-5").strip()
 OPENAI_LOGO_PROCESSING_MODEL = os.getenv("OPENAI_LOGO_PROCESSING_MODEL", "gpt-image-2").strip()
+OPENAI_DOCUMENT_EXTRACTION_ENABLED = os.getenv(
+    "OPENAI_DOCUMENT_EXTRACTION_ENABLED", "false"
+).strip().lower() == "true"
+OPENAI_BRANDING_ENABLED = os.getenv(
+    "OPENAI_BRANDING_ENABLED", "false"
+).strip().lower() == "true"
 
 
 # Optional bootstrap administrator

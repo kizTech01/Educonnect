@@ -247,8 +247,13 @@ class InstitutionalRBACTests(TestCase):
             department=self.department,
         )
 
-        lecturer_answer = _ai_answer(self.hod, User.Role.LECTURER, "How many students are there?")
-        hod_answer = _ai_answer(self.hod, User.Role.HOD, "How many students are there?")
+        lecturer_answer = _ai_answer(
+            self.hod, User.Role.LECTURER, "How many students are there?", institution=self.institution,
+        )
+        hod_answer = _ai_answer(
+            self.hod, User.Role.HOD, "How many students are there?", institution=self.institution,
+            department_id=self.department.pk,
+        )
 
         self.assertIn("assigned courses", lecturer_answer)
         self.assertIn("1 student", hod_answer)
@@ -403,26 +408,25 @@ class DepartmentAutomationTests(TestCase):
         self.assertFalse(handbook_form.is_valid())
         self.assertIn("Use a CSV", lecturer_form.errors["file"][0])
 
-    def test_ai_lecturer_extraction_creates_departmental_accounts(self):
+    def test_restricted_lecturer_roster_import_uses_local_parser_without_external_ai(self):
         lecturer_upload = DepartmentLecturerUpload.objects.create(
             department=self.department,
             file=SimpleUploadedFile(
-                "lecturers.txt", b"Unstructured departmental staff document",
-                content_type="text/plain",
+                "lecturers.csv",
+                b"lecturer_id,full_name,email,phone_number\n"
+                b"LEC-CS-SECURE-001,Ada Lovelace,ada@example.test,08030000001\n",
+                content_type="text/csv",
             ),
         )
 
-        with patch("portal.automation._ai_extract", return_value=[
-            {
-                "lecturer_id": "LEC/CS+AI!#?$%&*()_[]{}=001-LONG-1234567890",
-                "full_name": "Ada Lovelace",
-                "email": "ada@example.test",
-                "phone_number": "08030000001",
-            },
-        ]):
+        with override_settings(
+            OPENAI_API_KEY="synthetic-test-key",
+            OPENAI_DOCUMENT_EXTRACTION_ENABLED=True,
+        ), patch("portal.automation.urllib.request.urlopen") as external_call:
             self.assertIn("1 accounts created", import_department_lecturers(lecturer_upload))
+        external_call.assert_not_called()
 
-        lecturer = User.objects.get(username="LEC/CS+AI!#?$%&*()_[]{}=001-LONG-1234567890")
+        lecturer = User.objects.get(username="LEC-CS-SECURE-001")
         self.assertEqual(lecturer.role, User.Role.LECTURER)
         self.assertEqual(lecturer.id_number, lecturer.username)
         self.assertEqual(lecturer.department, self.department)
@@ -473,7 +477,7 @@ class DepartmentAutomationTests(TestCase):
         self.course.refresh_from_db()
         self.assertIsNone(self.course.lecturer)
 
-    def test_scanned_allocation_uses_vision_records(self):
+    def test_scanned_allocation_stays_local_and_requires_manual_text_import(self):
         lecturer = User.objects.create_user(
             username="LEC-CS-001",
             password="password",
@@ -487,15 +491,18 @@ class DepartmentAutomationTests(TestCase):
             file=SimpleUploadedFile("allocation.jpg", b"image-bytes", content_type="image/jpeg"),
         )
 
-        with patch("portal.automation._ai_extract_image", return_value=[
-            {"lecturer_id": "LEC-CS-001", "course_code": "CSC508"},
-        ]):
-            self.assertIn("1 allocations assigned", import_course_allocations(allocation_upload))
+        with override_settings(
+            OPENAI_API_KEY="synthetic-test-key",
+            OPENAI_DOCUMENT_EXTRACTION_ENABLED=True,
+        ), patch("portal.automation.urllib.request.urlopen") as external_call:
+            with self.assertRaisesMessage(ValueError, "No course allocations were found"):
+                import_course_allocations(allocation_upload)
+        external_call.assert_not_called()
 
         self.course.refresh_from_db()
-        self.assertEqual(self.course.lecturer, lecturer)
+        self.assertIsNone(self.course.lecturer)
 
-    def test_scanned_handbook_uses_vision_records_and_normalises_credit_units(self):
+    def test_scanned_handbook_stays_local_and_requires_inspectable_text(self):
         session = AcademicSession.objects.filter(
             institution=self.department.institution, is_current=True,
         ).first()
@@ -515,23 +522,13 @@ class DepartmentAutomationTests(TestCase):
 
         from .automation import import_handbook_courses
 
-        with patch("portal.automation._ai_extract_image", return_value=[
-            {
-                "code": "CSC320",
-                "title": "Artificial Intelligence",
-                "level": "300",
-                "semester": "second",
-                "credit_units": "3 units",
-                "requirement": "compulsory",
-            },
-        ]):
-            self.assertIn("1 catalogue courses created", import_handbook_courses(handbook))
+        with patch("portal.automation.urllib.request.urlopen") as external_call:
+            with self.assertRaisesMessage(ValueError, "cannot be inspected locally"):
+                import_handbook_courses(handbook)
+        external_call.assert_not_called()
+        self.assertFalse(Course.objects.filter(department=self.department, code="CSC320").exists())
 
-        course = Course.objects.get(department=self.department, code="CSC320")
-        self.assertEqual(course.credit_units, 3)
-        self.assertTrue(CurriculumCourse.objects.filter(course=course).exists())
-
-    def test_handbook_automation_accepts_standard_ai_course_field_names(self):
+    def test_handbook_automation_imports_inspectable_text_locally(self):
         session = AcademicSession.objects.filter(
             institution=self.department.institution, is_current=True,
         ).first()
@@ -544,28 +541,22 @@ class DepartmentAutomationTests(TestCase):
         handbook = Handbook.objects.create(
             institution=self.department.institution,
             department=self.department,
-            title="AI Extracted Handbook",
+            title="Text Handbook",
             academic_session=session.name,
-            file=SimpleUploadedFile("handbook.png", b"image-bytes", content_type="image/png"),
+            file=SimpleUploadedFile(
+                "handbook.txt", b"AIC330 Data Structures 300 3 units",
+                content_type="text/plain",
+            ),
         )
 
         from .automation import import_handbook_courses
 
-        with patch("portal.automation._ai_extract_image", return_value=[
-            {
-                "course_code": "CSC330",
-                "course_title": "Data Structures",
-                "level": "300",
-                "semester": "first",
-                "credit_units": "3",
-                "requirement": "compulsory",
-            },
-        ]):
-            self.assertIn("1 catalogue courses created", import_handbook_courses(handbook))
+        self.assertIn("1 catalogue courses created", import_handbook_courses(handbook))
 
-        self.assertTrue(Course.objects.filter(department=self.department, code="CSC330").exists())
+        course = Course.objects.get(department=self.department, code="AIC330")
+        self.assertEqual(course.credit_units, 3)
 
-    def test_handbook_automation_rejects_an_image_without_course_records(self):
+    def test_handbook_automation_rejects_an_uninspectable_image(self):
         session = AcademicSession.objects.filter(
             institution=self.department.institution, is_current=True,
         ).first()
@@ -585,20 +576,22 @@ class DepartmentAutomationTests(TestCase):
 
         from .automation import import_handbook_courses
 
-        with patch("portal.automation._ai_extract_image", return_value=[]):
-            with self.assertRaisesMessage(ValueError, "No valid course records"):
+        with patch("portal.automation.urllib.request.urlopen") as external_call:
+            with self.assertRaisesMessage(ValueError, "cannot be inspected locally"):
                 import_handbook_courses(handbook)
+        external_call.assert_not_called()
 
         self.assertFalse(Course.objects.filter(department=self.department, code="CSC320").exists())
 
-    def test_programme_import_uses_ai_records_and_keeps_the_selected_department(self):
-        with patch("portal.automation._ai_extract", return_value=[
-            {"programme_code": "BSC-CS", "programme_name": "Computer Science", "award": "BSc", "duration_years": "4"},
-        ]):
-            summary = import_programmes(
-                SimpleUploadedFile("programmes.csv", b"programme catalogue", content_type="text/csv"),
-                self.department,
-            )
+    def test_programme_import_uses_inspected_local_rows_and_selected_department(self):
+        summary = import_programmes(
+            SimpleUploadedFile(
+                "programmes.csv",
+                b"programme_code,programme_name,award,duration_years\nBSC-CS,Computer Science,BSc,4\n",
+                content_type="text/csv",
+            ),
+            self.department,
+        )
 
         programme = Programme.objects.get(code="BSC-CS")
         self.assertIn("1 created", summary)

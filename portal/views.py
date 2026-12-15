@@ -40,6 +40,13 @@ from django.views.decorators.csrf import ensure_csrf_cookie
 from pypdf import PdfReader
 
 from .departmental_document_diagnostics import log_departmental_document_diagnostic
+from .ai_assistant import (
+    AI_ROLE_EXAMPLES,
+    ai_answer as _ai_answer,
+    assistant_departments,
+    assistant_roles,
+    resolve_assistant_role,
+)
 
 
 UPLOAD_LOGGER = logging.getLogger("portal.uploads")
@@ -3055,154 +3062,52 @@ def screening_portal(request):
     return redirect(url_template.format(subdomain=institution.subdomain, base_domain=settings.PLATFORM_BASE_DOMAIN, institution_code=institution.institution_code))
 
 
-AI_ROLE_EXAMPLES = {
-    User.Role.ADMIN: ("How many students are in this institution?", "Which departments are configured?"),
-    User.Role.MIS: ("How many student records need a department?", "How many student records are active?"),
-    User.Role.BURSARY: ("How many payments are pending?", "What is the paid total?"),
-    User.Role.ADMISSION_OFFICER: ("How many applications are pending?", "How many applicants have been admitted?"),
-    User.Role.ACADEMIC_PLANNING: ("Which academic session is current?", "How many courses are in the catalogue?"),
-    User.Role.HOD: ("How many students are in my department?", "Which lecturers are in my department?"),
-    User.Role.EXAM_OFFICER: ("How many students have registrations in my department?", "How many department courses are available?"),
-    User.Role.LECTURER: ("What are my assigned courses?", "How many materials have I uploaded?"),
-    User.Role.SENATE_MEMBER: ("How many departments does this institution have?", "Which academic session is current?"),
-    User.Role.STUDENT: ("What are my registered courses?", "What is my department?"),
-    User.Role.PARENT_GUARDIAN: ("Which students are linked to me?", "Can I view linked-student finance information?"),
-}
-
-
-def _role_department(user, role):
-    """Return only the department assigned to an active departmental role."""
-    if role == User.Role.HOD:
-        department = Department.objects.filter(head_of_department=user, pk=user.department_id).first()
-        if department:
-            return department
-    assignment = RoleAssignment.objects.filter(
-        user=user, role=role, is_active=True, department__isnull=False,
-    ).select_related("department").first()
-    return assignment.department if assignment else user.department
-
-
-def _ai_answer(user, role, question):
-    """Use an explicit role allow-list; never use the union of user roles."""
-    question = question.casefold()
-    institution_id = user.institution_id
-    if not institution_id:
-        return "Your account is not attached to an institution, so no institutional information is available."
-
-    students = User.all_objects.filter(institution_id=institution_id, role=User.Role.STUDENT)
-    courses = Course.objects.filter(institution_id=institution_id)
-    faculties = Faculty.objects.filter(institution_id=institution_id)
-    departments = Department.objects.filter(institution_id=institution_id)
-
-    if role == User.Role.STUDENT:
-        if "course" in question:
-            names = ", ".join(StudentCourseRegistration.objects.filter(
-                student=user, is_active=True,
-            ).select_related("course").values_list("course__code", flat=True)[:12])
-            return f"Your registered courses are: {names or 'none yet'}."
-        if "department" in question:
-            return f"Your department is {user.department.name if user.department else 'not assigned yet'}."
-        return "I can help with your own courses, payments, timetable, documents, and course registration."
-
-    if role == User.Role.LECTURER:
-        assignments = LecturerCourseRegistration.objects.filter(
-            lecturer=user, is_active=True,
-        ).select_related("course")
-        if "material" in question:
-            return f"You have uploaded {CourseMaterial.objects.filter(lecturer=user).count()} course material(s)."
-        if "student" in question:
-            return f"{StudentCourseRegistration.objects.filter(course_id__in=assignments.values('course_id'), is_active=True).values('student_id').distinct().count()} student(s) are registered on your assigned courses."
-        names = ", ".join(assignments.values_list("course__code", flat=True)[:12])
-        return f"Your assigned courses are: {names or 'none yet'}. I can also help with your materials and messages."
-
-    if role in {User.Role.HOD, User.Role.EXAM_OFFICER}:
-        department = _role_department(user, role)
-        if not department:
-            return f"No department is assigned to your {User.Role(role).label} role."
-        department_courses = courses.filter(department=department)
-        if "lecturer" in question and role == User.Role.HOD:
-            count = User.all_objects.filter(institution_id=institution_id, department=department, role=User.Role.LECTURER).count()
-            return f"{count} lecturer(s) belong to {department.name}."
-        if "student" in question or "registration" in question:
-            if role == User.Role.EXAM_OFFICER:
-                count = StudentCourseRegistration.objects.filter(
-                    course__department=department, is_active=True,
-                ).values("student_id").distinct().count()
-            else:
-                count = students.filter(department=department).count()
-            return f"{count} student(s) are within your authorised {department.name} scope."
-        return f"{department_courses.count()} course(s) are within your authorised {department.name} scope."
-
-    if role == User.Role.PARENT_GUARDIAN:
-        links = user.guarded_students.filter(is_active=True).select_related("student")
-        if "finance" in question or "payment" in question or "fee" in question:
-            names = ", ".join(link.student.full_name for link in links if link.can_view_finance)
-            return f"You may view finance information for: {names or 'no linked students'}."
-        if "result" in question:
-            names = ", ".join(link.student.full_name for link in links if link.can_view_results)
-            return f"You may view permitted results for: {names or 'no linked students'}."
-        return "Your linked students are: " + (", ".join(link.student.full_name for link in links) or "none yet") + "."
-
-    if role == User.Role.BURSARY:
-        if "pending" in question or "outstanding" in question or "failed" in question:
-            count = DepartmentalPayment.objects.exclude(status=DepartmentalPayment.Status.PAID).count() + CoursePayment.objects.exclude(status=CoursePayment.Status.PAID).count()
-            return f"There are {count} non-paid departmental or course-payment record(s) requiring authorised follow-up."
-        total = (DepartmentalPayment.objects.filter(status=DepartmentalPayment.Status.PAID).aggregate(total=Sum("total_amount"))["total"] or Decimal("0")) + (CoursePayment.objects.filter(status=CoursePayment.Status.PAID).aggregate(total=Sum("amount"))["total"] or Decimal("0"))
-        return f"Authorised paid departmental and course-payment total: ₦{total:,.2f}."
-
-    if role == User.Role.ADMISSION_OFFICER:
-        applications = ScreeningApplication.objects.filter(institution_id=institution_id)
-        if "pending" in question:
-            return f"{applications.filter(status=ScreeningApplication.Status.PENDING).count()} application(s) are pending."
-        return f"{applications.filter(status=ScreeningApplication.Status.ADMITTED).count()} application(s) have been admitted."
-
-    if role == User.Role.ACADEMIC_PLANNING:
-        if "session" in question:
-            current = AcademicSession.objects.filter(is_current=True).values_list("name", flat=True).first()
-            return f"The current academic session is {current or 'not configured'}."
-        return f"The academic structure contains {faculties.count()} facult(ies), {departments.count()} department(s), and {courses.count()} course(s)."
-
-    if role == User.Role.MIS:
-        if "missing" in question or "quality" in question:
-            return f"{students.filter(department__isnull=True).count()} student record(s) have no department assignment."
-        return f"There are {students.count()} student record(s) in your authorised MIS scope."
-
-    if role == User.Role.SENATE_MEMBER:
-        current = AcademicSession.objects.filter(is_current=True).values_list("name", flat=True).first()
-        return f"Academic summary: {faculties.count()} facult(ies), {departments.count()} department(s), {courses.count()} course(s); current session: {current or 'not configured'}."
-
-    # Institution Admin receives tenant-wide operational summaries only.
-    if role == User.Role.ADMIN:
-        if "department" in question:
-            return "Departments: " + (", ".join(departments.values_list("name", flat=True)[:20]) or "none") + "."
-        staff_count = User.all_objects.filter(institution_id=institution_id).exclude(role=User.Role.STUDENT).count()
-        return f"This institution has {students.count()} student(s), {staff_count} staff account(s), and {courses.count()} course(s). AI Automation is not available."
-
-    return "No AI scope is configured for this active role."
-
-
 @role_required(*User.Role.values)
 @require_http_methods(["GET", "POST"])
 def ai_assistant(request):
+    institution = getattr(request, "institution", None)
+    if institution is None or not request.user.institution_id or request.user.institution_id != institution.pk:
+        raise PermissionDenied("A matching institution context is required for EduConnect AI.")
+
+    presentation_role = active_role(request)
+    requested_role = request.POST.get("assistant_role") if request.method == "POST" else request.GET.get("assistant_role")
+    selected_role = resolve_assistant_role(
+        request.user, institution, requested_role=requested_role, presentation_role=presentation_role,
+    )
+    available_roles = assistant_roles(request.user, institution)
+    role_options = [(role, User.Role(role).label) for role in User.Role.values if role in available_roles]
+    department_option_map = {}
+    for role in available_roles:
+        for item in assistant_departments(request.user, institution, role):
+            department_option_map[item["id"]] = item
+    department_options = sorted(department_option_map.values(), key=lambda item: (item["name"].casefold(), item["id"]))
+    department_id = request.POST.get("department_id") if request.method == "POST" else request.GET.get("department_id")
+
     answer = None
     question = ""
     if request.method == "POST":
         question = request.POST.get("question", "").strip()
         if question:
-            selected_role = active_role(request)
-            answer = _ai_answer(request.user, selected_role, question)
+            answer = _ai_answer(
+                request.user, selected_role, question, institution=institution, department_id=department_id,
+            )
             AuditLog.objects.create(
-                user=request.user, institution=request.institution, action="ai_assistant_query",
-                description="A user queried the active-role, institution-scoped EduConnect AI assistant.", object_type="EduConnectAI",
-                new_value={"active_role": selected_role},
+                user=request.user, institution=institution, action="ai_assistant_query",
+                description="A user queried the verified-role, institution-scoped EduConnect assistant.",
+                object_type="EduConnectAI",
+                new_value={"assistant_role": selected_role, "department_id": department_id or None},
                 ip_address=_client_ip(request),
             )
-    selected_role = active_role(request)
+
     return render(request, "portal/ai_assistant.html", dashboard_context(
         request, "EduConnect AI", answer=answer, question=question,
         ai_role_label=User.Role(selected_role).label,
         ai_examples=AI_ROLE_EXAMPLES.get(selected_role, ()),
+        ai_roles=role_options, selected_ai_role=selected_role,
+        ai_departments=department_options, selected_ai_department=department_id or "",
     ))
+
+
 
 
 @role_required(User.Role.ADMIN)

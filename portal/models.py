@@ -706,6 +706,105 @@ class GuardianRelationship(TimeStampedModel):
         return super().save(*args, **kwargs)
 
 
+class AIDataEgressApproval(TimeStampedModel):
+    """Tenant-specific approval for one narrowly defined external AI purpose.
+
+    Operational feature switches remain separate from this approval. A row for
+    one purpose never authorizes another, and approvals are unusable after
+    expiration, revocation, approver deactivation, or tenant mismatch.
+    """
+
+    class Purpose(models.TextChoices):
+        COURSE_CATALOGUE = "course_catalogue", "Course catalogue extraction"
+        PROGRAMME_CATALOGUE = "programme_catalogue", "Programme catalogue extraction"
+        BRANDING_LOGO_PROCESSING = "branding_logo_processing", "Logo processing"
+        BRANDING_LOGO_LOOKUP = "branding_logo_lookup", "Public logo lookup"
+
+    purpose = models.CharField(max_length=40, choices=Purpose.choices)
+    approved_by = models.ForeignKey(
+        "User", null=True, blank=True, on_delete=models.PROTECT,
+        related_name="ai_data_egress_approvals_granted",
+    )
+    approved_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(
+        "User", null=True, blank=True, on_delete=models.PROTECT,
+        related_name="ai_data_egress_approvals_revoked",
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["institution", "purpose"],
+                name="unique_tenant_ai_egress_purpose",
+            ),
+        ]
+        indexes = [models.Index(fields=["institution", "purpose", "expires_at"])]
+
+    @staticmethod
+    def _is_institution_admin(user, institution_id):
+        if (
+            not user
+            or not user.is_active
+            or not getattr(user, "is_approved", False)
+            or user.is_superuser
+            or user.institution_id != institution_id
+        ):
+            return False
+        return user.role == User.Role.ADMIN or RoleAssignment.all_objects.filter(
+            user_id=user.pk,
+            user__institution_id=institution_id,
+            institution_id=institution_id,
+            role=User.Role.ADMIN,
+            is_active=True,
+        ).filter(
+            models.Q(department__isnull=True) | models.Q(department__institution_id=institution_id)
+        ).exists()
+
+    def clean(self):
+        errors = {}
+        if not self.institution_id:
+            errors["institution"] = "External AI approval must belong to one institution."
+        if self.approved_by_id:
+            if self.approved_by.institution_id != self.institution_id:
+                errors["approved_by"] = "The approver must belong to the approved institution."
+            elif not self._is_institution_admin(self.approved_by, self.institution_id):
+                errors["approved_by"] = "Only an active Institution Admin may grant external AI approval."
+        if self.revoked_by_id:
+            if self.revoked_by.institution_id != self.institution_id:
+                errors["revoked_by"] = "The revoker must belong to the approved institution."
+            elif not self._is_institution_admin(self.revoked_by, self.institution_id):
+                errors["revoked_by"] = "Only an active Institution Admin may revoke external AI approval."
+        if not self.approved_by_id or not self.approved_at or not self.expires_at:
+            errors["approved_at"] = "An approval requires an approver, approval time, and expiry."
+        elif self.expires_at <= self.approved_at:
+            errors["expires_at"] = "Approval expiry must be later than approval time."
+        if self.revoked_at and not self.revoked_by_id:
+            errors["revoked_by"] = "Record the Institution Admin who revoked this approval."
+        if errors:
+            raise ValidationError(errors)
+
+    def authorizes(self, institution_id, purpose, *, now=None):
+        now = now or timezone.now()
+        return bool(
+            self.pk
+            and self.institution_id == institution_id
+            and self.purpose == purpose
+            and self.approved_by_id
+            and self.approved_at
+            and self.approved_at <= now
+            and self.expires_at
+            and self.expires_at > now
+            and self.revoked_at is None
+            and self._is_institution_admin(self.approved_by, institution_id)
+        )
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+
 class AIAutomationJob(TimeStampedModel):
     """Reviewable bulk operation proposal; analysis never writes target data."""
 
