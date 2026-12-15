@@ -391,6 +391,32 @@ class ScreeningApplicationAdmin(admin.ModelAdmin):
     search_fields = ("external_application_id", "applicant_reference", "jamb_number", "email")
     readonly_fields = ("created_at", "updated_at")
 
+    @staticmethod
+    def _is_platform_super_admin(request):
+        user = getattr(request, "user", None)
+        return bool(user and user.is_authenticated and user.is_superuser)
+
+    def has_module_permission(self, request):
+        return self._is_platform_super_admin(request)
+
+    def get_queryset(self, request):
+        queryset = super().get_queryset(request)
+        if not self._is_platform_super_admin(request):
+            return queryset.none()
+        return queryset
+
+    def has_view_permission(self, request, obj=None):
+        return self._is_platform_super_admin(request)
+
+    def has_add_permission(self, request):
+        return self._is_platform_super_admin(request)
+
+    def has_change_permission(self, request, obj=None):
+        return self._is_platform_super_admin(request)
+
+    def has_delete_permission(self, request, obj=None):
+        return self._is_platform_super_admin(request)
+
 
 @admin.register(GlobalPolicy)
 class GlobalPolicyAdmin(admin.ModelAdmin):
