@@ -9,6 +9,9 @@ from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
+from django.contrib import admin
+from django.contrib.auth.models import Permission
+from django.contrib.contenttypes.models import ContentType
 from django.apps import apps
 from django.conf import settings
 from django.core import mail
@@ -684,6 +687,111 @@ class ScreeningIntegrationTests(TestCase):
             "HTTP_X_EDUCONNECT_SIGNATURE": signature,
         }
 
+    def test_admission_officer_applications_list_is_scoped_before_its_limit(self):
+        other = Institution.objects.create(
+            name="Other University", institution_code="OTHER", institution_type=Institution.Type.UNIVERSITY,
+            email="other@example.test", subdomain="other", status=Institution.Status.ACTIVE,
+        )
+        officer = User.all_objects.create_user(
+            "screen-admission-officer", password="safe-password-123",
+            role=User.Role.ADMISSION_OFFICER, institution=self.institution,
+        )
+        own_application = ScreeningApplication.objects.create(
+            institution=self.institution, external_application_id="OWN-APP-001",
+            first_name="OWN_TENANT_SENTINEL", last_name="Applicant", email="private-own@example.test",
+            programme="Own programme", status=ScreeningApplication.Status.RECEIVED,
+        )
+        # Ensure the 100-row page would contain only the newer foreign rows if
+        # the application queryset were sliced before being tenant-filtered.
+        ScreeningApplication.objects.filter(pk=own_application.pk).update(
+            created_at=timezone.now() - timedelta(days=1),
+        )
+        for index in range(105):
+            ScreeningApplication.objects.create(
+                institution=other, external_application_id=f"FOREIGN-APP-{index:03}",
+                first_name=f"FOREIGN_SENTINEL_{index:03}", last_name="Applicant",
+                email=f"private-foreign-{index:03}@example.test", programme="Other programme",
+                status=ScreeningApplication.Status.REJECTED,
+            )
+
+        self.client.force_login(officer)
+        response = self.client.get(
+            reverse("portal:role-module", kwargs={"module": "applications"}),
+            HTTP_HOST=f"screen.{settings.CORE_DOMAIN}",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "OWN-APP-001")
+        self.assertContains(response, "OWN_TENANT_SENTINEL")
+        self.assertContains(response, "Own programme")
+        self.assertNotContains(response, "FOREIGN_SENTINEL_")
+        self.assertNotContains(response, "FOREIGN-APP-")
+        self.assertNotContains(response, "private-own@example.test")
+
+    def test_admission_officer_applications_list_uses_authenticated_tenant_on_platform_host(self):
+        other = Institution.objects.create(
+            name="Other University", institution_code="OTHER", institution_type=Institution.Type.UNIVERSITY,
+            email="other@example.test", subdomain="other", status=Institution.Status.ACTIVE,
+        )
+        officer = User.all_objects.create_user(
+            "central-screen-admission-officer", password="safe-password-123",
+            role=User.Role.ADMISSION_OFFICER, institution=self.institution,
+        )
+        ScreeningApplication.objects.create(
+            institution=self.institution, external_application_id="CENTRAL-OWN-APP",
+            first_name="CENTRAL_OWN_SENTINEL", last_name="Applicant", programme="Own programme",
+        )
+        ScreeningApplication.objects.create(
+            institution=other, external_application_id="CENTRAL-FOREIGN-APP",
+            first_name="CENTRAL_FOREIGN_SENTINEL", last_name="Applicant", programme="Other programme",
+        )
+
+        self.client.force_login(officer)
+        response = self.client.get(
+            reverse("portal:role-module", kwargs={"module": "applications"}),
+            HTTP_HOST=settings.CORE_DOMAIN,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "CENTRAL-OWN-APP")
+        self.assertContains(response, "CENTRAL_OWN_SENTINEL")
+        self.assertNotContains(response, "CENTRAL-FOREIGN-APP")
+        self.assertNotContains(response, "CENTRAL_FOREIGN_SENTINEL")
+
+    def test_admission_officer_applications_fail_closed_without_request_tenant(self):
+        from .views import role_module
+
+        officer = User.all_objects.create_user(
+            "missing-context-admission-officer", password="safe-password-123",
+            role=User.Role.ADMISSION_OFFICER, institution=self.institution,
+        )
+        request = RequestFactory().get("/workspace/applications/")
+        request.user = officer
+        request.session = {}
+        request.institution = None
+
+        with self.assertRaises(Http404):
+            role_module(request, module="applications")
+
+    def test_admission_officer_applications_fail_closed_on_inconsistent_request_tenant(self):
+        from .views import role_module
+
+        other = Institution.objects.create(
+            name="Other University", institution_code="OTHER", institution_type=Institution.Type.UNIVERSITY,
+            email="other@example.test", subdomain="other", status=Institution.Status.ACTIVE,
+        )
+        officer = User.all_objects.create_user(
+            "mismatched-context-admission-officer", password="safe-password-123",
+            role=User.Role.ADMISSION_OFFICER, institution=self.institution,
+        )
+        request = RequestFactory().get("/workspace/applications/")
+        request.user = officer
+        request.session = {}
+        request.institution = other
+
+        with self.assertRaises(Http404):
+            role_module(request, module="applications")
+
     def test_ai_is_available_to_an_authorized_role_without_module_activation(self):
         user = User.all_objects.create_user("student", password="safe-password-123", role=User.Role.STUDENT, institution=self.institution)
         self.client.force_login(user)
@@ -1178,6 +1286,168 @@ class ScreeningIntegrationTests(TestCase):
         second_admin.refresh_from_db()
         self.assertFalse(second_admin.has_usable_password())
         self.assertTrue(AccountActivation.objects.get(user=second_admin).is_valid)
+
+
+class ScreeningApplicationAdminSecurityTests(TestCase):
+    permission_codenames = {
+        "view_screeningapplication",
+        "add_screeningapplication",
+        "change_screeningapplication",
+        "delete_screeningapplication",
+    }
+
+    def setUp(self):
+        self.institution = Institution.objects.create(
+            name="Screening Admin University",
+            institution_code="SCREENADMIN",
+            institution_type=Institution.Type.UNIVERSITY,
+            email="admin@screen-admin.example.test",
+            subdomain="screen-admin",
+            status=Institution.Status.ACTIVE,
+        )
+        self.other_institution = Institution.objects.create(
+            name="Other Screening University",
+            institution_code="OTHERSCREEN",
+            institution_type=Institution.Type.UNIVERSITY,
+            email="admin@other-screen.example.test",
+            subdomain="other-screen",
+            status=Institution.Status.ACTIVE,
+        )
+        plan = SubscriptionPlan.objects.create(
+            name="Screening admin test plan",
+            price=Decimal("1000.00"),
+            billing_period=SubscriptionPlan.BillingPeriod.YEARLY,
+        )
+        Subscription.objects.create(
+            institution=self.institution,
+            plan=plan,
+            start_date=timezone.localdate(),
+            end_date=timezone.localdate() + timedelta(days=365),
+            status=Subscription.Status.ACTIVE,
+            amount=plan.price,
+        )
+        self.application = ScreeningApplication.objects.create(
+            institution=self.institution,
+            external_application_id="SCREEN-ADMIN-OWN",
+            first_name="Amina",
+            last_name="Applicant",
+        )
+        self.foreign_application = ScreeningApplication.objects.create(
+            institution=self.other_institution,
+            external_application_id="SCREEN-ADMIN-FOREIGN",
+            first_name="Bello",
+            last_name="Applicant",
+        )
+        self.platform_admin = User.all_objects.create_user(
+            username="screening-platform-admin",
+            password="platform-admin-password",
+            role=User.Role.ADMIN,
+            is_staff=True,
+            is_superuser=True,
+        )
+        self.screening_admin = admin.site._registry[ScreeningApplication]
+
+    def _admin_urls(self):
+        return {
+            "changelist": reverse("admin:portal_screeningapplication_changelist"),
+            "add": reverse("admin:portal_screeningapplication_add"),
+            "change": reverse(
+                "admin:portal_screeningapplication_change",
+                args=[self.application.pk],
+            ),
+            "delete": reverse(
+                "admin:portal_screeningapplication_delete",
+                args=[self.application.pk],
+            ),
+        }
+
+    def _grant_screening_model_permissions(self, user):
+        content_type = ContentType.objects.get_for_model(ScreeningApplication)
+        permissions = Permission.objects.filter(
+            content_type=content_type,
+            codename__in=self.permission_codenames,
+        )
+        self.assertEqual(
+            set(permissions.values_list("codename", flat=True)),
+            self.permission_codenames,
+        )
+        user.user_permissions.set(permissions)
+
+    def _assert_admin_routes_denied(self):
+        for action, url in self._admin_urls().items():
+            with self.subTest(action=action):
+                response = self.client.get(
+                    url,
+                    HTTP_HOST=f"{self.institution.subdomain}.{settings.CORE_DOMAIN}",
+                )
+                self.assertEqual(response.status_code, 403)
+                self.assertNotContains(response, "SCREEN-ADMIN-OWN", status_code=403)
+
+    def test_platform_super_admin_can_access_screening_application_admin(self):
+        self.client.force_login(self.platform_admin)
+
+        changelist = self.client.get(
+            reverse("admin:portal_screeningapplication_changelist"),
+            HTTP_HOST=settings.CORE_DOMAIN,
+        )
+        self.assertEqual(changelist.status_code, 200)
+        self.assertContains(changelist, "SCREEN-ADMIN-OWN")
+        self.assertContains(changelist, "SCREEN-ADMIN-FOREIGN")
+
+        for action, url in self._admin_urls().items():
+            if action == "changelist":
+                continue
+            with self.subTest(action=action):
+                response = self.client.get(url, HTTP_HOST=settings.CORE_DOMAIN)
+                self.assertEqual(response.status_code, 200)
+
+    def test_ordinary_staff_with_model_permissions_cannot_access_records_or_actions(self):
+        staff_user = User.all_objects.create_user(
+            username="ordinary-screening-staff",
+            password="ordinary-staff-password",
+            role=User.Role.STUDENT,
+            institution=self.institution,
+            is_staff=True,
+        )
+        self._grant_screening_model_permissions(staff_user)
+        self.client.force_login(staff_user)
+
+        request = RequestFactory().get("/django-admin/portal/screeningapplication/")
+        request.user = staff_user
+        self.assertFalse(self.screening_admin.has_module_permission(request))
+        self.assertFalse(self.screening_admin.get_queryset(request).exists())
+        self.assertFalse(self.screening_admin.has_view_permission(request))
+        self.assertFalse(self.screening_admin.has_add_permission(request))
+        self.assertFalse(self.screening_admin.has_change_permission(request))
+        self.assertFalse(self.screening_admin.has_delete_permission(request))
+        self._assert_admin_routes_denied()
+
+    def test_institution_staff_status_and_permissions_do_not_grant_platform_access(self):
+        institution_staff = User.all_objects.create_user(
+            username="institution-screening-staff",
+            password="institution-staff-password",
+            role=User.Role.ADMIN,
+            institution=self.institution,
+            is_staff=True,
+        )
+        self._grant_screening_model_permissions(institution_staff)
+        self.assertTrue(institution_staff.is_staff)
+        self.assertFalse(institution_staff.is_superuser)
+        self.client.force_login(institution_staff)
+
+        self._assert_admin_routes_denied()
+
+    def test_unauthorized_direct_admin_urls_are_denied(self):
+        staff_user = User.all_objects.create_user(
+            username="screening-staff-no-perms",
+            password="screening-staff-password",
+            role=User.Role.STUDENT,
+            institution=self.institution,
+            is_staff=True,
+        )
+        self.client.force_login(staff_user)
+
+        self._assert_admin_routes_denied()
 
 
 class InstitutionDeletionStorageTests(TransactionTestCase):

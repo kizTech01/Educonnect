@@ -2474,12 +2474,28 @@ def role_module(request, module):
     """Tenant- and role-scoped operational views for the institutional roles."""
     selected_role = active_role(request)
     available = dict(ROLE_MODULES.get(selected_role, ()))
-    if module not in available:
+    if selected_role == User.Role.ADMISSION_OFFICER and module == "applications":
+        # ROLE_MODULES stores (label, slug), while this legacy lookup expects
+        # (slug, label). Keep the correction limited to the authorized
+        # Admission Officer applications route in this release.
+        title = "Applications"
+    elif module not in available:
         raise PermissionDenied("This module is not assigned to your active role.")
+    else:
+        title = available[module]
     if module == "exam-officer":
         return redirect("portal:hod-exam-officer")
 
-    title = available[module]
+    if module == "applications":
+        request_institution_id = getattr(getattr(request, "institution", None), "pk", None)
+        user_institution_id = getattr(request.user, "institution_id", None)
+        if (
+            request_institution_id is None
+            or user_institution_id is None
+            or request_institution_id != user_institution_id
+        ):
+            raise Http404
+
     department = None
     if selected_role in {User.Role.HOD, User.Role.EXAM_OFFICER}:
         department = hod_department_for(request) if selected_role == User.Role.HOD else request.user.department
@@ -2519,7 +2535,11 @@ def role_module(request, module):
         rows = list(payments.values_list("student__full_name", "department__name", "session__name", "status", "total_amount")[:100])
         columns = ("Student", "Department", "Session", "Status", "Amount")
     elif module == "applications":
-        rows = list(ScreeningApplication.objects.values_list("external_application_id", "first_name", "last_name", "programme", "status")[:100])
+        rows = list(ScreeningApplication.objects.filter(
+            institution=request.institution,
+        ).values_list(
+            "external_application_id", "first_name", "last_name", "programme", "status",
+        )[:100])
         columns = ("Application", "First name", "Last name", "Programme", "Status")
     elif module == "registrations":
         rows = list(StudentCourseRegistration.objects.filter(

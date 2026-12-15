@@ -286,24 +286,33 @@ img {
 
 .primary-btn,
 .ghost-btn,
-.danger-btn {
+.danger-btn,
+.button,
+.button-secondary {
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    min-height: 2.75rem;
     border-radius: 999px;
-    padding: 0.88rem 1.3rem;
+    padding: 0.62rem 1rem;
     border: none;
     cursor: pointer;
+    font-size: 0.92rem;
+    line-height: 1.2;
     font-weight: 700;
     font-family: inherit;
+    text-align: center;
+    text-decoration: none;
 }
 
-.primary-btn {
+.primary-btn,
+.button {
     background: linear-gradient(135deg, var(--primary) 0%, #fb923c 100%);
     color: white;
 }
 
-.ghost-btn {
+.ghost-btn,
+.button-secondary {
     background: rgba(255, 255, 255, 0.65);
     color: var(--text);
     border: 1px solid var(--line);
@@ -315,8 +324,9 @@ img {
 }
 
 .small {
-    padding: 0.55rem 0.95rem;
-    font-size: 0.85rem;
+    min-height: 2.5rem;
+    padding: 0.42rem 0.78rem;
+    font-size: 0.84rem;
 }
 
 .full-width {
@@ -1072,7 +1082,8 @@ th {
 
 .filter-actions .primary-btn,
 .filter-actions .ghost-btn {
-    width: 100%;
+    width: auto;
+    justify-self: start;
 }
 
 .filter-grid-vertical {
@@ -1210,8 +1221,8 @@ th {
     position: fixed;
     right: 1.25rem;
     bottom: 1.25rem;
-    width: 3.5rem;
-    height: 3.5rem;
+    width: 3rem;
+    height: 3rem;
     border: 0;
     border-radius: 999px;
     background:
@@ -1303,9 +1314,9 @@ body:not(.dashboard-page) .login-card h3 {
     body:not(.dashboard-page) .hero-actions .primary-btn,
     body:not(.dashboard-page) .hero-actions .ghost-btn {
         width: 100%;
-        min-height: 46px;
-        padding: 0.8rem 1rem;
-        font-size: 0.9rem;
+        min-height: 44px;
+        padding: 0.58rem 0.85rem;
+        font-size: 0.88rem;
     }
 
     body:not(.dashboard-page) .hero-stats {
@@ -1454,8 +1465,8 @@ body:not(.dashboard-page) .login-card h3 {
 
     .scroll-top-btn {
         bottom: 1rem;
-        width: 3rem;
-        height: 3rem;
+        width: 2.75rem;
+        height: 2.75rem;
     }
 
     .hero-section {
@@ -2160,8 +2171,8 @@ th {
     .danger-btn,
     .sidebar-close-btn,
     .dashboard-sidebar-toggle {
-        padding: 0.72rem 0.95rem;
-        font-size: 0.88rem;
+        padding: 0.58rem 0.85rem;
+        font-size: 0.86rem;
     }
 
     .metric-card strong {
@@ -2768,7 +2779,8 @@ body.dashboard-page {
 }
 
 .dashboard-page .stack-form button {
-    width: 100%;
+    width: auto;
+    max-width: 100%;
 }
 
 .dashboard-page .actions-cell {
@@ -3042,7 +3054,7 @@ body.dashboard-page {
 .dashboard-page .table-wrap .ghost-btn.small,
 .dashboard-page .table-wrap .primary-btn.small,
 .dashboard-page .table-wrap .danger-btn.small {
-    padding: 0.62rem 0.9rem;
+    padding: 0.42rem 0.68rem;
     border-radius: 999px;
     box-shadow: none;
 }
