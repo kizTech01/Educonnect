@@ -95,6 +95,7 @@ urlpatterns = [
     path("lecturer/programmes/<int:programme_id>/", views.hod_programme_detail, name="hod-programme-detail"),
     path("lecturer/programmes/<int:programme_id>/students/pdf/", views.hod_programme_students_pdf, name="hod-programme-students-pdf"),
     path("lecturer/departmental/students/", views.hod_department_students, name="hod-department-students"),
+    path("lecturer/departmental/report/", views.hod_department_report, name="hod-department-report"),
     path("lecturer/departmental/lecturers/", views.hod_department_lecturers, name="hod-department-lecturers"),
     path("lecturer/departmental/lecturers/<int:user_id>/", views.hod_department_lecturer_detail, name="hod-department-lecturer-detail"),
     path("lecturer/users/", views.lecturer_students, name="lecturer-users"),

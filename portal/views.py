@@ -1056,6 +1056,7 @@ def sidebar_links(request):
                     {"label": "Practical manual", "url_name": "portal:hod-practical-manual"},
                     {"label": "Set Fee", "url_name": "portal:hod-departmental-fees"},
                     {"label": "Students", "url_name": "portal:hod-department-students"},
+                    {"label": "Report", "url_name": "portal:hod-department-report"},
                     {"label": "Lecturers", "url_name": "portal:hod-department-lecturers"},
                     {"label": "Assign Exam Officer", "url_name": "portal:hod-exam-officer"},
                 ],
@@ -1106,6 +1107,7 @@ def sidebar_links(request):
                 {"label": "Practical manual", "url_name": "portal:hod-practical-manual"},
                 {"label": "Set Fee", "url_name": "portal:hod-departmental-fees"},
                 {"label": "Students", "url_name": "portal:hod-department-students"},
+                {"label": "Report", "url_name": "portal:hod-department-report"},
                 {"label": "Lecturers", "url_name": "portal:hod-department-lecturers"},
                 {"label": "Assign Exam Officer", "url_name": "portal:hod-exam-officer"},
             ]
@@ -5690,6 +5692,126 @@ def hod_department_students(request):
         **departmental_download_context(request, scope="hod", department=department),
     )
     return render(request, "portal/departmental_students.html", context)
+
+
+@role_required(User.Role.LECTURER, User.Role.HOD)
+def hod_department_report(request):
+    """Summarize current-session student and departmental-fee activity for one HOD."""
+    department = hod_department_for(request)
+    session = current_departmental_session()
+    students = User.objects.filter(
+        department=department,
+        role=User.Role.STUDENT,
+        is_active=True,
+        is_approved=True,
+    )
+    payments = DepartmentalPayment.objects.filter(
+        department=department,
+        session=session,
+        student__department=department,
+        student__role=User.Role.STUDENT,
+        student__is_active=True,
+        student__is_approved=True,
+    )
+    paid_payments = payments.filter(status=DepartmentalPayment.Status.PAID)
+    associations = list(departmental_associations_for_department(department))
+    paid_students_by_association = {association.pk: set() for association in associations}
+
+    paid_items = DepartmentalPaymentItem.objects.filter(
+        payment__department=department,
+        payment__session=session,
+        payment__status=DepartmentalPayment.Status.PAID,
+        payment__student__department=department,
+        payment__student__role=User.Role.STUDENT,
+        payment__student__is_active=True,
+        payment__student__is_approved=True,
+    ).values_list("association_id", "payment__student_id")
+    for association_id, student_id in paid_items:
+        if association_id in paid_students_by_association:
+            paid_students_by_association[association_id].add(student_id)
+
+    # Older paid records may only have the comma-separated summary saved on
+    # the payment. Keep those visible in association totals as well.
+    association_ids_by_name = {}
+    for association in associations:
+        association_ids_by_name.setdefault(association.name.casefold(), []).append(association.pk)
+    base_association = next(
+        (
+            association
+            for association in associations
+            if association.code == "departmental_fee" and association.is_constant
+        ),
+        None,
+    )
+    legacy_payments = paid_payments.filter(items__isnull=True).values_list("student_id", "association_summary")
+    for student_id, summary in legacy_payments:
+        names = [name.strip().casefold() for name in (summary or "").split(",") if name.strip()]
+        if not names and base_association:
+            names = [base_association.name.casefold()]
+        for name in names:
+            for association_id in association_ids_by_name.get(name, ()):
+                paid_students_by_association[association_id].add(student_id)
+
+    fee_amounts = {
+        fee.association_id: fee.amount
+        for fee in DepartmentalFee.objects.filter(
+            session=session,
+            department=department,
+            association_id__in=[association.pk for association in associations],
+        )
+    }
+    total_students = students.count()
+    association_report = []
+    for association in associations:
+        paid_count = len(paid_students_by_association[association.pk])
+        association_report.append({
+            "association": association,
+            "fee_amount": fee_amounts.get(association.pk),
+            "paid_students": paid_count,
+            "paid_percentage": round(paid_count * 100 / total_students, 1) if total_students else 0,
+            "is_departmental_fee": association.pk == getattr(base_association, "pk", None),
+        })
+
+    payment_status_counts = {
+        row["status"]: row["student_count"]
+        for row in payments.values("status").annotate(student_count=Count("student_id", distinct=True))
+    }
+    paid_departmental_fee_student_ids = paid_students_by_association.get(
+        getattr(base_association, "pk", None), set()
+    )
+    paid_departmental_fee_count = len(paid_departmental_fee_student_ids)
+    level_counts = {}
+    level_labels = dict(User._meta.get_field("level").choices)
+    for student_id, level in students.values_list("pk", "level"):
+        row = level_counts.setdefault(level, {"level": level, "student_count": 0, "paid_count": 0})
+        row["student_count"] += 1
+        if student_id in paid_departmental_fee_student_ids:
+            row["paid_count"] += 1
+    students_by_level = [
+        {
+            **row,
+            "label": level_labels.get(level, "Unspecified level" if not level else level),
+            "outstanding_count": row["student_count"] - row["paid_count"],
+        }
+        for level, row in sorted(level_counts.items(), key=lambda entry: (entry[0] or ""))
+    ]
+    recorded_payment_students = payments.values("student_id").distinct().count()
+
+    return render(request, "portal/hod_department_report.html", dashboard_context(
+        request,
+        "Department Report",
+        department=department,
+        current_academic_session=session,
+        current_semester_label=session.get_semester_display(),
+        total_students=total_students,
+        paid_departmental_fee_count=paid_departmental_fee_count,
+        outstanding_departmental_fee_count=max(total_students - paid_departmental_fee_count, 0),
+        total_amount_collected=paid_payments.aggregate(total=Sum("total_amount"))["total"] or Decimal("0.00"),
+        payment_status_counts=payment_status_counts,
+        no_payment_record_count=max(total_students - recorded_payment_students, 0),
+        association_report=association_report,
+        students_by_level=students_by_level,
+    ))
 
 
 @role_required(User.Role.LECTURER, User.Role.HOD)

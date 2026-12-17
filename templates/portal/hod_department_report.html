@@ -1,0 +1,109 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Department Report | Educonnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card">
+    <div class="panel-head">
+        <div>
+            <h2>{{ department.name }} Department Report</h2>
+            <p class="muted-note">Student and departmental fee activity for the current academic session.</p>
+        </div>
+        <span class="status-pill success">{{ current_academic_session.name }} · {{ current_semester_label }}</span>
+    </div>
+</section>
+
+<section class="metrics" aria-label="Department statistics">
+    <article class="metric-card">
+        <span>Total students</span>
+        <strong>{{ total_students }}</strong>
+        <small>Active, approved student accounts</small>
+    </article>
+    <article class="metric-card">
+        <span>Departmental fee paid</span>
+        <strong>{{ paid_departmental_fee_count }}</strong>
+        <small>Students with a recorded payment for this session</small>
+    </article>
+    <article class="metric-card">
+        <span>Departmental fee outstanding</span>
+        <strong>{{ outstanding_departmental_fee_count }}</strong>
+        <small>Students without a recorded departmental fee payment</small>
+    </article>
+    <article class="metric-card">
+        <span>Total collected</span>
+        <strong>₦{{ total_amount_collected|floatformat:2 }}</strong>
+        <small>Successful payments in this session</small>
+    </article>
+</section>
+
+<section class="panel-card">
+    <div class="panel-head">
+        <h2>Association fee payments</h2>
+        <span class="status-pill">{{ association_report|length }} associations</span>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Association</th>
+                    <th>Current fee</th>
+                    <th>Students paid</th>
+                    <th>Share of department</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in association_report %}
+                    <tr>
+                        <td>
+                            <strong>{{ row.association.name }}</strong>
+                            {% if row.is_departmental_fee %}<span class="status-pill success">Required</span>{% endif %}
+                        </td>
+                        <td>{% if row.fee_amount != None %}₦{{ row.fee_amount|floatformat:2 }}{% else %}<span class="table-cell-muted">Not set</span>{% endif %}</td>
+                        <td>{{ row.paid_students }}</td>
+                        <td>{{ row.paid_percentage|floatformat:1 }}%</td>
+                    </tr>
+                {% empty %}
+                    <tr><td colspan="4" class="empty-text">No associations are configured for this department.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+
+<section class="split-layout">
+    <section class="panel-card">
+        <div class="panel-head"><h2>Payment activity</h2></div>
+        <div class="message-list">
+            <div class="message-item shell"><div><strong>Successful payments</strong><span>Confirmed for the current session</span></div><strong>{{ payment_status_counts.paid|default:0 }}</strong></div>
+            <div class="message-item shell"><div><strong>Pending payments</strong><span>Checkout started, awaiting confirmation</span></div><strong>{{ payment_status_counts.pending|default:0 }}</strong></div>
+            <div class="message-item shell"><div><strong>Failed payments</strong><span>Unsuccessful checkout attempts</span></div><strong>{{ payment_status_counts.failed|default:0 }}</strong></div>
+            <div class="message-item shell"><div><strong>No payment record</strong><span>No current-session payment attempt</span></div><strong>{{ no_payment_record_count }}</strong></div>
+        </div>
+    </section>
+
+    <section class="panel-card">
+        <div class="panel-head"><h2>Students by level</h2></div>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr><th>Level</th><th>Students</th><th>Fee paid</th><th>Outstanding</th></tr>
+                </thead>
+                <tbody>
+                    {% for row in students_by_level %}
+                        <tr>
+                            <td>{{ row.label }}</td>
+                            <td>{{ row.student_count }}</td>
+                            <td>{{ row.paid_count }}</td>
+                            <td>{{ row.outstanding_count }}</td>
+                        </tr>
+                    {% empty %}
+                        <tr><td colspan="4" class="empty-text">No active students are assigned to this department.</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+</section>
+
+<p class="muted-note">Counts cover active, approved students currently assigned to {{ department.name }} and payments for {{ current_academic_session.name }}. Association totals include saved legacy payment summaries.</p>
+{% endblock %}
