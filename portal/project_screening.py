@@ -1,7 +1,8 @@
 """Provider adapters and durable project-screening worker operations.
 
-Copyleaks and GPTZero calls run only from the management-command worker. This
-module does not submit a document while handling a student HTTP request.
+Copyleaks calls run from the management-command worker. Turnitin report scores
+are entered by an authorized HOD after checking the institutional report; legacy
+GPTZero adapters remain available for historical screening runs.
 """
 
 import base64
@@ -698,18 +699,23 @@ def process_project_screening_run(run_id):
         "plagiarism_enabled": policy.plagiarism_enabled,
         "ai_screening_enabled": policy.ai_screening_enabled,
         "copyleaks_ai_required": policy.copyleaks_ai_required,
+        "turnitin_ai_required": policy.turnitin_ai_required,
+        "turnitin_plagiarism_required": policy.turnitin_plagiarism_required,
         "gptzero_required": policy.gptzero_required,
         "max_upload_size_mb": policy.max_upload_size_mb,
     }
     plagiarism_enabled = snapshot.get("plagiarism_enabled", True)
     ai_enabled = snapshot.get("ai_screening_enabled", True)
     copyleaks_ai_required = snapshot.get("copyleaks_ai_required", True)
-    gptzero_required = snapshot.get("gptzero_required", True)
+    has_turnitin_plan = "turnitin_ai_required" in snapshot or "turnitin_plagiarism_required" in snapshot
+    turnitin_ai_required = snapshot.get("turnitin_ai_required", False)
+    turnitin_plagiarism_required = snapshot.get("turnitin_plagiarism_required", False)
+    gptzero_required = snapshot.get("gptzero_required", True) if not has_turnitin_plan else False
     max_upload_size_mb = int(snapshot.get("max_upload_size_mb", 25))
     required_results = list(run.provider_results.all())
     external_provider_required = bool(
         plagiarism_enabled
-        or (ai_enabled and (copyleaks_ai_required or gptzero_required))
+        or (ai_enabled and (copyleaks_ai_required or turnitin_ai_required or gptzero_required))
     )
     if not external_provider_required:
         for result in required_results:
@@ -730,6 +736,30 @@ def process_project_screening_run(run_id):
         run.last_error = "Institutional project-screening egress approval is required."
         run.save(update_fields=["lease_until", "last_error", "updated_at"])
         return evaluate_screening_run(run)
+
+    # Turnitin's custom API does not return the AI Writing percentage. Keep
+    # these records open for the HOD to enter both values from the Turnitin
+    # Similarity Report after institutional authorization has been granted.
+    for provider, is_required in (
+        (ProjectProviderResult.Provider.TURNITIN_AI, ai_enabled and turnitin_ai_required),
+        (ProjectProviderResult.Provider.TURNITIN_PLAGIARISM, plagiarism_enabled and turnitin_plagiarism_required),
+    ):
+        manual_result = next((item for item in required_results if item.provider == provider), None)
+        if not manual_result:
+            continue
+        if is_required and manual_result.status in {
+            ProjectProviderResult.Status.QUEUED,
+            ProjectProviderResult.Status.AWAITING_AUTHORIZATION,
+        }:
+            manual_result.status = ProjectProviderResult.Status.SUBMITTED
+            manual_result.error_code = "manual_turnitin_report_entry_required"
+            manual_result.error_message = "An authorized HOD must enter the scores shown in the institutional Turnitin report."
+            manual_result.save(update_fields=["status", "error_code", "error_message", "updated_at"])
+        elif not is_required and manual_result.status != ProjectProviderResult.Status.NOT_REQUIRED:
+            manual_result.status = ProjectProviderResult.Status.NOT_REQUIRED
+            manual_result.error_code = ""
+            manual_result.error_message = ""
+            manual_result.save(update_fields=["status", "error_code", "error_message", "updated_at"])
 
     try:
         with run.submission.file.open("rb") as source:

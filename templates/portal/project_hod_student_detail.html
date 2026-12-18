@@ -39,9 +39,9 @@
 <section class="panel-card">
     <div class="panel-head"><h2>Academic screening review</h2><p class="muted-note">A provider result is an indicator for review, not a final misconduct finding.</p></div>
     {% for submission in submissions %}
-        {% if submission.screening_run and submission.kind == "final" %}
+        {% if submission.screening_run %}
         <article class="project-submission-card">
-            <h3>Final submission version {{ submission.version }} · {{ submission.screening_run.get_status_display }}</h3>
+            <h3>{{ submission.get_kind_display }}{% if submission.chapter_name %} · {{ submission.chapter_name }}{% endif %} · version {{ submission.version }} · {{ submission.screening_run.get_status_display }}</h3>
             <p>{{ submission.submitted_at|date:"M j, Y H:i" }} · SHA-256 {{ submission.sha256 }} · <a href="{% url 'portal:project-submission-download' submission.id %}">Download document</a></p>
             <div class="project-provider-grid">
             {% for result in submission.screening_run.provider_results.all %}
@@ -59,6 +59,23 @@
                 {% endif %}
             {% endfor %}
             </div>
+            {% if submission.turnitin_entry_pending %}
+                {% if project_egress_authorized %}
+                <form method="post" class="panel-card form-stack">
+                    {% csrf_token %}<input type="hidden" name="action" value="turnitin-results"><input type="hidden" name="submission_id" value="{{ submission.id }}"><input type="hidden" name="department_id" value="{{ project_department.id }}">
+                    <h4>Record Turnitin report percentages</h4>
+                    <p class="muted-note">Open this exact submission in the institution's Turnitin account and enter the AI Writing and Similarity percentages from its report. EduConnect cannot retrieve the Turnitin AI Writing percentage through the custom API.</p>
+                    <label for="turnitin-ai-{{ submission.id }}">Turnitin AI Writing (%)</label><input id="turnitin-ai-{{ submission.id }}" type="number" name="turnitin_ai_percent" min="0" max="100" step="0.01" value="{{ submission.turnitin_ai_percent }}" required>
+                    <label for="turnitin-similarity-{{ submission.id }}">Turnitin Similarity (%)</label><input id="turnitin-similarity-{{ submission.id }}" type="number" name="turnitin_similarity_percent" min="0" max="100" step="0.01" value="{{ submission.turnitin_similarity_percent }}" required>
+                    <label for="turnitin-reference-{{ submission.id }}">Turnitin report or submission reference</label><input id="turnitin-reference-{{ submission.id }}" type="text" name="turnitin_report_reference" maxlength="100" value="{{ submission.turnitin_report_reference }}" required>
+                    <label class="checkbox-row"><input type="checkbox" name="turnitin_confirm" required> I checked both percentages in the Turnitin report for this submitted version.</label>
+                    <p class="muted-note">Each configured screening threshold is capped at 20%. Scores above 20% will be held for academic review.</p>
+                    <button class="primary-btn small" type="submit">Record Turnitin results</button>
+                </form>
+                {% else %}
+                <div class="notice-card"><strong>Turnitin results are waiting.</strong> An administrator must first authorize external project screening data for this institution. The HOD must then check the institutional Turnitin report and record its percentages here.</div>
+                {% endif %}
+            {% endif %}
             <form method="post" class="form-stack">
                 {% csrf_token %}<input type="hidden" name="action" value="human-review"><input type="hidden" name="submission_id" value="{{ submission.id }}"><input type="hidden" name="department_id" value="{{ project_department.id }}">
                 <label for="review-outcome-{{ submission.id }}">Academic review outcome</label>

@@ -2,7 +2,7 @@
 
 import random
 import secrets
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
@@ -86,7 +86,11 @@ def project_policy_snapshot(policy):
         "plagiarism_threshold": str(_bounded_project_threshold(policy.plagiarism_threshold)),
         "ai_threshold": str(_bounded_project_threshold(policy.ai_threshold)),
         "copyleaks_ai_required": bool(policy.copyleaks_ai_required),
-        "gptzero_required": bool(policy.gptzero_required),
+        "turnitin_ai_required": bool(policy.turnitin_ai_required),
+        "turnitin_plagiarism_required": bool(policy.turnitin_plagiarism_required),
+        # New screening runs use Turnitin; this key remains false so old GPTZero
+        # settings cannot accidentally add a third detector to current runs.
+        "gptzero_required": False,
         "require_topic_approval": bool(policy.require_topic_approval),
         "require_supervisor_approval": bool(policy.require_supervisor_approval),
         "require_hod_approval": bool(policy.require_hod_approval),
@@ -486,6 +490,113 @@ def screening_egress_is_authorized(institution_id):
     return bool(approval and approval.authorizes(institution_id, AIDataEgressApproval.Purpose.PROJECT_SCREENING))
 
 
+def record_turnitin_screening_results(
+    *, user, enrollment, submission, screening_run, ai_percent, similarity_percent,
+    report_reference, confirm_report,
+):
+    """Record the scores an authorized HOD read in the institution's Turnitin report."""
+    if not user or not user.is_authenticated or user.institution_id != enrollment.institution_id:
+        raise PermissionDenied("You are not authorized to record results for this project.")
+    require_hod_department(user, enrollment.department_id)
+    if submission.institution_id != user.institution_id or submission.enrollment_id != enrollment.pk:
+        raise PermissionDenied("This submission does not belong to the selected project.")
+    if screening_run.institution_id != user.institution_id or screening_run.submission_id != submission.pk:
+        raise PermissionDenied("This screening report does not belong to the selected submission.")
+    if screening_run.status == ProjectScreeningRun.Status.APPROVED:
+        raise ValidationError("Turnitin results cannot be changed after the screening has been cleared.")
+    if ProjectApproval.all_objects.filter(
+        institution_id=user.institution_id,
+        submission=submission,
+    ).exists():
+        raise ValidationError("Turnitin results cannot be changed after an approval has been recorded for this version.")
+    if not confirm_report:
+        raise ValidationError("Confirm that both percentages were read from this submission's Turnitin report.")
+    if not screening_egress_is_authorized(user.institution_id):
+        raise ValidationError("Institutional project-screening data authorization is required before recording Turnitin results.")
+
+    snapshot = screening_run.policy_snapshot or {}
+    if not (
+        (snapshot.get("ai_screening_enabled", True) and snapshot.get("turnitin_ai_required"))
+        or (snapshot.get("plagiarism_enabled", True) and snapshot.get("turnitin_plagiarism_required"))
+    ):
+        raise ValidationError("Turnitin results are not required by this submission's screening policy.")
+    report_reference = (report_reference or "").strip()
+    if not report_reference or len(report_reference) > 100 or any(ord(char) < 32 for char in report_reference):
+        raise ValidationError("Enter a valid Turnitin report or submission reference (up to 100 characters).")
+
+    parsed_scores = {}
+    for label, value in (("AI Writing", ai_percent), ("Similarity", similarity_percent)):
+        try:
+            score = Decimal(str(value))
+        except (InvalidOperation, TypeError, ValueError) as exc:
+            raise ValidationError(f"Enter a valid Turnitin {label} percentage.") from exc
+        if not score.is_finite() or score < 0 or score > 100:
+            raise ValidationError(f"Turnitin {label} percentage must be between 0 and 100.")
+        parsed_scores[label] = score.quantize(Decimal("0.01"))
+
+    with transaction.atomic():
+        locked_run = ProjectScreeningRun.all_objects.select_for_update().get(
+            pk=screening_run.pk,
+            institution_id=user.institution_id,
+            submission=submission,
+        )
+        if locked_run.status == ProjectScreeningRun.Status.APPROVED:
+            raise ValidationError("Turnitin results cannot be changed after the screening has been cleared.")
+        if not screening_egress_is_authorized(user.institution_id):
+            raise ValidationError("Institutional project-screening data authorization is required before recording Turnitin results.")
+        if ProjectApproval.all_objects.filter(
+            institution_id=user.institution_id,
+            submission=submission,
+        ).exists():
+            raise ValidationError("Turnitin results cannot be changed after an approval has been recorded for this version.")
+        provider_values = {
+            ProjectProviderResult.Provider.TURNITIN_AI: parsed_scores["AI Writing"],
+            ProjectProviderResult.Provider.TURNITIN_PLAGIARISM: parsed_scores["Similarity"],
+        }
+        for provider, score in provider_values.items():
+            result = ProjectProviderResult.all_objects.select_for_update().filter(
+                institution_id=user.institution_id,
+                run=locked_run,
+                provider=provider,
+            ).first()
+            if not result:
+                raise ValidationError("The Turnitin result record is missing for this screening run.")
+            result.status = ProjectProviderResult.Status.COMPLETE
+            result.score_percent = score
+            result.interpretation = "Turnitin report score"
+            result.normalized_report = {
+                "manual_entry": True,
+                "report_reference": report_reference,
+                "recorded_by": user.pk,
+            }
+            result.error_code = ""
+            result.error_message = ""
+            result.started_at = result.started_at or timezone.now()
+            result.completed_at = timezone.now()
+            result.attempts += 1
+            result.save(update_fields=[
+                "status", "score_percent", "interpretation", "normalized_report",
+                "error_code", "error_message", "started_at", "completed_at", "attempts", "updated_at",
+            ])
+
+        AuditLog.objects.create(
+            institution_id=user.institution_id,
+            user=user,
+            action="project_screening_turnitin_results_recorded",
+            description="Recorded the AI Writing and Similarity percentages from the institutional Turnitin report.",
+            object_type="ProjectScreeningRun",
+            object_id=str(locked_run.pk),
+            new_value={
+                "submission_id": submission.pk,
+                "report_reference": report_reference,
+                "ai_percent": str(parsed_scores["AI Writing"]),
+                "similarity_percent": str(parsed_scores["Similarity"]),
+            },
+        )
+        evaluate_screening_run(locked_run)
+        return locked_run
+
+
 def evaluate_screening_run(run):
     """Apply independent provider thresholds without converting failures to zero."""
     policy = project_policy(run.institution_id)
@@ -498,18 +609,34 @@ def evaluate_screening_run(run):
     plagiarism_threshold = _bounded_project_threshold(snapshot.get("plagiarism_threshold", "20.00"))
     ai_threshold = _bounded_project_threshold(snapshot.get("ai_threshold", "20.00"))
     copyleaks_ai_required = snapshot.get("copyleaks_ai_required", True)
-    gptzero_required = snapshot.get("gptzero_required", True)
+    has_turnitin_plan = "turnitin_ai_required" in snapshot or "turnitin_plagiarism_required" in snapshot
+    turnitin_ai_required = snapshot.get("turnitin_ai_required", False)
+    turnitin_plagiarism_required = snapshot.get("turnitin_plagiarism_required", False)
+    # Older runs retain their original GPTZero requirements and results.
+    gptzero_required = snapshot.get("gptzero_required", True) if not has_turnitin_plan else False
     results = {item.provider: item for item in run.provider_results.all()}
     plagiarism_result = results.get(ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM)
-    if plagiarism_result and plagiarism_result.status == ProjectProviderResult.Status.COMPLETE:
-        run.plagiarism_percent = plagiarism_result.score_percent
     required = []
+    required_plagiarism = []
     if plagiarism_enabled:
-        required.append(ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM)
+        required_plagiarism.append(ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM)
+        if turnitin_plagiarism_required:
+            required_plagiarism.append(ProjectProviderResult.Provider.TURNITIN_PLAGIARISM)
+        required.extend(required_plagiarism)
     if ai_enabled and copyleaks_ai_required:
         required.append(ProjectProviderResult.Provider.COPYLEAKS_AI)
+    if ai_enabled and turnitin_ai_required:
+        required.append(ProjectProviderResult.Provider.TURNITIN_AI)
     if ai_enabled and gptzero_required:
         required.append(ProjectProviderResult.Provider.GPTZERO_AI)
+    completed_plagiarism_scores = [
+        results[provider].score_percent
+        for provider in required_plagiarism
+        if provider in results
+        and results[provider].status == ProjectProviderResult.Status.COMPLETE
+        and results[provider].score_percent is not None
+    ]
+    run.plagiarism_percent = max(completed_plagiarism_scores) if completed_plagiarism_scores else None
     for provider in required:
         if provider not in results:
             run.status = ProjectScreeningRun.Status.FAILED_TO_COMPLETE
@@ -541,28 +668,36 @@ def evaluate_screening_run(run):
         run.completed_at = timezone.now()
         run.next_attempt_at = min(retry_times) if retry_times else None
     else:
-        plagiarism = results.get(ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM)
         copyleaks_ai = results.get(ProjectProviderResult.Provider.COPYLEAKS_AI)
+        turnitin_ai = results.get(ProjectProviderResult.Provider.TURNITIN_AI)
         gptzero_ai = results.get(ProjectProviderResult.Provider.GPTZERO_AI)
-        if plagiarism_result and plagiarism_enabled and plagiarism_result.score_percent is None:
+        if any(
+            results[provider].score_percent is None
+            for provider in required_plagiarism
+            if provider in results and results[provider].status == ProjectProviderResult.Status.COMPLETE
+        ):
             run.status = ProjectScreeningRun.Status.FAILED_TO_COMPLETE
             run.decision = "plagiarism_score_missing"
             run.completed_at = timezone.now()
         elif any(
             item and item.status == ProjectProviderResult.Status.COMPLETE and item.score_percent is None
-            for item in (copyleaks_ai, gptzero_ai)
+            for item in (copyleaks_ai, turnitin_ai, gptzero_ai)
         ):
             run.status = ProjectScreeningRun.Status.FAILED_TO_COMPLETE
             run.decision = "ai_score_missing"
             run.completed_at = timezone.now()
         else:
-            plagiarism_high = bool(
-                plagiarism_enabled and plagiarism_result
-                and plagiarism_result.score_percent > plagiarism_threshold
+            plagiarism_high = any(
+                results[provider].score_percent > plagiarism_threshold
+                for provider in required_plagiarism
+                if provider in results
+                and results[provider].status == ProjectProviderResult.Status.COMPLETE
+                and results[provider].score_percent is not None
             )
             ai_results = [
                 item for item, required_flag in (
                     (copyleaks_ai, copyleaks_ai_required),
+                    (turnitin_ai, turnitin_ai_required),
                     (gptzero_ai, gptzero_required),
                 ) if ai_enabled and required_flag
             ]
@@ -645,9 +780,13 @@ def defence_eligibility(enrollment):
             required_providers = []
             if plagiarism_enabled:
                 required_providers.append(ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM)
+                if screening_snapshot.get("turnitin_plagiarism_required", False):
+                    required_providers.append(ProjectProviderResult.Provider.TURNITIN_PLAGIARISM)
             if ai_enabled and screening_snapshot.get("copyleaks_ai_required", policy.copyleaks_ai_required):
                 required_providers.append(ProjectProviderResult.Provider.COPYLEAKS_AI)
-            if ai_enabled and screening_snapshot.get("gptzero_required", policy.gptzero_required):
+            if ai_enabled and screening_snapshot.get("turnitin_ai_required", False):
+                required_providers.append(ProjectProviderResult.Provider.TURNITIN_AI)
+            if ai_enabled and "turnitin_ai_required" not in screening_snapshot and screening_snapshot.get("gptzero_required", policy.gptzero_required):
                 required_providers.append(ProjectProviderResult.Provider.GPTZERO_AI)
             available_results = {item.provider: item for item in run.provider_results.all()}
             if any(
@@ -769,9 +908,13 @@ def create_project_review(*, user, enrollment, kind, outcome, explanation, submi
         required_providers = []
         if snapshot.get("plagiarism_enabled", True):
             required_providers.append(ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM)
+            if snapshot.get("turnitin_plagiarism_required", False):
+                required_providers.append(ProjectProviderResult.Provider.TURNITIN_PLAGIARISM)
         if snapshot.get("ai_screening_enabled", True) and snapshot.get("copyleaks_ai_required", True):
             required_providers.append(ProjectProviderResult.Provider.COPYLEAKS_AI)
-        if snapshot.get("ai_screening_enabled", True) and snapshot.get("gptzero_required", True):
+        if snapshot.get("ai_screening_enabled", True) and snapshot.get("turnitin_ai_required", False):
+            required_providers.append(ProjectProviderResult.Provider.TURNITIN_AI)
+        if snapshot.get("ai_screening_enabled", True) and "turnitin_ai_required" not in snapshot and snapshot.get("gptzero_required", True):
             required_providers.append(ProjectProviderResult.Provider.GPTZERO_AI)
         provider_results = {item.provider: item for item in screening_run.provider_results.all()}
         if any(

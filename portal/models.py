@@ -2758,6 +2758,9 @@ class ProjectPolicy(TimeStampedModel):
         validators=[MinValueValidator(Decimal("0.00")), MaxValueValidator(Decimal("20.00"))],
     )
     copyleaks_ai_required = models.BooleanField(default=True)
+    turnitin_ai_required = models.BooleanField(default=True)
+    turnitin_plagiarism_required = models.BooleanField(default=True)
+    # Kept so historical screening snapshots and provider records remain readable.
     gptzero_required = models.BooleanField(default=True)
     academic_session = models.ForeignKey(
         AcademicSession, null=True, blank=True, on_delete=models.SET_NULL,
@@ -3079,6 +3082,8 @@ class ProjectProviderResult(TimeStampedModel):
     class Provider(models.TextChoices):
         COPYLEAKS_PLAGIARISM = "copyleaks_plagiarism", "Copyleaks plagiarism"
         COPYLEAKS_AI = "copyleaks_ai", "Copyleaks AI detector"
+        TURNITIN_PLAGIARISM = "turnitin_plagiarism", "Turnitin Similarity"
+        TURNITIN_AI = "turnitin_ai", "Turnitin AI Writing"
         GPTZERO_AI = "gptzero_ai", "GPTZero AI detector"
 
     class Status(models.TextChoices):

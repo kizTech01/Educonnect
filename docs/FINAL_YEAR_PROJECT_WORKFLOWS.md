@@ -31,17 +31,21 @@ the HOD can record defence clearance.
 
 ## Screening setup
 
-1. Add `COPYLEAKS_EMAIL`, `COPYLEAKS_API_KEY`, `GPTZERO_API_KEY`, and a public
-   HTTPS `PROJECT_SCREENING_WEBHOOK_BASE_URL` to deployment secrets. Keep the
+1. Add `COPYLEAKS_EMAIL`, `COPYLEAKS_API_KEY`, and a public HTTPS
+   `PROJECT_SCREENING_WEBHOOK_BASE_URL` to deployment secrets. Keep the
    provider sandbox setting enabled while integrating and disable it only for
-   live scans.
+   live scans. `GPTZERO_API_KEY` is retained only for already-created legacy
+   screening runs; new runs use Turnitin.
 2. Deploy the `project-screening-worker` service from
    `compose.production.yaml`. It processes the durable database queue outside
    web requests and can safely resume expired work leases.
 3. An institution admin opens **Project validation settings**, enables the
    chosen providers and thresholds, reviews the data egress disclosure, and
-   explicitly grants the purpose-specific screening approval. Credentials
-   alone never authorize sending student documents to a provider.
+   explicitly grants the purpose-specific screening approval. Copyleaks is
+   called by the worker. An authorized HOD submits the same document to the
+   institution's Turnitin account and records its AI Writing and Similarity
+   percentages from the report. Credentials alone never authorize sending
+   student documents to a provider.
 4. Keep provider results and their encrypted raw payloads accessible only to
    the student, assigned supervisor, and authorized HOD. Revoke the institutional
    egress approval from the same settings page to stop future provider calls.
@@ -52,9 +56,9 @@ configured threshold, the run requires academic review. All required provider
 results must complete before a run passes; provider failures, absent scores,
 missing credentials, and disabled egress are never treated as zero scores.
 Copyleaks’ detailed export is collected asynchronously, including the scanned
-text and match positions used to show passage excerpts. GPTZero document
-screening is rejected when extracted content exceeds its documented character
-limit so a truncated scan cannot be presented as a complete result.
+text and match positions used to show passage excerpts. Turnitin percentages
+are recorded as separate manual report results; its Similarity percentage is
+never used as the AI Writing percentage.
 
 ## Operational notes
 
@@ -74,7 +78,7 @@ Provider integration details are based on the official
 [Copyleaks authentication](https://docs.copyleaks.com/using-the-apis/authentication/),
 [Copyleaks scan and report export guide](https://docs.copyleaks.com/guides/authenticity/detect-plagiarism-text/),
 [Copyleaks custom report guide](https://docs.copyleaks.com/guides/display/build-custom-report),
-and [GPTZero API reference](https://docs.gptzero.me/api-reference/).
+and [Turnitin Core API workflow](https://developers.turnitin.com/turnitin-core-api/migrating-from-ephorus-api).
 
 ## Architecture and role boundaries
 
@@ -130,16 +134,19 @@ capped when their decisions are evaluated.
 | Any required provider is queued or still processing | Await provider; no clearance |
 | A required provider errors, omits a score, or is missing | Incomplete or provider error; no zero score is substituted |
 
-## Turnitin AI detection limitation
+## Turnitin report workflow
 
 Turnitin's Core API supports Similarity Report submission and a Cloud Viewer,
 but Turnitin currently does not expose the AI Writing score to custom API
 integrations. The AI report can be viewed in Turnitin's Similarity Report when
-the institution has the required Originality license enabled. EduConnect keeps
-its existing GPTZero detector active until an institution-approved Turnitin
-workflow can supply an AI score that EduConnect is permitted to evaluate. Do
-not label a Turnitin Similarity score as an AI score; the two percentages
-measure different things.
+the institution has the required license enabled. EduConnect therefore does
+not claim an automated Turnitin API scan: an authorized HOD submits the
+document through the institution's Turnitin account, reads both values in the
+report, and records them in the project review page. The report reference and
+the HOD's identity are audited. Do not label a Turnitin Similarity score as an
+AI score; the two percentages measure different things. New runs combine
+Copyleaks' automated plagiarism and AI results with the separately entered
+Turnitin Similarity and AI Writing results.
 
 References: [Turnitin Core API workflow](https://developers.turnitin.com/turnitin-core-api/migrating-from-ephorus-api), [AI Writing score in a custom API integration](https://helpcenter.turnitin.com/hc/en-us/articles/49302416618637-How-do-I-display-and-access-the-AI-Writing-score-in-a-custom-API-integration), and [Turnitin AI report guidance](https://guides.turnitin.com/hc/en-us/articles/22774058814093-Using-the-AI-Writing-Report).
 
@@ -165,12 +172,12 @@ or push delivery is unavailable.
 
 The institution settings page shows the last 30 days of provider result counts,
 provider-reported credits, and provider-reported costs by currency. It does not
-estimate provider prices. Copyleaks returns credits with completed scans. The
-current GPTZero adapter does not attribute billing-cycle usage to an individual
-project; its official API exposes plan-level usage statistics separately. A
-missing amount or credit value means the provider did not return that value to
-this adapter. See the [GPTZero usage stats reference](https://docs.gptzero.me/api-reference/#GET/v3/usage-stats)
-and [Copyleaks scanned document fields](https://docs.copyleaks.com/reference/data-types/authenticity/scanned-document).
+estimate provider prices. Copyleaks returns credits with completed scans.
+Turnitin results are entered from the institutional report and have no
+provider-reported costs in EduConnect. GPTZero usage data remains relevant only
+to legacy runs. A missing amount or credit value means the provider did not
+return that value to this adapter. See the [Copyleaks scanned document
+fields](https://docs.copyleaks.com/reference/data-types/authenticity/scanned-document).
 
 Useful checks and commands:
 
@@ -183,12 +190,12 @@ python manage.py run_project_screening_worker --sleep 5
 ```
 
 The project workflow regression suite uses mocked provider responses and
-authenticated callback payloads. It does not make live Copyleaks or GPTZero
+authenticated callback payloads. It does not make live Copyleaks or Turnitin
 requests. Before production egress is enabled, configure secrets privately,
-confirm outbound HTTPS access and the public callback route, test both providers
-in their sandbox/test environment, and verify returned credits and callback
-artifacts. The repository cannot verify provider credentials or live service
-availability on its own.
+confirm outbound HTTPS access and the public callback route, test Copyleaks in
+its sandbox, and verify that authorized HODs can use the institution's Turnitin
+report and record both scores. The repository cannot verify provider
+credentials, Turnitin licensing, or live service availability on its own.
 
 If a student sees “awaiting provider”, check the worker is running and inspect
 the provider result state from the HOD project detail page. For an

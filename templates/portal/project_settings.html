@@ -10,10 +10,12 @@
         <div class="split-layout">
             <div class="form-stack">
                 <label class="checkbox-row"><input type="checkbox" name="enabled" {% if project_policy.enabled %}checked{% endif %}> Enable project supervision</label>
-                <label class="checkbox-row"><input type="checkbox" name="plagiarism_enabled" {% if project_policy.plagiarism_enabled %}checked{% endif %}> Require Copyleaks plagiarism screening</label>
+                <label class="checkbox-row"><input type="checkbox" name="plagiarism_enabled" {% if project_policy.plagiarism_enabled %}checked{% endif %}> Require plagiarism and similarity screening</label>
                 <label class="checkbox-row"><input type="checkbox" name="ai_screening_enabled" {% if project_policy.ai_screening_enabled %}checked{% endif %}> Require AI screening</label>
                 <label class="checkbox-row"><input type="checkbox" name="copyleaks_ai_required" {% if project_policy.copyleaks_ai_required %}checked{% endif %}> Require Copyleaks AI detection</label>
-                <label class="checkbox-row"><input type="checkbox" name="gptzero_required" {% if project_policy.gptzero_required %}checked{% endif %}> Require GPTZero AI detection</label>
+                <label class="checkbox-row"><input type="checkbox" name="turnitin_ai_required" {% if project_policy.turnitin_ai_required %}checked{% endif %}> Require Turnitin AI Writing result</label>
+                <label class="checkbox-row"><input type="checkbox" name="turnitin_plagiarism_required" {% if project_policy.turnitin_plagiarism_required %}checked{% endif %}> Require Turnitin Similarity result</label>
+                <p class="muted-note">Copyleaks results run automatically. An authorized HOD records both Turnitin percentages after checking the institution's Turnitin report.</p>
                 <label for="project-session-settings">Academic session</label>
                 <select id="project-session-settings" name="academic_session"><option value="">Use current session</option>{% for session in project_sessions %}<option value="{{ session.id }}" {% if project_policy.academic_session_id == session.id %}selected{% endif %}>{{ session.name }}</option>{% endfor %}</select>
                 <label for="project-deadline">Submission deadline</label>
@@ -41,13 +43,13 @@
 </section>
 
 <section class="panel-card">
-    <div class="panel-head"><div><h2>External screening data authorization</h2><p class="muted-note">Project documents remain in private storage. This approval separately authorizes sending only a submitted project document to Copyleaks and GPTZero for the enabled checks.</p></div>
+    <div class="panel-head"><div><h2>External screening data authorization</h2><p class="muted-note">Project documents remain in private storage. Approval permits the screening worker to send documents to Copyleaks and authorizes institutional HODs to submit them to the institution's Turnitin account for enabled checks. EduConnect does not upload documents to Turnitin or retrieve its report scores automatically.</p></div>
         {% if project_egress_authorized %}<span class="status-pill success">Authorized until {{ project_egress_approval.expires_at|date:"M j, Y" }}</span>{% else %}<span class="status-pill warning">Not authorized</span>{% endif %}
     </div>
     {% if project_egress_approval %}<p>Approval history: {% if project_egress_approval.revoked_at %}revoked {{ project_egress_approval.revoked_at|date:"M j, Y H:i" }}{% elif project_egress_approval.expires_at %}expires {{ project_egress_approval.expires_at|date:"M j, Y H:i" }}{% else %}inactive{% endif %}{% if project_egress_approval.approved_by %} · granted by {{ project_egress_approval.approved_by.full_name }}{% endif %}</p>{% endif %}
     <div class="project-provider-grid">
         <article class="metric-card"><span>Copyleaks credentials</span><strong>{% if project_credentials.copyleaks %}Configured{% else %}Missing{% endif %}</strong></article>
-        <article class="metric-card"><span>GPTZero credentials</span><strong>{% if project_credentials.gptzero %}Configured{% else %}Missing{% endif %}</strong></article>
+        <article class="metric-card"><span>Turnitin workflow</span><strong>{% if project_credentials.turnitin_manual %}HOD report entry{% else %}Unavailable{% endif %}</strong></article>
         <article class="metric-card"><span>Public HTTPS callback URL</span><strong>{% if project_credentials.webhook %}Configured{% else %}Missing{% endif %}</strong></article>
     </div>
     <form method="post" class="inline-form">
@@ -66,7 +68,7 @@
     <div class="panel-head"><div><h2>Provider usage and reported costs</h2><p class="muted-note">Usage from the last 30 days. Totals use only values returned by a provider; EduConnect does not estimate prices.</p></div></div>
     <div class="table-wrap"><table><thead><tr><th>Provider</th><th>Provider results with attempts</th><th>Credits reported</th><th>Cost reported</th></tr></thead><tbody>
         {% for row in project_recent_usage %}
-        <tr><td>{% if row.provider == "copyleaks_plagiarism" %}Copyleaks plagiarism{% elif row.provider == "copyleaks_ai" %}Copyleaks AI{% else %}GPTZero AI{% endif %}</td><td>{{ row.screening_count }}</td><td>{{ row.provider_credits|default:"Not reported" }}</td><td>{% if row.reported_cost != None %}{{ row.reported_cost }} {{ row.cost_currency|default:"" }}{% else %}Not reported{% endif %}</td></tr>
+        <tr><td>{% if row.provider == "copyleaks_plagiarism" %}Copyleaks plagiarism{% elif row.provider == "copyleaks_ai" %}Copyleaks AI{% elif row.provider == "turnitin_plagiarism" %}Turnitin Similarity{% elif row.provider == "turnitin_ai" %}Turnitin AI Writing{% else %}GPTZero AI (legacy){% endif %}</td><td>{{ row.screening_count }}</td><td>{{ row.provider_credits|default:"Not reported" }}</td><td>{% if row.reported_cost != None %}{{ row.reported_cost }} {{ row.cost_currency|default:"" }}{% else %}Not reported{% endif %}</td></tr>
         {% empty %}<tr><td colspan="4">No provider usage has been recorded in the last 30 days.</td></tr>{% endfor %}
     </tbody></table></div>
 </section>

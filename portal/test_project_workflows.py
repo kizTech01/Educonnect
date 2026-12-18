@@ -51,6 +51,7 @@ from .project_services import (
     evaluate_screening_run,
     publish_project_allocation,
     record_project_approval,
+    record_turnitin_screening_results,
     reassign_project_student,
 )
 from .project_storage import PrivateFileSystemStorage
@@ -358,6 +359,65 @@ class ProjectWorkflowTests(TestCase):
             provider=ProjectProviderResult.Provider.COPYLEAKS_AI,
         ).update(score_percent=Decimal("20.01"))
         self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT)
+
+    def test_turnitin_ai_and_similarity_scores_are_recorded_and_combined_with_copyleaks(self):
+        administrator = User.objects.create_user(
+            username="turnitin-egress-admin", password="pass1234", role=User.Role.ADMIN, is_approved=True,
+        )
+        AIDataEgressApproval.all_objects.create(
+            institution=self.institution,
+            purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
+            approved_by=administrator,
+            approved_at=timezone.now(),
+            expires_at=timezone.now() + timedelta(days=30),
+        )
+        submission = self.make_submission()
+        run = ProjectScreeningRun.all_objects.create(
+            institution=self.institution,
+            submission=submission,
+            status=ProjectScreeningRun.Status.AWAITING_PROVIDER,
+            policy_snapshot={
+                "plagiarism_enabled": True,
+                "ai_screening_enabled": True,
+                "copyleaks_ai_required": True,
+                "turnitin_ai_required": True,
+                "turnitin_plagiarism_required": True,
+                "plagiarism_threshold": "20.00",
+                "ai_threshold": "20.00",
+            },
+        )
+        provider_scores = {
+            ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM: Decimal("8.00"),
+            ProjectProviderResult.Provider.COPYLEAKS_AI: Decimal("10.00"),
+        }
+        for provider in ProjectProviderResult.Provider.values:
+            complete = provider in provider_scores
+            ProjectProviderResult.all_objects.create(
+                institution=self.institution,
+                run=run,
+                provider=provider,
+                status=ProjectProviderResult.Status.COMPLETE if complete else ProjectProviderResult.Status.QUEUED,
+                score_percent=provider_scores.get(provider),
+            )
+
+        record_turnitin_screening_results(
+            user=self.hod,
+            enrollment=self.enrollment,
+            submission=submission,
+            screening_run=run,
+            ai_percent="21.25",
+            similarity_percent="15.50",
+            report_reference="turnitin-report-123",
+            confirm_report=True,
+        )
+        run.refresh_from_db()
+        turnitin_ai = run.provider_results.get(provider=ProjectProviderResult.Provider.TURNITIN_AI)
+        turnitin_similarity = run.provider_results.get(provider=ProjectProviderResult.Provider.TURNITIN_PLAGIARISM)
+        self.assertEqual(turnitin_ai.status, ProjectProviderResult.Status.COMPLETE)
+        self.assertEqual(turnitin_ai.score_percent, Decimal("21.25"))
+        self.assertEqual(turnitin_similarity.score_percent, Decimal("15.50"))
+        self.assertEqual(run.status, ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT)
+        self.assertTrue(AuditLog.objects.filter(action="project_screening_turnitin_results_recorded").exists())
 
     def test_project_policy_rejects_thresholds_above_twenty_percent(self):
         for field in ("plagiarism_threshold", "ai_threshold"):

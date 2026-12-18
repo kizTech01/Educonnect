@@ -56,9 +56,11 @@ from .project_services import (
     project_session,
     publish_project_allocation,
     record_project_approval,
+    record_turnitin_screening_results,
     registered_final_year_students,
     reassign_project_student,
     require_hod_department,
+    screening_egress_is_authorized,
     student_is_final_year,
 )
 from .services import create_alert
@@ -115,6 +117,37 @@ def _enrollment_view_data(enrollment):
         .prefetch_related("screening_run__provider_results", "reviews", "approvals")
         .order_by("-submitted_at", "-version")
     )
+    for submission in submissions:
+        try:
+            screening_run = submission.screening_run
+        except ProjectScreeningRun.DoesNotExist:
+            submission.turnitin_entry_pending = False
+            continue
+        turnitin_results = {
+            result.provider: result
+            for result in screening_run.provider_results.all()
+            if result.provider in {
+                ProjectProviderResult.Provider.TURNITIN_AI,
+                ProjectProviderResult.Provider.TURNITIN_PLAGIARISM,
+            }
+        }
+        submission.turnitin_entry_pending = any(
+            result.status != ProjectProviderResult.Status.COMPLETE
+            and result.status != ProjectProviderResult.Status.NOT_REQUIRED
+            for result in turnitin_results.values()
+        )
+        policy_snapshot = screening_run.policy_snapshot or {}
+        submission.turnitin_entry_required = bool(
+            (policy_snapshot.get("ai_screening_enabled", True) and policy_snapshot.get("turnitin_ai_required", False))
+            or (policy_snapshot.get("plagiarism_enabled", True) and policy_snapshot.get("turnitin_plagiarism_required", False))
+        )
+        submission.turnitin_entry_pending = submission.turnitin_entry_pending and submission.turnitin_entry_required
+        submission.turnitin_ai_percent = turnitin_results.get(ProjectProviderResult.Provider.TURNITIN_AI).score_percent if turnitin_results.get(ProjectProviderResult.Provider.TURNITIN_AI) else ""
+        submission.turnitin_similarity_percent = turnitin_results.get(ProjectProviderResult.Provider.TURNITIN_PLAGIARISM).score_percent if turnitin_results.get(ProjectProviderResult.Provider.TURNITIN_PLAGIARISM) else ""
+        submission.turnitin_report_reference = next(
+            (result.normalized_report.get("report_reference", "") for result in turnitin_results.values() if result.normalized_report.get("report_reference")),
+            "",
+        )
     eligible, clearance_reasons, final_submission = defence_eligibility(enrollment)
     defence_decision = ProjectApproval.all_objects.filter(
         institution_id=enrollment.institution_id,
@@ -813,6 +846,24 @@ def project_hod_student_detail(request, enrollment_id):
                     explanation=request.POST.get("explanation"),
                 )
                 messages.success(request, "The academic screening review was recorded and audited.")
+            elif action == "turnitin-results":
+                submission = get_object_or_404(
+                    ProjectSubmission.all_objects,
+                    pk=request.POST.get("submission_id"),
+                    enrollment=enrollment,
+                )
+                run = get_object_or_404(ProjectScreeningRun.all_objects, submission=submission)
+                record_turnitin_screening_results(
+                    user=request.user,
+                    enrollment=enrollment,
+                    submission=submission,
+                    screening_run=run,
+                    ai_percent=request.POST.get("turnitin_ai_percent"),
+                    similarity_percent=request.POST.get("turnitin_similarity_percent"),
+                    report_reference=request.POST.get("turnitin_report_reference"),
+                    confirm_report=request.POST.get("turnitin_confirm") == "on",
+                )
+                messages.success(request, "Turnitin AI Writing and Similarity results were recorded and screening was updated.")
             elif action in {"department-approval", "defence-approval"}:
                 submission = get_object_or_404(ProjectSubmission.all_objects, pk=request.POST.get("submission_id"), enrollment=enrollment, kind=ProjectSubmission.Kind.FINAL)
                 record_project_approval(
@@ -836,6 +887,7 @@ def project_hod_student_detail(request, enrollment_id):
         "Project record",
         project_department=department,
         project_supervisors=eligible_project_supervisors(department),
+        project_egress_authorized=screening_egress_is_authorized(request.user.institution_id),
         **data,
     ))
 
@@ -852,7 +904,9 @@ def project_settings(request):
                 policy.plagiarism_enabled = request.POST.get("plagiarism_enabled") == "on"
                 policy.ai_screening_enabled = request.POST.get("ai_screening_enabled") == "on"
                 policy.copyleaks_ai_required = request.POST.get("copyleaks_ai_required") == "on"
-                policy.gptzero_required = request.POST.get("gptzero_required") == "on"
+                policy.turnitin_ai_required = request.POST.get("turnitin_ai_required") == "on"
+                policy.turnitin_plagiarism_required = request.POST.get("turnitin_plagiarism_required") == "on"
+                policy.gptzero_required = False
                 policy.require_topic_approval = request.POST.get("require_topic_approval") == "on"
                 policy.require_supervisor_approval = request.POST.get("require_supervisor_approval") == "on"
                 policy.require_hod_approval = request.POST.get("require_hod_approval") == "on"
@@ -878,6 +932,8 @@ def project_settings(request):
                         "enabled": policy.enabled,
                         "plagiarism_threshold": str(policy.plagiarism_threshold),
                         "ai_threshold": str(policy.ai_threshold),
+                        "turnitin_ai_required": policy.turnitin_ai_required,
+                        "turnitin_plagiarism_required": policy.turnitin_plagiarism_required,
                         "session_id": policy.academic_session_id,
                     },
                 )
@@ -960,7 +1016,7 @@ def project_settings(request):
     ).order_by("provider", "cost_currency")
     credentials = {
         "copyleaks": bool(os.getenv("COPYLEAKS_EMAIL", "").strip() and os.getenv("COPYLEAKS_API_KEY", "").strip()),
-        "gptzero": bool(os.getenv("GPTZERO_API_KEY", "").strip()),
+        "turnitin_manual": True,
         "webhook": os.getenv("PROJECT_SCREENING_WEBHOOK_BASE_URL", "").strip().startswith("https://"),
     }
     return render(request, "portal/project_settings.html", _make_context(
