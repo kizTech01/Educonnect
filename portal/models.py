@@ -5,7 +5,7 @@ import mimetypes
 from uuid import uuid4
 
 from django.contrib.auth.models import AbstractUser, UserManager
-from django.core.validators import FileExtensionValidator
+from django.core.validators import FileExtensionValidator, MinValueValidator
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.utils import timezone
@@ -397,6 +397,11 @@ class Department(TimeStampedModel):
     name = models.CharField(max_length=150)
     code = models.CharField(max_length=20)
     description = models.TextField(blank=True)
+    duration_years = models.PositiveSmallIntegerField(
+        default=4,
+        validators=[MinValueValidator(1)],
+        help_text="Used when a student is not assigned to a programme.",
+    )
 
     class Meta:
         ordering = ["name"]
@@ -564,6 +569,30 @@ class User(AbstractUser):
     @property
     def full_name(self):
         return self.get_full_name() or self.username
+
+    @property
+    def project_duration_years(self):
+        """Return the student's programme length, falling back to department."""
+        if self.programme_id:
+            return self.programme.duration_years
+        if self.department_id:
+            return self.department.duration_years
+        return None
+
+    @property
+    def project_eligible_level(self):
+        """The final-year level derived from this student's academic structure."""
+        duration = self.project_duration_years
+        return str(duration * 100) if duration else ""
+
+    @property
+    def is_project_eligible(self):
+        """Whether this student is in the final year of their programme."""
+        return (
+            self.role == self.Role.STUDENT
+            and bool(self.project_eligible_level)
+            and self.level == self.project_eligible_level
+        )
 
     def __str__(self):
         return self.full_name
@@ -1970,7 +1999,11 @@ class Programme(TimeStampedModel):
     name = models.CharField(max_length=180)
     code = models.CharField(max_length=30)
     award = models.CharField(max_length=80, blank=True)
-    duration_years = models.PositiveSmallIntegerField(default=4)
+    duration_years = models.PositiveSmallIntegerField(
+        default=4,
+        validators=[MinValueValidator(1)],
+        help_text="Programme length used to determine the final-year project level.",
+    )
     is_active = models.BooleanField(default=True)
 
     class Meta:

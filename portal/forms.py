@@ -176,7 +176,7 @@ class MultipleFileField(forms.FileField):
 class DepartmentForm(StyledModelForm):
     class Meta:
         model = Department
-        fields = ["faculty", "name", "description"]
+        fields = ["faculty", "name", "description", "duration_years"]
 
     def save(self, commit=True):
         department = super().save(commit=False)

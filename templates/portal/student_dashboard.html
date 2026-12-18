@@ -29,6 +29,14 @@
 </section>
 {% endif %}
 
+{% if project_eligible %}
+<section class="panel-card" id="project-access">
+    <div class="panel-head"><h2>Project</h2></div>
+    <p class="muted-note">Project access is enabled for your final-year level ({{ project_eligible_level }}). Your {{ project_duration_years }}-year programme determines the eligible year.</p>
+    <a href="{% url 'portal:student-courses' %}" class="ghost-btn small">Open course registration</a>
+</section>
+{% endif %}
+
 <section class="split-layout">
     <div class="panel-card">
         <div class="panel-head">

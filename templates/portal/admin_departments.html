@@ -37,6 +37,7 @@
                     <th>Name</th>
                     <th>Faculty</th>
                     <th>Code</th>
+                    <th>Duration</th>
                     <th>Courses</th>
                     <th>Automation files</th>
                     <th></th>
@@ -48,6 +49,7 @@
                         <td>{{ department.name }}</td>
                         <td>{{ department.faculty.name }}</td>
                         <td>{{ department.code }}</td>
+                        <td>{{ department.duration_years }} year{{ department.duration_years|pluralize }}</td>
                         <td>{{ department.course_total }}</td>
                         <td class="actions-cell">
                             <form method="post" enctype="multipart/form-data" action="{% url 'portal:admin-departments' %}" class="stack-form">

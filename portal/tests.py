@@ -1774,6 +1774,56 @@ class DashboardAndCourseFlowTests(TestCase):
 
         self.assertNotIn("Downloads", labels)
 
+    def test_project_menu_uses_programme_duration_then_department_duration(self):
+        self.department.duration_years = 5
+        self.department.save(update_fields=["duration_years", "updated_at"])
+        self.student.level = "400"
+        self.student.save(update_fields=["level"])
+        self.client.force_login(self.student)
+
+        response = self.client.get(reverse("portal:student-dashboard"))
+        self.assertNotContains(response, "Project")
+
+        self.student.level = "500"
+        self.student.save(update_fields=["level"])
+        response = self.client.get(reverse("portal:student-dashboard"))
+        self.assertContains(response, "Project")
+        self.assertContains(response, 'id="project-access"', html=False)
+
+        programme = Programme.objects.create(
+            department=self.department,
+            name="Four Year Computing",
+            code="BSC-4YR",
+            duration_years=4,
+        )
+        self.student.programme = programme
+        self.student.level = "400"
+        self.student.save(update_fields=["programme", "level"])
+        response = self.client.get(reverse("portal:student-dashboard"))
+        self.assertContains(response, "Project")
+
+        self.student.level = "500"
+        self.student.save(update_fields=["level"])
+        response = self.client.get(reverse("portal:student-dashboard"))
+        self.assertNotContains(response, "Project")
+
+    def test_admin_can_create_department_with_its_duration(self):
+        self.client.force_login(self.admin)
+        response = self.client.post(
+            reverse("portal:admin-departments"),
+            {
+                "action": "create-department",
+                "faculty": self.department.faculty_id,
+                "name": "Architecture",
+                "description": "",
+                "duration_years": "5",
+            },
+        )
+
+        self.assertRedirects(response, reverse("portal:admin-departments"))
+        department = Department.objects.get(name="Architecture")
+        self.assertEqual(department.duration_years, 5)
+
     def test_lecturer_sidebar_uses_paid_courses_label(self):
         request = self.factory.get(reverse("portal:lecturer-dashboard"))
         request.user = self.lecturer

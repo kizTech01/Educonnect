@@ -1145,6 +1145,12 @@ def sidebar_links(request):
             {"label": "Timetable and Handbook", "url_name": "portal:student-documents"},
             {"label": "Profile", "url_name": "portal:profile"},
         ]
+        if request.user.is_project_eligible:
+            links.insert(1, {
+                "label": "Project",
+                "url": f'{reverse("portal:student-dashboard")}#project-access',
+                "active": False,
+            })
         links.insert(-1, {"label": "EduConnect AI", "url_name": "portal:ai-assistant"})
     if selected_role in {User.Role.HOD, User.Role.EXAM_OFFICER}:
         links.append({"label": "Profile", "url_name": "portal:profile"})
@@ -3903,6 +3909,9 @@ def student_dashboard(request):
         paid_downloads=paid_downloads,
         outstanding_download_payments=pending_paid_courses,
         programme=request.user.programme,
+        project_eligible=request.user.is_project_eligible,
+        project_duration_years=request.user.project_duration_years,
+        project_eligible_level=request.user.project_eligible_level,
     )
     return render(request, "portal/student_dashboard.html", context)
 
