@@ -328,6 +328,45 @@ class ProjectWorkflowTests(TestCase):
         providers[ProjectProviderResult.Provider.GPTZERO_AI].save(update_fields=["status"])
         self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.AWAITING_PROVIDER)
 
+    def test_screening_threshold_is_capped_at_twenty_even_for_old_policy_snapshots(self):
+        submission = self.make_submission()
+        run = ProjectScreeningRun.all_objects.create(
+            institution=self.institution,
+            submission=submission,
+            status=ProjectScreeningRun.Status.RUNNING,
+            policy_snapshot={
+                "plagiarism_enabled": True,
+                "ai_screening_enabled": True,
+                "copyleaks_ai_required": True,
+                "gptzero_required": True,
+                "plagiarism_threshold": "99.00",
+                "ai_threshold": "99.00",
+            },
+        )
+        for provider in ProjectProviderResult.Provider.values:
+            ProjectProviderResult.all_objects.create(
+                institution=self.institution,
+                run=run,
+                provider=provider,
+                status=ProjectProviderResult.Status.COMPLETE,
+                score_percent=Decimal("20.00"),
+            )
+        self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.PASSED)
+
+        ProjectProviderResult.all_objects.filter(
+            run=run,
+            provider=ProjectProviderResult.Provider.COPYLEAKS_AI,
+        ).update(score_percent=Decimal("20.01"))
+        self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT)
+
+    def test_project_policy_rejects_thresholds_above_twenty_percent(self):
+        for field in ("plagiarism_threshold", "ai_threshold"):
+            with self.subTest(field=field):
+                policy = ProjectPolicy(institution=self.institution)
+                setattr(policy, field, Decimal("20.01"))
+                with self.assertRaises(ValidationError):
+                    policy.save()
+
     def test_screening_notifications_are_deduplicated(self):
         submission = self.make_submission()
         run = ProjectScreeningRun.all_objects.create(

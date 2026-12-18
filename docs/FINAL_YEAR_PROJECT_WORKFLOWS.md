@@ -115,9 +115,11 @@ the workflow does not claim files have been virus-scanned.
 
 ## Screening decision rules
 
-Each configured provider keeps its own score and report. The threshold is
-independent for plagiarism and AI detection; a score exactly at the threshold
-passes, and only a score above it is a hold.
+Each configured provider keeps its own score and report. Plagiarism and AI
+thresholds are independently configurable from 0% through 20%. A score exactly
+at the threshold passes; a score above it is a hold. Existing saved thresholds
+above 20% are reduced to 20% during migration, and old screening snapshots are
+capped when their decisions are evaluated.
 
 | Required result | Decision |
 | --- | --- |
@@ -127,6 +129,19 @@ passes, and only a score above it is a hold.
 | The required AI providers fall on opposite sides of threshold | Hold for human review |
 | Any required provider is queued or still processing | Await provider; no clearance |
 | A required provider errors, omits a score, or is missing | Incomplete or provider error; no zero score is substituted |
+
+## Turnitin AI detection limitation
+
+Turnitin's Core API supports Similarity Report submission and a Cloud Viewer,
+but Turnitin currently does not expose the AI Writing score to custom API
+integrations. The AI report can be viewed in Turnitin's Similarity Report when
+the institution has the required Originality license enabled. EduConnect keeps
+its existing GPTZero detector active until an institution-approved Turnitin
+workflow can supply an AI score that EduConnect is permitted to evaluate. Do
+not label a Turnitin Similarity score as an AI score; the two percentages
+measure different things.
+
+References: [Turnitin Core API workflow](https://developers.turnitin.com/turnitin-core-api/migrating-from-ephorus-api), [AI Writing score in a custom API integration](https://helpcenter.turnitin.com/hc/en-us/articles/49302416618637-How-do-I-display-and-access-the-AI-Writing-score-in-a-custom-API-integration), and [Turnitin AI report guidance](https://guides.turnitin.com/hc/en-us/articles/22774058814093-Using-the-AI-Writing-Report).
 
 Only an explicit HOD decision of **Cleared after academic review** can change a
 completed threshold hold to approved. “False positive suspected”, “inconclusive”,

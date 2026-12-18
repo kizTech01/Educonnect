@@ -33,6 +33,13 @@ from .models import (
 from .services import create_alert
 
 
+MAX_PROJECT_SCREENING_THRESHOLD = Decimal("20.00")
+
+
+def _bounded_project_threshold(value):
+    return min(Decimal(str(value)), MAX_PROJECT_SCREENING_THRESHOLD)
+
+
 def departments_for_hod(user):
     """Return only the department scope explicitly assigned to an active HOD."""
     if not user or not user.is_authenticated or not user.has_role(User.Role.HOD):
@@ -76,8 +83,8 @@ def project_policy_snapshot(policy):
         "enabled": bool(policy.enabled),
         "plagiarism_enabled": bool(policy.plagiarism_enabled),
         "ai_screening_enabled": bool(policy.ai_screening_enabled),
-        "plagiarism_threshold": str(policy.plagiarism_threshold),
-        "ai_threshold": str(policy.ai_threshold),
+        "plagiarism_threshold": str(_bounded_project_threshold(policy.plagiarism_threshold)),
+        "ai_threshold": str(_bounded_project_threshold(policy.ai_threshold)),
         "copyleaks_ai_required": bool(policy.copyleaks_ai_required),
         "gptzero_required": bool(policy.gptzero_required),
         "require_topic_approval": bool(policy.require_topic_approval),
@@ -487,8 +494,9 @@ def evaluate_screening_run(run):
     snapshot = run.policy_snapshot or project_policy_snapshot(policy)
     plagiarism_enabled = snapshot.get("plagiarism_enabled", True)
     ai_enabled = snapshot.get("ai_screening_enabled", True)
-    plagiarism_threshold = Decimal(str(snapshot.get("plagiarism_threshold", "20.00")))
-    ai_threshold = Decimal(str(snapshot.get("ai_threshold", "20.00")))
+    # Enforce the cap at decision time as well, so old snapshots cannot relax it.
+    plagiarism_threshold = _bounded_project_threshold(snapshot.get("plagiarism_threshold", "20.00"))
+    ai_threshold = _bounded_project_threshold(snapshot.get("ai_threshold", "20.00"))
     copyleaks_ai_required = snapshot.get("copyleaks_ai_required", True)
     gptzero_required = snapshot.get("gptzero_required", True)
     results = {item.provider: item for item in run.provider_results.all()}

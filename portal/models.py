@@ -402,6 +402,7 @@ class Department(TimeStampedModel):
     duration_years = models.PositiveSmallIntegerField(
         default=4,
         validators=[MinValueValidator(1)],
+        verbose_name="Duration (years)",
         help_text="Used when a student is not assigned to a programme.",
     )
 
@@ -2005,6 +2006,7 @@ class Programme(TimeStampedModel):
     duration_years = models.PositiveSmallIntegerField(
         default=4,
         validators=[MinValueValidator(1)],
+        verbose_name="Duration (years)",
         help_text="Programme length used to determine the final-year project level.",
     )
     is_active = models.BooleanField(default=True)
@@ -2747,8 +2749,14 @@ class ProjectPolicy(TimeStampedModel):
     enabled = models.BooleanField(default=True)
     plagiarism_enabled = models.BooleanField(default=True)
     ai_screening_enabled = models.BooleanField(default=True)
-    plagiarism_threshold = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("20.00"))
-    ai_threshold = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("20.00"))
+    plagiarism_threshold = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal("20.00"),
+        validators=[MinValueValidator(Decimal("0.00")), MaxValueValidator(Decimal("20.00"))],
+    )
+    ai_threshold = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal("20.00"),
+        validators=[MinValueValidator(Decimal("0.00")), MaxValueValidator(Decimal("20.00"))],
+    )
     copyleaks_ai_required = models.BooleanField(default=True)
     gptzero_required = models.BooleanField(default=True)
     academic_session = models.ForeignKey(
@@ -2776,8 +2784,8 @@ class ProjectPolicy(TimeStampedModel):
         errors = {}
         for field in ("plagiarism_threshold", "ai_threshold"):
             value = getattr(self, field)
-            if value is None or value < 0 or value > 100:
-                errors[field] = "Thresholds must be between 0 and 100 percent."
+            if value is None or value < 0 or value > 20:
+                errors[field] = "Thresholds must be between 0 and 20 percent."
         if self.academic_session_id and self.institution_id != self.academic_session.institution_id:
             errors["academic_session"] = "The academic session must belong to this institution."
         if self.allowed_file_types and not set(self.allowed_file_types).issubset({"pdf", "docx"}):
