@@ -1,0 +1,169 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Project workspace | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card">
+    <div class="panel-head">
+        <div>
+            <h2>Final-year project workspace</h2>
+            <p class="muted-note">Your project supervisor, submissions, screening progress, feedback, and defence status are collected here.</p>
+        </div>
+        {% if academic_session %}<span class="status-pill">{{ academic_session.name }}</span>{% endif %}
+    </div>
+    {% if project_disabled %}
+        <p class="empty-text">Project supervision is currently disabled by your institution.</p>
+    {% elif not project_courses %}
+        <p class="empty-text">No final-year project course registration was found for the current academic session.</p>
+        <a href="{% url 'portal:student-courses' %}" class="primary-btn small">Register a project course</a>
+    {% endif %}
+</section>
+
+{% if project_guidelines %}
+<section class="panel-card">
+    <div class="panel-head"><h2>Project guidelines</h2></div>
+    <div class="table-wrap">
+        <table>
+            <thead><tr><th>Guideline</th><th>Session</th><th></th></tr></thead>
+            <tbody>
+            {% for guideline in project_guidelines %}
+                <tr>
+                    <td>{{ guideline.title }}</td>
+                    <td>{{ guideline.session.name|default:"All sessions" }}</td>
+                    <td><a class="ghost-btn small" href="{% url 'portal:project-guideline-download' guideline.id %}">Download</a></td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endif %}
+
+{% for item in project_enrollments %}
+    {% with enrollment=item.enrollment assignment=item.assignment %}
+    <section class="panel-card project-card">
+        <div class="panel-head">
+            <div>
+                <h2>{{ enrollment.project_course.code }} · {{ enrollment.project_course.title }}</h2>
+                <p class="muted-note">{{ enrollment.department.name }}{% if enrollment.programme %} · {{ enrollment.programme.name }}{% endif %} · {{ enrollment.session.name }}</p>
+            </div>
+            {% if item.defence_cleared %}<span class="status-pill success">Cleared for defence</span>{% elif item.clearance_eligible %}<span class="status-pill success">Requirements met · awaiting HOD clearance</span>{% else %}<span class="status-pill warning">Defence requirements pending</span>{% endif %}
+        </div>
+        <div class="card-grid metrics">
+            <article class="metric-card"><span>Supervisor</span><strong>{{ assignment.supervisor.full_name|default:"Awaiting allocation" }}</strong></article>
+            <article class="metric-card"><span>Topic status</span><strong>{{ enrollment.get_topic_status_display }}</strong></article>
+            <article class="metric-card"><span>Project title</span><strong>{{ enrollment.topic|default:"Not submitted" }}</strong></article>
+            <article class="metric-card"><span>Latest screening</span><strong>{% if item.final_submission %}{{ item.final_submission.screening_run.get_status_display|default:"Queued" }}{% else %}Not submitted{% endif %}</strong></article>
+        </div>
+
+        {% if assignment %}
+        <div class="split-layout project-forms">
+            {% if project_policy.require_topic_approval %}
+            <form method="post" class="panel-card form-stack">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="submit-topic">
+                <input type="hidden" name="enrollment_id" value="{{ enrollment.id }}">
+                <h3>Submit an approved project topic for review</h3>
+                <label for="topic-{{ enrollment.id }}">Proposed topic</label>
+                <input id="topic-{{ enrollment.id }}" name="topic" maxlength="255" minlength="10" required value="{{ enrollment.topic }}">
+                <button class="primary-btn small" type="submit">Send topic to supervisor</button>
+                {% if enrollment.topic_feedback %}<p class="muted-note">Latest feedback: {{ enrollment.topic_feedback }}</p>{% endif %}
+            </form>
+            {% endif %}
+            <form method="post" enctype="multipart/form-data" class="panel-card form-stack">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="upload-document">
+                <input type="hidden" name="enrollment_id" value="{{ enrollment.id }}">
+                <h3>Upload a project document</h3>
+                <label for="kind-{{ enrollment.id }}">Submission type</label>
+                <select id="kind-{{ enrollment.id }}" name="kind" required>
+                    <option value="chapter">Chapter</option>
+                    <option value="final">Completed project</option>
+                </select>
+                <label for="chapter-{{ enrollment.id }}">Chapter name (for chapters)</label>
+                <input id="chapter-{{ enrollment.id }}" name="chapter_name" maxlength="120" placeholder="For example, Chapter One">
+                <label for="file-{{ enrollment.id }}">PDF or DOCX document</label>
+                <input id="file-{{ enrollment.id }}" name="document" type="file" accept=".pdf,.docx" required>
+                <p class="muted-note">Each upload is stored as a new version. Screening runs in the background; an unavailable provider never becomes a passing score.</p>
+                <button class="primary-btn small" type="submit">Submit for screening</button>
+            </form>
+        </div>
+        {% elif not assignment %}
+            <p class="muted-note">Your department will publish supervisor allocations before topic review and submissions are available.</p>
+        {% endif %}
+
+        {% if item.clearance_reasons %}
+            <div class="notice-card"><strong>Defence clearance requirements</strong><ul>{% for reason in item.clearance_reasons %}<li>{{ reason }}</li>{% endfor %}</ul></div>
+        {% endif %}
+
+        {% if item.topic_versions %}
+        <div class="table-wrap">
+            <h3>Topic history</h3>
+            <table>
+                <thead><tr><th>Version</th><th>Topic</th><th>Status</th><th>Feedback</th><th>Date</th></tr></thead>
+                <tbody>{% for topic in item.topic_versions %}<tr><td>{{ topic.version }}</td><td>{{ topic.title }}</td><td>{{ topic.get_status_display }}</td><td>{{ topic.feedback|default:"—" }}</td><td>{{ topic.submitted_at|date:"M j, Y" }}</td></tr>{% endfor %}</tbody>
+            </table>
+        </div>
+        {% endif %}
+
+        <div class="table-wrap">
+            <h3>Submission and screening history</h3>
+            <table>
+                <thead><tr><th>Document</th><th>Version</th><th>Submitted</th><th>Screening</th><th>Actions</th></tr></thead>
+                <tbody>
+                {% for submission in item.submissions %}
+                    <tr>
+                        <td>{{ submission.get_kind_display }}{% if submission.chapter_name %} · {{ submission.chapter_name }}{% endif %}</td>
+                        <td>{{ submission.version }}</td>
+                        <td>{{ submission.submitted_at|date:"M j, Y H:i" }}</td>
+                        <td>{% if submission.screening_run %}{{ submission.screening_run.get_status_display }}{% else %}Pending{% endif %}</td>
+                        <td><a class="ghost-btn small" href="{% url 'portal:project-submission-download' submission.id %}">Download</a></td>
+                    </tr>
+                    {% if submission.screening_run %}
+                    <tr><td colspan="5">
+                        <details class="project-report-details">
+                            <summary>View screening report</summary>
+                            <div class="project-provider-grid">
+                                {% for result in submission.screening_run.provider_results.all %}
+                                    {% if result.status != "not_required" %}
+                                    <article class="panel-card">
+                                        <h4>{{ result.get_provider_display }}</h4>
+                                        <p>Status: {{ result.get_status_display }}</p>
+                                        <p>Score: {% if result.score_percent != None %}{{ result.score_percent }}%{% else %}Not available{% endif %}</p>
+                                        {% if result.confidence_percent != None %}<p>Provider confidence: {{ result.confidence_percent }}%</p>{% endif %}
+                                        {% if result.interpretation %}<p class="muted-note">{{ result.interpretation }}</p>{% endif %}
+                                        {% if result.error_message %}<p class="muted-note">{{ result.error_message }}</p>{% endif %}
+                                        {% if result.normalized_report.flagged_passages %}
+                                            <h5>Flagged passages</h5>
+                                            <ul>{% for passage in result.normalized_report.flagged_passages %}<li>{% if passage.excerpt %}<strong>{{ passage.match_kind }}</strong> · {% if passage.url %}<a href="{{ passage.url }}" target="_blank" rel="noopener">{{ passage.title }}</a>{% else %}{{ passage.title }}{% endif %}<blockquote>{{ passage.excerpt }}</blockquote>{% elif passage.text %}{{ passage.text }}{% else %}Passage at character {{ passage.start }}{% endif %}{% if passage.probability_percent %} · {{ passage.probability_percent }}%{% endif %}</li>{% endfor %}</ul>
+                                        {% endif %}
+                                        {% if result.normalized_report.matched_sources %}
+                                            <h5>Matched sources</h5>
+                                            <ul>{% for source in result.normalized_report.matched_sources %}<li>{% if source.url %}<a href="{{ source.url }}" target="_blank" rel="noopener">{{ source.title }}</a>{% else %}{{ source.title }}{% endif %}{% if source.matched_words %} · {{ source.matched_words }} matched words{% endif %}</li>{% endfor %}</ul>
+                                        {% endif %}
+                                        {% if result.normalized_report.detailed_results_truncated %}<p class="muted-note">Passage excerpts cover up to {{ result.normalized_report.detailed_result_limit }} matched sources. The matched source summary above may include more.</p>{% endif %}
+                                    </article>
+                                    {% endif %}
+                                {% endfor %}
+                            </div>
+                            {% for review in submission.reviews.all %}<p><strong>{{ review.get_kind_display }}:</strong> {{ review.explanation }}</p>{% endfor %}
+                            {% if submission.kind == "final" %}
+                            {% if submission.screening_run.status == "screening_failed" or submission.screening_run.status == "detector_disagreement" or submission.screening_run.status == "failed_to_complete" %}
+                                <form method="post" class="form-stack">
+                                    {% csrf_token %}<input type="hidden" name="action" value="appeal"><input type="hidden" name="enrollment_id" value="{{ enrollment.id }}">
+                                    <label for="appeal-{{ submission.id }}">Ask for academic review</label><textarea id="appeal-{{ submission.id }}" name="explanation" minlength="8" required></textarea>
+                                    <button class="ghost-btn small" type="submit">Submit appeal</button>
+                                </form>
+                            {% endif %}
+                            {% endif %}
+                        </details>
+                    </td></tr>
+                    {% endif %}
+                {% empty %}<tr><td colspan="5">No project documents have been submitted.</td></tr>{% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+    {% endwith %}
+{% endfor %}
+{% endblock %}

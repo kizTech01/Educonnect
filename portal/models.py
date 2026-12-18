@@ -5,15 +5,17 @@ import mimetypes
 from uuid import uuid4
 
 from django.contrib.auth.models import AbstractUser, UserManager
-from django.core.validators import FileExtensionValidator, MinValueValidator
+from django.core.validators import FileExtensionValidator, MaxValueValidator, MinValueValidator
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
 from django.utils.text import slugify
+import os
 import secrets
 
 from .fields import EncryptedTextField
+from .project_storage import project_private_storage
 
 
 LEVEL_CHOICES = [
@@ -748,6 +750,7 @@ class AIDataEgressApproval(TimeStampedModel):
         PROGRAMME_CATALOGUE = "programme_catalogue", "Programme catalogue extraction"
         BRANDING_LOGO_PROCESSING = "branding_logo_processing", "Logo processing"
         BRANDING_LOGO_LOOKUP = "branding_logo_lookup", "Public logo lookup"
+        PROJECT_SCREENING = "project_screening", "Final-year project screening"
 
     purpose = models.CharField(max_length=40, choices=Purpose.choices)
     approved_by = models.ForeignKey(
@@ -2594,6 +2597,7 @@ class UserAlert(TimeStampedModel):
     class AlertType(models.TextChoices):
         MESSAGE = "message", "Message"
         CLASS_REMINDER = "class_reminder", "Class Reminder"
+        PROJECT = "project", "Final-year project"
 
     recipient = models.ForeignKey(User, on_delete=models.CASCADE, related_name="alerts")
     alert_type = models.CharField(max_length=30, choices=AlertType.choices)
@@ -2725,3 +2729,452 @@ def reset_student_messages_for_academic_rollover(institution_id):
         alert_type=UserAlert.AlertType.MESSAGE,
     ).delete()
     return recipient_count
+
+
+class ProjectPolicy(TimeStampedModel):
+    """Tenant-owned configuration for the final-year project workflow."""
+
+    enabled = models.BooleanField(default=True)
+    plagiarism_enabled = models.BooleanField(default=True)
+    ai_screening_enabled = models.BooleanField(default=True)
+    plagiarism_threshold = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("20.00"))
+    ai_threshold = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("20.00"))
+    copyleaks_ai_required = models.BooleanField(default=True)
+    gptzero_required = models.BooleanField(default=True)
+    academic_session = models.ForeignKey(
+        AcademicSession, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="project_policies",
+    )
+    submission_deadline = models.DateTimeField(null=True, blank=True)
+    allowed_file_types = models.JSONField(default=list, blank=True)
+    max_upload_size_mb = models.PositiveSmallIntegerField(default=25, validators=[MinValueValidator(1), MaxValueValidator(25)])
+    max_resubmissions = models.PositiveSmallIntegerField(default=5, validators=[MaxValueValidator(20)])
+    require_topic_approval = models.BooleanField(default=True)
+    require_supervisor_approval = models.BooleanField(default=True)
+    require_hod_approval = models.BooleanField(default=True)
+    updated_by = models.ForeignKey(
+        "User", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="updated_project_policies",
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["institution"], name="unique_project_policy_tenant"),
+        ]
+
+    def clean(self):
+        errors = {}
+        for field in ("plagiarism_threshold", "ai_threshold"):
+            value = getattr(self, field)
+            if value is None or value < 0 or value > 100:
+                errors[field] = "Thresholds must be between 0 and 100 percent."
+        if self.academic_session_id and self.institution_id != self.academic_session.institution_id:
+            errors["academic_session"] = "The academic session must belong to this institution."
+        if self.allowed_file_types and not set(self.allowed_file_types).issubset({"pdf", "docx"}):
+            errors["allowed_file_types"] = "Only PDF and DOCX project documents are supported."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+
+class ProjectAllocationBatch(TimeStampedModel):
+    """A reviewable, reproducible allocation proposal for one course/session."""
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        PUBLISHED = "published", "Published"
+        CANCELLED = "cancelled", "Cancelled"
+
+    department = models.ForeignKey(Department, on_delete=models.PROTECT, related_name="project_allocation_batches")
+    course = models.ForeignKey(Course, on_delete=models.PROTECT, related_name="project_allocation_batches")
+    session = models.ForeignKey(AcademicSession, on_delete=models.PROTECT, related_name="project_allocation_batches")
+    created_by = models.ForeignKey("User", on_delete=models.PROTECT, related_name="created_project_allocation_batches")
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.DRAFT)
+    random_seed = EncryptedTextField(max_length=512)
+    eligible_student_count = models.PositiveIntegerField(default=0)
+    published_at = models.DateTimeField(null=True, blank=True)
+    published_by = models.ForeignKey(
+        "User", null=True, blank=True, on_delete=models.PROTECT,
+        related_name="published_project_allocation_batches",
+    )
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["institution", "department", "session", "status"])]
+
+    def clean(self):
+        for related in (self.department, self.course, self.session, self.created_by):
+            if related and related.institution_id != self.institution_id:
+                raise ValidationError("Project allocation records must remain inside one institution.")
+        if self.course_id and self.course.department_id != self.department_id:
+            raise ValidationError({"course": "The project course must belong to the selected department."})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+
+class ProjectSupervisorSelection(TimeStampedModel):
+    batch = models.ForeignKey(ProjectAllocationBatch, on_delete=models.CASCADE, related_name="supervisor_selections")
+    lecturer = models.ForeignKey("User", on_delete=models.PROTECT, related_name="project_supervisor_selections")
+    capacity = models.PositiveSmallIntegerField(default=10)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["batch", "lecturer"], name="unique_project_batch_supervisor"),
+        ]
+
+    def clean(self):
+        if self.batch_id and self.institution_id != self.batch.institution_id:
+            raise ValidationError("Supervisor selection must belong to the allocation institution.")
+        if self.lecturer_id and self.institution_id != self.lecturer.institution_id:
+            raise ValidationError({"lecturer": "The supervisor must belong to this institution."})
+        if self.batch_id and self.lecturer_id and self.lecturer.department_id != self.batch.department_id:
+            raise ValidationError({"lecturer": "The supervisor must belong to the selected department."})
+
+
+class ProjectProposedAssignment(TimeStampedModel):
+    """One allocation proposal row that is not active until its batch is published."""
+
+    batch = models.ForeignKey(ProjectAllocationBatch, on_delete=models.CASCADE, related_name="proposed_assignments")
+    enrollment = models.ForeignKey("ProjectEnrollment", on_delete=models.PROTECT, related_name="proposed_assignments")
+    supervisor = models.ForeignKey("User", on_delete=models.PROTECT, related_name="proposed_project_students")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["batch", "enrollment"], name="unique_project_proposal_per_student"),
+        ]
+        indexes = [models.Index(fields=["institution", "batch", "supervisor"])]
+
+    def clean(self):
+        if self.batch_id and self.institution_id != self.batch.institution_id:
+            raise ValidationError("Project proposals must belong to their allocation institution.")
+        if self.enrollment_id and self.institution_id != self.enrollment.institution_id:
+            raise ValidationError({"enrollment": "The enrollment must belong to this institution."})
+        if self.supervisor_id and self.institution_id != self.supervisor.institution_id:
+            raise ValidationError({"supervisor": "The supervisor must belong to this institution."})
+        if self.batch_id and self.enrollment_id:
+            if self.batch.department_id != self.enrollment.department_id or self.batch.session_id != self.enrollment.session_id:
+                raise ValidationError("The student must belong to the batch department and academic session.")
+
+
+class ProjectEnrollment(TimeStampedModel):
+    """A student's project-course registration in one academic session."""
+
+    class TopicStatus(models.TextChoices):
+        NOT_SUBMITTED = "not_submitted", "Not submitted"
+        PENDING = "pending", "Awaiting supervisor review"
+        APPROVED = "approved", "Approved"
+        CORRECTIONS = "corrections", "Corrections requested"
+        REJECTED = "rejected", "Declined"
+
+    student = models.ForeignKey("User", on_delete=models.PROTECT, related_name="project_enrollments")
+    project_course = models.ForeignKey(Course, on_delete=models.PROTECT, related_name="project_enrollments")
+    department = models.ForeignKey(Department, on_delete=models.PROTECT, related_name="project_enrollments")
+    programme = models.ForeignKey("Programme", null=True, blank=True, on_delete=models.PROTECT, related_name="project_enrollments")
+    session = models.ForeignKey(AcademicSession, on_delete=models.PROTECT, related_name="project_enrollments")
+    topic = models.CharField(max_length=255, blank=True)
+    topic_status = models.CharField(max_length=20, choices=TopicStatus.choices, default=TopicStatus.NOT_SUBMITTED)
+    topic_reviewed_by = models.ForeignKey(
+        "User", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="reviewed_project_topics",
+    )
+    topic_reviewed_at = models.DateTimeField(null=True, blank=True)
+    topic_feedback = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["student__username"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["student", "project_course", "session"],
+                name="unique_student_project_course_session",
+            ),
+        ]
+        indexes = [models.Index(fields=["institution", "department", "session"])]
+
+    def clean(self):
+        errors = {}
+        if self.student_id:
+            if self.student.role != User.Role.STUDENT:
+                errors["student"] = "Only student accounts can be enrolled in project supervision."
+            if self.student.institution_id != self.institution_id:
+                errors["student"] = "The student must belong to this institution."
+            if self.student.department_id != self.department_id:
+                errors["department"] = "The project department must match the student's department."
+        for field in ("department", "project_course", "session", "programme"):
+            related = getattr(self, field)
+            if related and related.institution_id != self.institution_id:
+                errors[field] = "Project enrollment records must remain inside one institution."
+        if self.project_course_id and self.project_course.department_id != self.department_id:
+            errors["project_course"] = "The project course must belong to the student's department."
+        if self.programme_id and self.programme.department_id != self.department_id:
+            errors["programme"] = "The programme must belong to the student's department."
+        if errors:
+            raise ValidationError(errors)
+
+
+class ProjectAssignment(TimeStampedModel):
+    """Historical student-supervisor assignment; only one can be active."""
+
+    enrollment = models.ForeignKey(ProjectEnrollment, on_delete=models.PROTECT, related_name="assignments")
+    supervisor = models.ForeignKey("User", on_delete=models.PROTECT, related_name="supervised_projects")
+    batch = models.ForeignKey(ProjectAllocationBatch, null=True, blank=True, on_delete=models.SET_NULL, related_name="assignments")
+    assigned_by = models.ForeignKey("User", on_delete=models.PROTECT, related_name="project_assignments_made")
+    is_active = models.BooleanField(default=True)
+    assigned_at = models.DateTimeField(default=timezone.now)
+    ended_at = models.DateTimeField(null=True, blank=True)
+    reassignment_reason = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-assigned_at", "-id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["enrollment"], condition=models.Q(is_active=True),
+                name="unique_active_project_assignment",
+            ),
+        ]
+        indexes = [models.Index(fields=["institution", "supervisor", "is_active"])]
+
+    def clean(self):
+        if self.enrollment_id and self.institution_id != self.enrollment.institution_id:
+            raise ValidationError("Project assignment must belong to its enrollment institution.")
+        if self.supervisor_id and self.institution_id != self.supervisor.institution_id:
+            raise ValidationError({"supervisor": "The supervisor must belong to this institution."})
+        if self.enrollment_id and self.supervisor_id and self.supervisor.department_id != self.enrollment.department_id:
+            raise ValidationError({"supervisor": "The supervisor must belong to the student's department."})
+        if self.is_active and self.ended_at:
+            raise ValidationError({"ended_at": "An active assignment cannot have an end timestamp."})
+        if not self.is_active and not self.ended_at:
+            raise ValidationError({"ended_at": "An inactive assignment must preserve its end timestamp."})
+
+
+def project_guideline_upload_path(instance, filename):
+    safe_name = os.path.basename(filename).replace("\\", "_")
+    return f"project-guidelines/{instance.institution_id}/{instance.department_id}/{uuid4().hex}-{safe_name}"
+
+
+class ProjectGuideline(TimeStampedModel):
+    department = models.ForeignKey(Department, on_delete=models.CASCADE, related_name="project_guidelines")
+    session = models.ForeignKey(AcademicSession, null=True, blank=True, on_delete=models.SET_NULL, related_name="project_guidelines")
+    uploaded_by = models.ForeignKey("User", on_delete=models.PROTECT, related_name="uploaded_project_guidelines")
+    title = models.CharField(max_length=180)
+    file = models.FileField(upload_to=project_guideline_upload_path, storage=project_private_storage())
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def clean(self):
+        if self.department_id and self.institution_id != self.department.institution_id:
+            raise ValidationError("Guidelines must belong to the department's institution.")
+        if self.session_id and self.institution_id != self.session.institution_id:
+            raise ValidationError({"session": "The academic session must belong to this institution."})
+
+
+def project_submission_upload_path(instance, filename):
+    extension = os.path.splitext(os.path.basename(filename))[1].lower()
+    return f"project-submissions/{instance.institution_id}/{instance.enrollment_id}/{uuid4().hex}{extension}"
+
+
+class ProjectSubmission(TimeStampedModel):
+    class Kind(models.TextChoices):
+        CHAPTER = "chapter", "Chapter"
+        FINAL = "final", "Completed project"
+
+    class Status(models.TextChoices):
+        SUBMITTED = "submitted", "Submitted"
+        SCREENING = "screening", "Screening"
+        SCREENED = "screened", "Screened"
+        CORRECTIONS = "corrections", "Corrections requested"
+        APPROVED = "approved", "Approved"
+
+    enrollment = models.ForeignKey(ProjectEnrollment, on_delete=models.PROTECT, related_name="submissions")
+    kind = models.CharField(max_length=12, choices=Kind.choices)
+    chapter_name = models.CharField(max_length=120, blank=True)
+    version = models.PositiveSmallIntegerField()
+    file = models.FileField(upload_to=project_submission_upload_path, storage=project_private_storage())
+    original_filename = models.CharField(max_length=255)
+    content_type = models.CharField(max_length=100)
+    file_size = models.PositiveBigIntegerField()
+    sha256 = models.CharField(max_length=64)
+    submitted_by = models.ForeignKey("User", on_delete=models.PROTECT, related_name="project_submissions")
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.SUBMITTED)
+    submitted_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["-submitted_at", "-version"]
+        constraints = [
+            models.UniqueConstraint(fields=["enrollment", "kind", "chapter_name", "version"], name="unique_project_submission_version"),
+        ]
+        indexes = [models.Index(fields=["institution", "enrollment", "kind", "-version"])]
+
+    def clean(self):
+        if self.enrollment_id and self.institution_id != self.enrollment.institution_id:
+            raise ValidationError("Project submission must belong to its enrollment institution.")
+        if self.submitted_by_id and self.institution_id != self.submitted_by.institution_id:
+            raise ValidationError({"submitted_by": "The submitter must belong to this institution."})
+
+
+class ProjectScreeningRun(TimeStampedModel):
+    class Status(models.TextChoices):
+        QUEUED = "queued", "Queued"
+        RUNNING = "running", "Running"
+        AWAITING_PROVIDER = "awaiting_provider", "Awaiting provider"
+        PARTIALLY_COMPLETED = "partially_completed", "Partially completed"
+        PROVIDER_ERROR = "provider_error", "Provider error"
+        DETECTOR_DISAGREEMENT = "detector_disagreement", "Detector disagreement"
+        PASSED = "screening_passed", "Screening passed"
+        FAILED = "screening_failed", "Screening failed"
+        HUMAN_REVIEW = "awaiting_human_review", "Awaiting academic review"
+        APPROVED = "approved", "Approved after review"
+        FAILED_TO_COMPLETE = "failed_to_complete", "Failed to complete"
+
+    submission = models.OneToOneField(ProjectSubmission, on_delete=models.PROTECT, related_name="screening_run")
+    status = models.CharField(max_length=24, choices=Status.choices, default=Status.QUEUED)
+    decision = models.CharField(max_length=40, blank=True)
+    plagiarism_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    policy_snapshot = models.JSONField(default=dict, blank=True)
+    queued_at = models.DateTimeField(default=timezone.now)
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    next_attempt_at = models.DateTimeField(null=True, blank=True)
+    lease_until = models.DateTimeField(null=True, blank=True)
+    last_error = models.CharField(max_length=500, blank=True)
+    copyleaks_scan_id = models.CharField(max_length=36, blank=True)
+    copyleaks_export_id = models.CharField(max_length=36, blank=True)
+    copyleaks_webhook_token = EncryptedTextField(max_length=512, blank=True)
+    provider_event_payload = EncryptedTextField(max_length=4000000, blank=True)
+
+    class Meta:
+        ordering = ["-queued_at"]
+        indexes = [
+            models.Index(fields=["institution", "status", "next_attempt_at"]),
+            models.Index(fields=["lease_until", "status"]),
+        ]
+
+
+class ProjectProviderResult(TimeStampedModel):
+    class Provider(models.TextChoices):
+        COPYLEAKS_PLAGIARISM = "copyleaks_plagiarism", "Copyleaks plagiarism"
+        COPYLEAKS_AI = "copyleaks_ai", "Copyleaks AI detector"
+        GPTZERO_AI = "gptzero_ai", "GPTZero AI detector"
+
+    class Status(models.TextChoices):
+        QUEUED = "queued", "Queued"
+        SUBMITTED = "submitted", "Submitted"
+        COMPLETE = "complete", "Complete"
+        ERROR = "error", "Error"
+        NOT_REQUIRED = "not_required", "Not required"
+        AWAITING_AUTHORIZATION = "awaiting_authorization", "Awaiting institutional authorization"
+
+    run = models.ForeignKey(ProjectScreeningRun, on_delete=models.PROTECT, related_name="provider_results")
+    provider = models.CharField(max_length=32, choices=Provider.choices)
+    status = models.CharField(max_length=30, choices=Status.choices, default=Status.QUEUED)
+    score_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    confidence_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    interpretation = models.CharField(max_length=80, blank=True)
+    normalized_report = models.JSONField(default=dict, blank=True)
+    raw_response = EncryptedTextField(max_length=4000000, blank=True)
+    external_scan_id = models.CharField(max_length=100, blank=True)
+    cost_amount = models.DecimalField(max_digits=10, decimal_places=4, null=True, blank=True)
+    cost_currency = models.CharField(max_length=8, blank=True)
+    credits_consumed = models.PositiveIntegerField(null=True, blank=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    next_attempt_at = models.DateTimeField(null=True, blank=True)
+    error_code = models.CharField(max_length=60, blank=True)
+    error_message = models.CharField(max_length=300, blank=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["run", "provider"], name="unique_project_provider_per_run"),
+        ]
+        indexes = [models.Index(fields=["institution", "provider", "status"])]
+
+
+class ProjectReview(TimeStampedModel):
+    class Kind(models.TextChoices):
+        TOPIC_SUBMISSION = "topic_submission", "Topic submission"
+        SUPERVISOR_FEEDBACK = "supervisor_feedback", "Supervisor feedback"
+        CORRECTIONS = "corrections", "Corrections required"
+        HUMAN_SCREENING_REVIEW = "human_screening_review", "Academic screening review"
+        STUDENT_APPEAL = "student_appeal", "Student appeal"
+        DEPARTMENTAL_DECISION = "departmental_decision", "Departmental validation"
+
+    class Outcome(models.TextChoices):
+        COMMENT = "comment", "Comment"
+        APPROVED = "approved", "Approved"
+        CORRECTIONS = "corrections", "Corrections required"
+        INCONCLUSIVE = "inconclusive", "Inconclusive"
+        FALSE_POSITIVE = "false_positive", "False positive suspected"
+        CLEARED = "cleared", "Cleared after academic review"
+        INVESTIGATION = "investigation", "Further investigation required"
+        REJECTED = "rejected", "Rejected"
+
+    enrollment = models.ForeignKey(ProjectEnrollment, on_delete=models.PROTECT, related_name="reviews")
+    submission = models.ForeignKey(ProjectSubmission, null=True, blank=True, on_delete=models.PROTECT, related_name="reviews")
+    screening_run = models.ForeignKey(ProjectScreeningRun, null=True, blank=True, on_delete=models.PROTECT, related_name="reviews")
+    reviewer = models.ForeignKey("User", on_delete=models.PROTECT, related_name="project_reviews")
+    kind = models.CharField(max_length=28, choices=Kind.choices)
+    outcome = models.CharField(max_length=24, choices=Outcome.choices, default=Outcome.COMMENT)
+    explanation = models.TextField()
+    flagged_passages = models.JSONField(default=list, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["institution", "enrollment", "kind", "created_at"])]
+
+
+class ProjectApproval(TimeStampedModel):
+    class Kind(models.TextChoices):
+        SUPERVISOR = "supervisor", "Supervisor approval"
+        DEPARTMENT = "department", "Departmental approval"
+        DEFENCE = "defence", "Defence clearance"
+
+    enrollment = models.ForeignKey(ProjectEnrollment, on_delete=models.PROTECT, related_name="approvals")
+    submission = models.ForeignKey(ProjectSubmission, on_delete=models.PROTECT, related_name="approvals")
+    kind = models.CharField(max_length=16, choices=Kind.choices)
+    approved = models.BooleanField(default=False)
+    approved_by = models.ForeignKey("User", on_delete=models.PROTECT, related_name="project_approvals")
+    reason = models.TextField()
+    approved_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["-approved_at"]
+        indexes = [models.Index(fields=["institution", "enrollment", "submission", "kind"])]
+
+
+class ProjectGuidelineDownload(TimeStampedModel):
+    guideline = models.ForeignKey(ProjectGuideline, on_delete=models.CASCADE, related_name="downloads")
+    student = models.ForeignKey("User", on_delete=models.CASCADE, related_name="project_guideline_downloads")
+    downloaded_at = models.DateTimeField(default=timezone.now)
+
+
+class ProjectTopicVersion(TimeStampedModel):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Awaiting supervisor review"
+        APPROVED = "approved", "Approved"
+        CORRECTIONS = "corrections", "Corrections requested"
+        REJECTED = "rejected", "Declined"
+
+    enrollment = models.ForeignKey(ProjectEnrollment, on_delete=models.PROTECT, related_name="topic_versions")
+    version = models.PositiveSmallIntegerField()
+    title = models.CharField(max_length=255)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    submitted_by = models.ForeignKey("User", on_delete=models.PROTECT, related_name="submitted_project_topics")
+    reviewed_by = models.ForeignKey("User", null=True, blank=True, on_delete=models.SET_NULL, related_name="reviewed_project_topic_versions")
+    feedback = models.TextField(blank=True)
+    submitted_at = models.DateTimeField(default=timezone.now)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-version"]
+        constraints = [
+            models.UniqueConstraint(fields=["enrollment", "version"], name="unique_project_topic_version"),
+        ]

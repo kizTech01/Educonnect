@@ -1045,10 +1045,20 @@ def sidebar_links(request):
             {"label": "Profile", "url_name": "portal:profile"},
         ]
         links.insert(-1, {"label": "EduConnect AI", "url_name": "portal:ai-assistant"})
+        if not request.user.is_superuser:
+            links.insert(-2, {"label": "Project validation", "url_name": "portal:project-settings"})
     elif selected_role == User.Role.HOD:
         links = [
             {"label": "Dashboard", "url_name": "portal:lecturer-dashboard"},
             {"label": "Programmes", "url_name": "portal:hod-programmes"},
+            {
+                "label": "Project",
+                "children": [
+                    {"label": "Project Supervisors", "url_name": "portal:project-hod-supervisors"},
+                    {"label": "Student", "url_name": "portal:project-hod-students"},
+                    {"label": "Project coordinator", "url_name": "portal:project-hod-coordinator"},
+                ],
+            },
             {
                 "label": "Departmental",
                 "children": [
@@ -1056,7 +1066,6 @@ def sidebar_links(request):
                     {"label": "Practical manual", "url_name": "portal:hod-practical-manual"},
                     {"label": "Set Fee", "url_name": "portal:hod-departmental-fees"},
                     {"label": "Students", "url_name": "portal:hod-department-students"},
-                    {"label": "Report", "url_name": "portal:hod-department-report"},
                     {"label": "Lecturers", "url_name": "portal:hod-department-lecturers"},
                     {"label": "Assign Exam Officer", "url_name": "portal:hod-exam-officer"},
                 ],
@@ -1102,15 +1111,25 @@ def sidebar_links(request):
         ]
         if getattr(request.user, "headed_department", None) or request.user.has_role(User.Role.HOD):
             links.insert(1, {"label": "Programmes", "url_name": "portal:hod-programmes"})
+            links.insert(2, {
+                "label": "Project",
+                "children": [
+                    {"label": "My supervised students", "url_name": "portal:project-supervisor-home"},
+                    {"label": "Project Supervisors", "url_name": "portal:project-hod-supervisors"},
+                    {"label": "Student", "url_name": "portal:project-hod-students"},
+                    {"label": "Project coordinator", "url_name": "portal:project-hod-coordinator"},
+                ],
+            })
             departmental_links[:] = [
                 {"label": "Payment Link and Document", "url_name": "portal:hod-api-and-document"},
                 {"label": "Practical manual", "url_name": "portal:hod-practical-manual"},
                 {"label": "Set Fee", "url_name": "portal:hod-departmental-fees"},
                 {"label": "Students", "url_name": "portal:hod-department-students"},
-                {"label": "Report", "url_name": "portal:hod-department-report"},
                 {"label": "Lecturers", "url_name": "portal:hod-department-lecturers"},
                 {"label": "Assign Exam Officer", "url_name": "portal:hod-exam-officer"},
             ]
+        else:
+            links.insert(1, {"label": "Project", "url_name": "portal:project-supervisor-home"})
         if request.user.has_role(User.Role.EXAM_OFFICER):
             links.insert(-1, {
                 "label": "Exam Cards",
@@ -1148,8 +1167,7 @@ def sidebar_links(request):
         if request.user.is_project_eligible:
             links.insert(1, {
                 "label": "Project",
-                "url": f'{reverse("portal:student-dashboard")}#project-access',
-                "active": False,
+                "url_name": "portal:student-project-home",
             })
         links.insert(-1, {"label": "EduConnect AI", "url_name": "portal:ai-assistant"})
     if selected_role in {User.Role.HOD, User.Role.EXAM_OFFICER}:

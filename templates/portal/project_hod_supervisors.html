@@ -1,0 +1,19 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Project supervisors | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card">
+    <div class="panel-head"><div><h2>Eligible project supervisors · {{ project_department.name }}</h2><p class="muted-note">Current supervision counts cover this department only. HODs, including the department head, are listed when they have an active lecturer or HOD appointment.</p></div><a class="primary-btn small" href="{% url 'portal:project-hod-coordinator' %}?department={{ project_department.id }}">Manage allocation</a></div>
+    <div class="table-wrap"><table>
+        <thead><tr><th>Lecturer</th><th>Role</th><th>Active students</th><th>Recent assignments</th></tr></thead>
+        <tbody>{% for row in project_supervisor_rows %}
+            <tr>
+                <td><strong>{{ row.supervisor.full_name }}</strong><span class="table-cell-subtext">{{ row.supervisor.id_number|default:row.supervisor.username }}</span></td>
+                <td>{{ row.supervisor.get_role_display }}</td><td>{{ row.active_count }}</td>
+                <td>{% for assignment in row.students %}{{ assignment.enrollment.student.full_name }}{% if not forloop.last %}, {% endif %}{% empty %}No active project students{% endfor %}</td>
+            </tr>
+        {% empty %}<tr><td colspan="4">No eligible lecturers are available in this department.</td></tr>{% endfor %}</tbody>
+    </table></div>
+</section>
+{% endblock %}

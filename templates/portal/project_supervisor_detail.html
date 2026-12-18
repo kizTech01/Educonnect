@@ -1,0 +1,82 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Review project | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card">
+    <div class="panel-head">
+        <div><h2>{{ enrollment.student.full_name }}</h2><p class="muted-note">{{ enrollment.student.id_number|default:enrollment.student.username }} · {{ enrollment.department.name }} · {{ enrollment.programme.name|default:"Programme not set" }} · {{ enrollment.session.name }}</p></div>
+        {% if assignment.is_active %}<span class="status-pill success">Current supervisor</span>{% endif %}
+    </div>
+    <p><strong>Project course:</strong> {{ enrollment.project_course.code }} · {{ enrollment.project_course.title }}</p>
+    <p><strong>Topic:</strong> {{ enrollment.topic|default:"Not submitted" }} · {{ enrollment.get_topic_status_display }}</p>
+</section>
+
+<section class="panel-card">
+    <div class="panel-head"><h2>Project topic history</h2></div>
+    {% for topic in topic_versions %}
+        <article class="project-review-card">
+            <h3>Version {{ topic.version }} · {{ topic.title }}</h3>
+            <p>{{ topic.get_status_display }} · submitted {{ topic.submitted_at|date:"M j, Y H:i" }}</p>
+            {% if topic.feedback %}<p class="muted-note">Previous feedback: {{ topic.feedback }}</p>{% endif %}
+            <form method="post" class="form-stack">
+                {% csrf_token %}<input type="hidden" name="action" value="review-topic"><input type="hidden" name="topic_id" value="{{ topic.id }}">
+                <label for="topic-decision-{{ topic.id }}">Decision</label>
+                <select id="topic-decision-{{ topic.id }}" name="decision" required>
+                    <option value="approved">Approve topic</option><option value="corrections">Request corrections</option><option value="rejected">Decline topic</option>
+                </select>
+                <label for="topic-feedback-{{ topic.id }}">Explanation</label><textarea id="topic-feedback-{{ topic.id }}" name="feedback" minlength="8" required></textarea>
+                <button class="primary-btn small" type="submit">Save topic review</button>
+            </form>
+        </article>
+    {% empty %}<p class="empty-text">The student has not submitted a topic.</p>{% endfor %}
+</section>
+
+<section class="panel-card">
+    <div class="panel-head"><h2>Submissions and screening</h2></div>
+    {% for submission in submissions %}
+        <article class="project-submission-card">
+            <div class="panel-head"><div><h3>{{ submission.get_kind_display }}{% if submission.chapter_name %} · {{ submission.chapter_name }}{% endif %} · version {{ submission.version }}</h3><p class="muted-note">{{ submission.original_filename }} · {{ submission.submitted_at|date:"M j, Y H:i" }} · SHA-256 {{ submission.sha256 }}</p></div><a class="ghost-btn small" href="{% url 'portal:project-submission-download' submission.id %}">Download document</a></div>
+            {% if submission.screening_run %}
+                <p><strong>Screening:</strong> {{ submission.screening_run.get_status_display }} · {{ submission.screening_run.decision }}</p>
+                <div class="project-provider-grid">
+                {% for result in submission.screening_run.provider_results.all %}
+                    {% if result.status != "not_required" %}
+                    <article class="panel-card">
+                        <h4>{{ result.get_provider_display }}</h4>
+                        <p>{{ result.get_status_display }}{% if result.score_percent != None %} · {{ result.score_percent }}%{% endif %}</p>
+                        {% if result.confidence_percent != None %}<p>Provider confidence: {{ result.confidence_percent }}%</p>{% endif %}
+                        {% if result.interpretation %}<p class="muted-note">{{ result.interpretation }}</p>{% endif %}
+                        {% if result.error_message %}<p class="muted-note">{{ result.error_message }}</p>{% endif %}
+                        {% if result.normalized_report.flagged_passages %}<h5>Flagged passages</h5><ul>{% for passage in result.normalized_report.flagged_passages %}<li>{% if passage.excerpt %}<strong>{{ passage.match_kind }}</strong> · {% if passage.url %}<a href="{{ passage.url }}" target="_blank" rel="noopener">{{ passage.title }}</a>{% else %}{{ passage.title }}{% endif %}<blockquote>{{ passage.excerpt }}</blockquote>{% elif passage.text %}{{ passage.text }}{% else %}Passage at character {{ passage.start }}{% endif %}{% if passage.probability_percent %} · {{ passage.probability_percent }}%{% endif %}</li>{% endfor %}</ul>{% endif %}
+                        {% if result.normalized_report.matched_sources %}<h5>Matched sources</h5><ul>{% for source in result.normalized_report.matched_sources %}<li>{% if source.url %}<a href="{{ source.url }}" target="_blank" rel="noopener">{{ source.title }}</a>{% else %}{{ source.title }}{% endif %}{% if source.matched_words %} · {{ source.matched_words }} matched words{% endif %}</li>{% endfor %}</ul>{% endif %}
+                        {% if result.normalized_report.detailed_results_truncated %}<p class="muted-note">Passage excerpts cover up to {{ result.normalized_report.detailed_result_limit }} matched sources. The matched source summary above may include more.</p>{% endif %}
+                    </article>
+                    {% endif %}
+                {% endfor %}
+                </div>
+            {% endif %}
+            {% for review in submission.reviews.all %}<p><strong>{{ review.get_kind_display }} — {{ review.reviewer.full_name }}:</strong> {{ review.explanation }}</p>{% endfor %}
+            <div class="split-layout project-forms">
+                <form method="post" class="form-stack">
+                    {% csrf_token %}<input type="hidden" name="action" value="feedback"><input type="hidden" name="submission_id" value="{{ submission.id }}">
+                    <label for="feedback-{{ submission.id }}">Feedback</label><textarea id="feedback-{{ submission.id }}" name="explanation" minlength="8" required placeholder="Write specific guidance for the student"></textarea>
+                    <button class="ghost-btn small" type="submit">Send feedback</button>
+                </form>
+                <form method="post" class="form-stack">
+                    {% csrf_token %}<input type="hidden" name="action" value="corrections"><input type="hidden" name="submission_id" value="{{ submission.id }}">
+                    <label for="corrections-{{ submission.id }}">Request corrections</label><textarea id="corrections-{{ submission.id }}" name="explanation" minlength="8" required placeholder="Explain what should be corrected"></textarea>
+                    <button class="ghost-btn small" type="submit">Request corrections</button>
+                </form>
+            </div>
+            {% if submission.kind == "final" %}
+            <form method="post" class="form-stack approval-form">
+                {% csrf_token %}<input type="hidden" name="action" value="supervisor-approval"><input type="hidden" name="submission_id" value="{{ submission.id }}">
+                <label for="approval-reason-{{ submission.id }}">Supervisor decision explanation</label><textarea id="approval-reason-{{ submission.id }}" name="reason" minlength="8" required></textarea>
+                <div class="button-row"><button class="primary-btn small" type="submit" name="approved" value="yes">Approve this version</button><button class="ghost-btn small" type="submit" name="approved" value="no">Request changes</button></div>
+            </form>
+            {% endif %}
+        </article>
+    {% empty %}<p class="empty-text">No submissions have been received.</p>{% endfor %}
+</section>
+{% endblock %}

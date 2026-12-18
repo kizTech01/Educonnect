@@ -1,0 +1,31 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Project supervision | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="card-grid metrics">
+    <article class="metric-card"><span>Assigned students</span><strong>{{ assigned_count }}</strong></article>
+    <article class="metric-card"><span>Active supervision</span><strong>Current department assignments</strong></article>
+</section>
+<section class="panel-card">
+    <div class="panel-head"><h2>My supervised students</h2><span class="status-pill">Assigned projects only</span></div>
+    <div class="table-wrap">
+        <table>
+            <thead><tr><th>Student</th><th>Programme</th><th>Session</th><th>Project topic</th><th>Latest final submission</th><th>Screening</th><th></th></tr></thead>
+            <tbody>
+            {% for row in project_rows %}
+                <tr>
+                    <td><strong>{{ row.assignment.enrollment.student.full_name }}</strong><span class="table-cell-subtext">{{ row.assignment.enrollment.student.id_number|default:row.assignment.enrollment.student.username }}</span></td>
+                    <td>{{ row.assignment.enrollment.programme.name|default:"—" }}</td>
+                    <td>{{ row.assignment.enrollment.session.name }}</td>
+                    <td>{{ row.assignment.enrollment.topic|default:"Topic pending" }}</td>
+                    <td>{% if row.final_submission %}{{ row.final_submission.submitted_at|date:"M j, Y" }}{% else %}None{% endif %}</td>
+                    <td>{% if row.screening_run %}{{ row.screening_run.get_status_display }}{% else %}Not submitted{% endif %}</td>
+                    <td><a class="ghost-btn small" href="{% url 'portal:project-supervisor-detail' row.assignment.enrollment_id %}">Open project</a></td>
+                </tr>
+            {% empty %}<tr><td colspan="7">You do not have active project assignments yet.</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endblock %}

@@ -3622,7 +3622,85 @@ body {
         -webkit-overflow-scrolling: touch;
     }
 
-    .dashboard-page .table-wrap table {
+.dashboard-page .table-wrap table {
         min-width: 560px;
+    }
+}
+
+.project-card,
+.project-submission-card,
+.project-review-card {
+    display: grid;
+    gap: 1rem;
+}
+
+.project-submission-card,
+.project-review-card {
+    border-top: 1px solid var(--border, rgba(15, 23, 42, 0.12));
+    padding-top: 1.25rem;
+    margin-top: 1.25rem;
+}
+
+.project-provider-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+    gap: 1rem;
+    margin-block: 1rem;
+}
+
+.project-report-details summary {
+    cursor: pointer;
+    font-weight: 700;
+    padding-block: 0.5rem;
+}
+
+.project-report-details h5,
+.project-submission-card h3,
+.project-review-card h3 {
+    margin-block: 0.5rem;
+}
+
+.project-forms {
+    align-items: start;
+}
+
+.project-card .metric-card strong {
+    overflow-wrap: anywhere;
+}
+
+.project-card .notice-card,
+.project-submission-card .notice-card {
+    margin-block: 1rem;
+}
+
+.project-card textarea,
+.project-submission-card textarea,
+.project-review-card textarea {
+    min-height: 7rem;
+}
+
+.project-report-details li,
+.project-submission-card li {
+    overflow-wrap: anywhere;
+}
+
+@media (max-width: 700px) {
+    .project-card .panel-head,
+    .project-submission-card .panel-head {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+
+    .project-card .metrics {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .project-card .metric-card strong {
+        font-size: 0.94rem;
+    }
+
+    .project-forms,
+    .project-provider-grid {
+        grid-template-columns: minmax(0, 1fr);
     }
 }

@@ -2,6 +2,7 @@ from django.urls import path
 
 
 from . import views
+from . import project_views
 
 app_name = "portal"
 
@@ -67,6 +68,18 @@ urlpatterns = [
     path("password-reset/confirm/<uidb64>/<token>/", views.password_reset_legacy_confirm, name="password-reset-confirm"),
     path("password-reset/complete/", views.password_reset_complete, name="password-reset-complete"),
     path("student/", views.student_dashboard, name="student-dashboard"),
+    path("project/student/", project_views.student_project_home, name="student-project-home"),
+    path("project/supervisor/", project_views.project_supervisor_home, name="project-supervisor-home"),
+    path("project/supervisor/students/<int:enrollment_id>/", project_views.project_supervisor_detail, name="project-supervisor-detail"),
+    path("project/hod/coordinator/", project_views.project_hod_coordinator, name="project-hod-coordinator"),
+    path("project/hod/supervisors/", project_views.project_hod_supervisors, name="project-hod-supervisors"),
+    path("project/hod/students/", project_views.project_hod_students, name="project-hod-students"),
+    path("project/hod/students/<int:enrollment_id>/", project_views.project_hod_student_detail, name="project-hod-student-detail"),
+    path("project/settings/", project_views.project_settings, name="project-settings"),
+    path("project/submissions/<int:submission_id>/download/", project_views.project_submission_download, name="project-submission-download"),
+    path("project/guidelines/<int:guideline_id>/download/", project_views.project_guideline_download, name="project-guideline-download"),
+    path("project/webhooks/copyleaks/<str:status>/<str:scan_id>/<str:token>/", project_views.copyleaks_webhook, name="project-copyleaks-webhook"),
+    path("project/webhooks/copyleaks/export/<str:scan_id>/<str:export_id>/<str:artifact>/<int:index>/<str:token>/", project_views.copyleaks_export_webhook, name="project-copyleaks-export-webhook"),
     path("student/departmental/", views.student_departmental, name="student-departmental"),
     path("student/departmental/<int:payment_id>/callback/", views.departmental_payment_callback, name="departmental-payment-callback"),
     path("student/courses/", views.student_courses, name="student-courses"),
