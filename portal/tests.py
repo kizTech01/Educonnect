@@ -2119,6 +2119,7 @@ class DashboardAndCourseFlowTests(TestCase):
             [
                 "Payment Link and Document",
                 "Practical manual",
+                "Department Report",
                 "Set Fee",
                 "Students",
                 "Lecturers",

@@ -36,10 +36,14 @@ from .project_screening import (
     ProviderFailure,
     _copyleaks_ai,
     _copyleaks_flagged_passages,
-    _gptzero_ai,
+    _copyleaks_token,
+    _callback_token_is_valid,
+    _new_callback_token,
+    _require_credit_balance,
     _safe_http_url,
     claim_next_project_screening_run,
     process_project_screening_run,
+    project_provider_configuration_status,
     receive_copyleaks_export_webhook,
     receive_copyleaks_webhook,
 )
@@ -49,9 +53,10 @@ from .project_services import (
     defence_eligibility,
     enrollment_for_registered_student,
     evaluate_screening_run,
+    create_project_screening_rescan,
+    latest_screening_run,
     publish_project_allocation,
     record_project_approval,
-    record_turnitin_screening_results,
     reassign_project_student,
 )
 from .project_storage import PrivateFileSystemStorage
@@ -130,7 +135,6 @@ class ProjectWorkflowTests(TestCase):
                 "plagiarism_enabled": True,
                 "ai_screening_enabled": True,
                 "copyleaks_ai_required": True,
-                "gptzero_required": True,
                 "plagiarism_threshold": "20.00",
                 "ai_threshold": "20.00",
             },
@@ -298,7 +302,6 @@ class ProjectWorkflowTests(TestCase):
                 "plagiarism_enabled": True,
                 "ai_screening_enabled": True,
                 "copyleaks_ai_required": True,
-                "gptzero_required": True,
                 "plagiarism_threshold": "20.00",
                 "ai_threshold": "20.00",
             },
@@ -316,18 +319,16 @@ class ProjectWorkflowTests(TestCase):
         providers[ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM].save(update_fields=["score_percent"])
         providers[ProjectProviderResult.Provider.COPYLEAKS_AI].score_percent = Decimal("60.00")
         providers[ProjectProviderResult.Provider.COPYLEAKS_AI].save(update_fields=["score_percent"])
-        providers[ProjectProviderResult.Provider.GPTZERO_AI].score_percent = Decimal("10.00")
-        providers[ProjectProviderResult.Provider.GPTZERO_AI].save(update_fields=["score_percent"])
         self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.FAILED)
         run.refresh_from_db()
         self.assertEqual(run.plagiarism_percent, Decimal("21.00"))
 
         providers[ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM].score_percent = Decimal("19.00")
         providers[ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM].save(update_fields=["score_percent"])
-        self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT)
-        providers[ProjectProviderResult.Provider.GPTZERO_AI].status = ProjectProviderResult.Status.QUEUED
-        providers[ProjectProviderResult.Provider.GPTZERO_AI].save(update_fields=["status"])
-        self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.AWAITING_PROVIDER)
+        self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.FAILED)
+        providers[ProjectProviderResult.Provider.COPYLEAKS_AI].score_percent = Decimal("20.00")
+        providers[ProjectProviderResult.Provider.COPYLEAKS_AI].save(update_fields=["score_percent"])
+        self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.PASSED)
 
     def test_screening_threshold_is_capped_at_twenty_even_for_old_policy_snapshots(self):
         submission = self.make_submission()
@@ -339,7 +340,6 @@ class ProjectWorkflowTests(TestCase):
                 "plagiarism_enabled": True,
                 "ai_screening_enabled": True,
                 "copyleaks_ai_required": True,
-                "gptzero_required": True,
                 "plagiarism_threshold": "99.00",
                 "ai_threshold": "99.00",
             },
@@ -358,66 +358,7 @@ class ProjectWorkflowTests(TestCase):
             run=run,
             provider=ProjectProviderResult.Provider.COPYLEAKS_AI,
         ).update(score_percent=Decimal("20.01"))
-        self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT)
-
-    def test_turnitin_ai_and_similarity_scores_are_recorded_and_combined_with_copyleaks(self):
-        administrator = User.objects.create_user(
-            username="turnitin-egress-admin", password="pass1234", role=User.Role.ADMIN, is_approved=True,
-        )
-        AIDataEgressApproval.all_objects.create(
-            institution=self.institution,
-            purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
-            approved_by=administrator,
-            approved_at=timezone.now(),
-            expires_at=timezone.now() + timedelta(days=30),
-        )
-        submission = self.make_submission()
-        run = ProjectScreeningRun.all_objects.create(
-            institution=self.institution,
-            submission=submission,
-            status=ProjectScreeningRun.Status.AWAITING_PROVIDER,
-            policy_snapshot={
-                "plagiarism_enabled": True,
-                "ai_screening_enabled": True,
-                "copyleaks_ai_required": True,
-                "turnitin_ai_required": True,
-                "turnitin_plagiarism_required": True,
-                "plagiarism_threshold": "20.00",
-                "ai_threshold": "20.00",
-            },
-        )
-        provider_scores = {
-            ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM: Decimal("8.00"),
-            ProjectProviderResult.Provider.COPYLEAKS_AI: Decimal("10.00"),
-        }
-        for provider in ProjectProviderResult.Provider.values:
-            complete = provider in provider_scores
-            ProjectProviderResult.all_objects.create(
-                institution=self.institution,
-                run=run,
-                provider=provider,
-                status=ProjectProviderResult.Status.COMPLETE if complete else ProjectProviderResult.Status.QUEUED,
-                score_percent=provider_scores.get(provider),
-            )
-
-        record_turnitin_screening_results(
-            user=self.hod,
-            enrollment=self.enrollment,
-            submission=submission,
-            screening_run=run,
-            ai_percent="21.25",
-            similarity_percent="15.50",
-            report_reference="turnitin-report-123",
-            confirm_report=True,
-        )
-        run.refresh_from_db()
-        turnitin_ai = run.provider_results.get(provider=ProjectProviderResult.Provider.TURNITIN_AI)
-        turnitin_similarity = run.provider_results.get(provider=ProjectProviderResult.Provider.TURNITIN_PLAGIARISM)
-        self.assertEqual(turnitin_ai.status, ProjectProviderResult.Status.COMPLETE)
-        self.assertEqual(turnitin_ai.score_percent, Decimal("21.25"))
-        self.assertEqual(turnitin_similarity.score_percent, Decimal("15.50"))
-        self.assertEqual(run.status, ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT)
-        self.assertTrue(AuditLog.objects.filter(action="project_screening_turnitin_results_recorded").exists())
+        self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.FAILED)
 
     def test_project_policy_rejects_thresholds_above_twenty_percent(self):
         for field in ("plagiarism_threshold", "ai_threshold"):
@@ -517,7 +458,6 @@ class ProjectWorkflowTests(TestCase):
                 "plagiarism_enabled": True,
                 "ai_screening_enabled": True,
                 "copyleaks_ai_required": True,
-                "gptzero_required": True,
                 "plagiarism_threshold": "20.00",
                 "ai_threshold": "20.00",
             },
@@ -561,8 +501,12 @@ class ProjectWorkflowTests(TestCase):
         run = ProjectScreeningRun.all_objects.create(
             institution=self.institution,
             submission=submission,
-            status=ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT,
-            policy_snapshot={"plagiarism_enabled": False, "ai_screening_enabled": True},
+            status=ProjectScreeningRun.Status.FAILED,
+            policy_snapshot={
+                "plagiarism_enabled": True,
+                "ai_screening_enabled": True,
+                "copyleaks_ai_required": True,
+            },
         )
         ProjectProviderResult.all_objects.create(
             institution=self.institution,
@@ -570,12 +514,6 @@ class ProjectWorkflowTests(TestCase):
             provider=ProjectProviderResult.Provider.COPYLEAKS_AI,
             status=ProjectProviderResult.Status.COMPLETE,
             score_percent=Decimal("35.00"),
-        )
-        ProjectProviderResult.all_objects.create(
-            institution=self.institution,
-            run=run,
-            provider=ProjectProviderResult.Provider.GPTZERO_AI,
-            status=ProjectProviderResult.Status.ERROR,
         )
         with self.assertRaises(ValidationError):
             create_project_review(
@@ -588,7 +526,7 @@ class ProjectWorkflowTests(TestCase):
                 explanation="A missing result cannot be cleared.",
             )
         run.refresh_from_db()
-        self.assertEqual(run.status, ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT)
+        self.assertEqual(run.status, ProjectScreeningRun.Status.FAILED)
 
     def test_student_appeal_notifies_assigned_supervisor_and_department_hod(self):
         self.make_approved_topic_and_assignment()
@@ -667,7 +605,11 @@ class ProjectWorkflowTests(TestCase):
             )
             for provider in ProjectProviderResult.Provider.values
         ])
-        with patch.dict(os.environ, {"COPYLEAKS_EMAIL": "", "COPYLEAKS_API_KEY": ""}), \
+        with patch.dict(os.environ, {
+            "COPYLEAKS_EMAIL": "", "COPYLEAKS_API_KEY": "",
+            "COPYLEAKS_ENABLED": "true", "PROJECT_SCREENING_ENABLED": "true",
+            "PROJECT_SCREENING_WEBHOOK_BASE_URL": "https://educonnect.example.edu",
+        }), \
              patch("django.db.models.fields.files.FieldFile.open", return_value=BytesIO(content)):
             status = process_project_screening_run(run.pk)
         run.refresh_from_db()
@@ -675,6 +617,36 @@ class ProjectWorkflowTests(TestCase):
         self.assertEqual(status, ProjectScreeningRun.Status.FAILED_TO_COMPLETE)
         self.assertEqual(plagiarism.error_code, "credentials_missing")
         self.assertIsNone(plagiarism.score_percent)
+
+    def test_global_provider_switch_blocks_new_scans_without_fallback(self):
+        administrator = User.objects.create_user(
+            username="disabled-switch-admin", password="pass1234", role=User.Role.ADMIN, is_approved=True,
+        )
+        AIDataEgressApproval.all_objects.create(
+            institution=self.institution,
+            purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
+            approved_by=administrator,
+            approved_at=timezone.now(),
+            expires_at=timezone.now() + timedelta(days=30),
+        )
+        submission = self.make_submission()
+        run = ProjectScreeningRun.all_objects.create(institution=self.institution, submission=submission)
+        ProjectProviderResult.all_objects.bulk_create([
+            ProjectProviderResult(institution=self.institution, run=run, provider=provider)
+            for provider in ProjectProviderResult.Provider.values
+        ])
+        with patch.dict(os.environ, {
+            "COPYLEAKS_EMAIL": "staff@example.edu",
+            "COPYLEAKS_API_KEY": "secret",
+            "COPYLEAKS_ENABLED": "false",
+            "PROJECT_SCREENING_ENABLED": "true",
+            "PROJECT_SCREENING_WEBHOOK_BASE_URL": "https://educonnect.example.edu",
+        }), patch("portal.project_screening.urlopen", side_effect=AssertionError("provider call must be blocked")):
+            status = process_project_screening_run(run.pk)
+        plagiarism = run.provider_results.get(provider=ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM)
+        self.assertEqual(status, ProjectScreeningRun.Status.FAILED_TO_COMPLETE)
+        self.assertEqual(plagiarism.error_code, "screening_disabled")
+        self.assertFalse(ProjectProviderResult.all_objects.filter(run=run, status=ProjectProviderResult.Status.COMPLETE).exists())
 
     def test_copyleaks_webhook_authentication_and_duplicate_delivery(self):
         submission = self.make_submission()
@@ -691,6 +663,7 @@ class ProjectWorkflowTests(TestCase):
         )
         payload = json.dumps({
             "status": "completed",
+            "developerPayload": "forged-association",
             "scannedDocument": {"totalWords": 400, "credits": 8},
             "results": {
                 "score": {"aggregatedScore": 12.5},
@@ -700,12 +673,96 @@ class ProjectWorkflowTests(TestCase):
         args = dict(status="completed", scan_id=run.copyleaks_scan_id,
                     token=run.copyleaks_webhook_token, raw_body=payload)
         self.assertFalse(receive_copyleaks_webhook(**args, header_token="wrong"))
+        self.assertFalse(receive_copyleaks_webhook(**args, header_token=run.copyleaks_webhook_token))
+        args["raw_body"] = json.dumps({
+            "status": "completed",
+            "developerPayload": f"educonnect:{run.institution_id}:{run.pk}",
+            "scannedDocument": {"totalWords": 400, "credits": 8},
+            "results": {
+                "score": {"aggregatedScore": 12.5},
+                "internet": [{"id": "result-1", "title": "A source", "url": "https://example.test"}],
+            },
+        }).encode()
         self.assertTrue(receive_copyleaks_webhook(**args, header_token=run.copyleaks_webhook_token))
         self.assertTrue(receive_copyleaks_webhook(**args, header_token=run.copyleaks_webhook_token))
         plagiarism.refresh_from_db()
         self.assertEqual(plagiarism.status, ProjectProviderResult.Status.SUBMITTED)
         self.assertEqual(plagiarism.error_code, "export_pending")
         self.assertEqual(plagiarism.score_percent, Decimal("12.50"))
+        self.assertEqual(AuditLog.objects.filter(action="project_screening_copyleaks_webhook").count(), 1)
+
+    def test_callback_tokens_are_bound_to_run_and_optional_hmac_secret(self):
+        run = ProjectScreeningRun.all_objects.create(
+            institution=self.institution,
+            submission=self.make_submission(),
+            copyleaks_scan_id="scan-callback-token",
+        )
+        with patch.dict(os.environ, {"PROJECT_SCREENING_CALLBACK_SECRET": "stable-callback-secret"}):
+            token = _new_callback_token(run)
+            run.copyleaks_webhook_token = token
+            self.assertTrue(_callback_token_is_valid(run, token))
+            self.assertFalse(_callback_token_is_valid(run, token + "x"))
+        run.copyleaks_webhook_token = token
+        with patch.dict(os.environ, {"PROJECT_SCREENING_CALLBACK_SECRET": "rotated-secret"}):
+            self.assertFalse(_callback_token_is_valid(run, token))
+
+    def test_credit_preflight_blocks_ai_scan_when_balance_is_too_low(self):
+        with patch.dict(os.environ, {"COPYLEAKS_SANDBOX": "false"}), \
+             patch("portal.project_screening._copyleaks_token", return_value="mock-token"), \
+             patch("portal.project_screening._open_json", return_value=({"credits": 2}, 200)) as request:
+            with self.assertRaises(ProviderFailure) as error:
+                _require_credit_balance("ai", required=3)
+        self.assertEqual(error.exception.code, "insufficient_credits")
+        self.assertEqual(request.call_args.args[0], "https://api.copyleaks.com/v2/writer-detector/credits")
+
+    def test_hod_rescan_keeps_prior_result_and_enforces_egress_and_runtime_switches(self):
+        administrator = User.objects.create_user(
+            username="rescan-egress-admin", password="pass1234", role=User.Role.ADMIN, is_approved=True,
+        )
+        AIDataEgressApproval.all_objects.create(
+            institution=self.institution,
+            purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
+            approved_by=administrator,
+            approved_at=timezone.now(),
+            expires_at=timezone.now() + timedelta(days=30),
+        )
+        submission = self.make_submission()
+        original = ProjectScreeningRun.all_objects.create(
+            institution=self.institution,
+            submission=submission,
+            status=ProjectScreeningRun.Status.PASSED,
+            policy_snapshot={"plagiarism_enabled": True, "ai_screening_enabled": True, "copyleaks_ai_required": True},
+        )
+        ProjectProviderResult.all_objects.bulk_create([
+            ProjectProviderResult(
+                institution=self.institution,
+                run=original,
+                provider=provider,
+                status=ProjectProviderResult.Status.COMPLETE,
+                score_percent=Decimal("12.00"),
+            )
+            for provider in ProjectProviderResult.Provider.values
+        ])
+        runtime = {
+            "COPYLEAKS_EMAIL": "staff@example.edu",
+            "COPYLEAKS_API_KEY": "secret",
+            "COPYLEAKS_ENABLED": "true",
+            "COPYLEAKS_SANDBOX": "true",
+            "PROJECT_SCREENING_ENABLED": "true",
+            "PROJECT_SCREENING_WEBHOOK_BASE_URL": "https://educonnect.example.edu",
+            "PROJECT_SCREENING_MAX_RESCANS": "3",
+        }
+        with patch.dict(os.environ, runtime):
+            rescanned = create_project_screening_rescan(user=self.hod, submission=submission)
+        self.assertNotEqual(original.pk, rescanned.pk)
+        self.assertEqual(latest_screening_run(submission).pk, rescanned.pk)
+        self.assertEqual(original.status, ProjectScreeningRun.Status.PASSED)
+        self.assertEqual(original.provider_results.count(), 2)
+        self.assertTrue(AuditLog.objects.filter(action="project_screening_rescan_requested", object_id=str(rescanned.pk)).exists())
+
+        with patch.dict(os.environ, {**runtime, "COPYLEAKS_ENABLED": "false"}):
+            with self.assertRaises(ValidationError):
+                create_project_screening_rescan(user=self.hod, submission=submission)
 
     def test_export_callbacks_complete_only_after_every_report_artifact_arrives(self):
         submission = self.make_submission()
@@ -792,49 +849,142 @@ class ProjectWorkflowTests(TestCase):
             "scannedDocument": {"totalWords": 600, "actualCredits": 3},
         }
         with patch("portal.project_screening._copyleaks_token", return_value="mock-token"), \
+             patch("portal.project_screening._require_credit_balance"), \
              patch("portal.project_screening._open_json", return_value=(payload, {})) as request:
-            _copyleaks_ai("Sample project text", result)
+            _copyleaks_ai("Copyleaks AI detection fixture " * 12, result)
         result.refresh_from_db()
         self.assertEqual(result.status, ProjectProviderResult.Status.COMPLETE)
         self.assertEqual(result.score_percent, Decimal("45.00"))
         self.assertEqual(result.credits_consumed, 3)
         self.assertIn("writer-detector", request.call_args.args[0])
 
-    def test_gptzero_adapter_parses_document_result_and_handles_rate_limit(self):
-        from unittest.mock import MagicMock
-        from urllib.error import HTTPError
-
+    def test_historical_providers_are_neither_active_nor_used_for_decisions(self):
+        self.assertEqual(set(ProjectProviderResult.Provider.values), {"copyleaks_plagiarism", "copyleaks_ai"})
         submission = self.make_submission()
-        run = ProjectScreeningRun.all_objects.create(institution=self.institution, submission=submission)
-        result = ProjectProviderResult.all_objects.create(
+        run = ProjectScreeningRun.all_objects.create(
+            institution=self.institution,
+            submission=submission,
+            policy_snapshot={
+                "plagiarism_enabled": False,
+                "ai_screening_enabled": True,
+                "copyleaks_ai_required": True,
+                "copyleaks_enabled": True,
+                "gptzero_required": True,
+                "ai_threshold": "20.00",
+            },
+        )
+        ProjectProviderResult.all_objects.create(
             institution=self.institution,
             run=run,
-            provider=ProjectProviderResult.Provider.GPTZERO_AI,
+            provider=ProjectProviderResult.Provider.COPYLEAKS_AI,
+            status=ProjectProviderResult.Status.COMPLETE,
+            score_percent=Decimal("10.00"),
         )
-        response = MagicMock()
-        response.read.return_value = json.dumps({"documents": [{
-            "class_probabilities": {"ai": 0.62, "human": 0.38},
-            "confidence_score": 0.9,
-            "confidence_category": "high",
-            "sentences": [{"sentence": "Generated passage", "generated_prob": 0.9}],
-        }]}).encode()
-        response.__enter__.return_value = response
-        with patch.dict(os.environ, {"GPTZERO_API_KEY": "mock-gptzero-key"}), \
-             patch("portal.project_screening.urlopen", return_value=response):
-            _gptzero_ai(b"%PDF-1.4 fake content", "project.pdf", result)
-        result.refresh_from_db()
-        self.assertEqual(result.status, ProjectProviderResult.Status.COMPLETE)
-        self.assertEqual(result.score_percent, Decimal("62.00"))
-        self.assertEqual(result.confidence_percent, Decimal("90.00"))
+        ProjectProviderResult.all_objects.create(
+            institution=self.institution,
+            run=run,
+            provider="turnitin_ai",
+            status=ProjectProviderResult.Status.COMPLETE,
+            score_percent=Decimal("12.00"),
+        )
+        legacy = ProjectProviderResult.all_objects.create(
+            institution=self.institution,
+            run=run,
+            provider="gptzero_ai",
+            status=ProjectProviderResult.Status.COMPLETE,
+            score_percent=Decimal("98.00"),
+            raw_response=json.dumps({"historical_report": True}),
+        )
+        self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.PASSED)
+        legacy.refresh_from_db()
+        self.assertEqual(legacy.score_percent, Decimal("98.00"))
+        self.assertIn("historical_report", legacy.raw_response)
 
-        with patch.dict(os.environ, {"GPTZERO_API_KEY": "mock-gptzero-key"}), \
-             patch("portal.project_screening.urlopen", side_effect=HTTPError(
-                 "https://api.gptzero.me/v2/predict/files", 429, "Rate limited", {}, None,
-             )):
-            with self.assertRaises(ProviderFailure) as error:
-                _gptzero_ai(b"%PDF-1.4 fake content", "project.pdf", result)
-        self.assertEqual(error.exception.code, "rate_limited")
-        self.assertTrue(error.exception.retryable)
+    def test_queued_historical_provider_operations_are_retired_without_provider_call(self):
+        administrator = User.objects.create_user(
+            username="legacy-egress-admin", password="pass1234", role=User.Role.ADMIN, is_approved=True,
+        )
+        AIDataEgressApproval.all_objects.create(
+            institution=self.institution,
+            purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
+            approved_by=administrator,
+            approved_at=timezone.now(),
+            expires_at=timezone.now() + timedelta(days=30),
+        )
+        submission = self.make_submission(kind=ProjectSubmission.Kind.CHAPTER)
+        content = b"historical operation fixture"
+        submission.sha256 = hashlib.sha256(content).hexdigest()
+        submission.save(update_fields=["sha256", "updated_at"])
+        run = ProjectScreeningRun.all_objects.create(
+            institution=self.institution,
+            submission=submission,
+            policy_snapshot={
+                "plagiarism_enabled": False,
+                "ai_screening_enabled": True,
+                "copyleaks_ai_required": True,
+                "copyleaks_enabled": True,
+                "gptzero_required": True,
+                "max_upload_size_mb": 25,
+            },
+        )
+        ProjectProviderResult.all_objects.create(
+            institution=self.institution,
+            run=run,
+            provider="turnitin_ai",
+            status=ProjectProviderResult.Status.COMPLETE,
+            score_percent=Decimal("10.00"),
+        )
+        legacy = ProjectProviderResult.all_objects.create(
+            institution=self.institution,
+            run=run,
+            provider="gptzero_ai",
+            status=ProjectProviderResult.Status.QUEUED,
+        )
+        ProjectProviderResult.all_objects.create(
+            institution=self.institution,
+            run=run,
+            provider=ProjectProviderResult.Provider.COPYLEAKS_AI,
+            status=ProjectProviderResult.Status.COMPLETE,
+            score_percent=Decimal("10.00"),
+        )
+        with patch("django.db.models.fields.files.FieldFile.open", return_value=BytesIO(content)), \
+             patch("portal.project_screening.urlopen", side_effect=AssertionError("no provider call allowed")):
+            status = process_project_screening_run(run.pk)
+        legacy.refresh_from_db()
+        self.assertEqual(status, ProjectScreeningRun.Status.PASSED)
+        self.assertEqual(legacy.status, ProjectProviderResult.Status.NOT_REQUIRED)
+        self.assertEqual(legacy.error_code, "provider_retired")
+
+    def test_copyleaks_token_uses_email_and_key_and_is_cached(self):
+        with patch.dict(os.environ, {"COPYLEAKS_EMAIL": "staff@example.edu", "COPYLEAKS_API_KEY": "mock-key"}), \
+             patch("portal.project_screening._COPYLEAKS_ACCESS_TOKEN", ""), \
+             patch("portal.project_screening._COPYLEAKS_ACCESS_TOKEN_EXPIRES_AT", 0), \
+             patch("portal.project_screening._open_json", return_value=({"access_token": "temporary-token"}, 200)) as request:
+            self.assertEqual(_copyleaks_token(), "temporary-token")
+            self.assertEqual(_copyleaks_token(), "temporary-token")
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(request.call_args.args[0], "https://id.copyleaks.com/v3/account/login/api")
+        self.assertEqual(request.call_args.kwargs["body"], {"email": "staff@example.edu", "key": "mock-key"})
+
+    def test_provider_configuration_status_never_returns_secret_values(self):
+        with patch.dict(os.environ, {
+            "COPYLEAKS_EMAIL": "staff@example.edu",
+            "COPYLEAKS_API_KEY": "copyleaks-secret",
+            "COPYLEAKS_SANDBOX": "true",
+            "COPYLEAKS_ENABLED": "false",
+            "PROJECT_SCREENING_ENABLED": "true",
+            "PROJECT_SCREENING_WEBHOOK_BASE_URL": "https://educonnect.example.edu",
+            "PROJECT_SCREENING_CALLBACK_SECRET": "webhook-secret",
+        }):
+            status = project_provider_configuration_status()
+        self.assertTrue(status["copyleaks_configured"])
+        self.assertTrue(status["copyleaks_sandbox"])
+        self.assertFalse(status["copyleaks_enabled"])
+        self.assertTrue(status["screening_enabled"])
+        self.assertTrue(status["webhook_configured"])
+        self.assertTrue(status["callback_secret_configured"])
+        self.assertNotIn("copyleaks-secret", str(status))
+        self.assertNotIn("webhook-secret", str(status))
 
     def test_private_file_storage_refuses_public_urls_and_download_checks_owner(self):
         private_storage = PrivateFileSystemStorage(location="C:/tmp/educonnect-private-test")

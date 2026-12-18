@@ -10,12 +10,11 @@
         <div class="split-layout">
             <div class="form-stack">
                 <label class="checkbox-row"><input type="checkbox" name="enabled" {% if project_policy.enabled %}checked{% endif %}> Enable project supervision</label>
+                <label class="checkbox-row"><input type="checkbox" name="copyleaks_enabled" {% if project_policy.copyleaks_enabled %}checked{% endif %}> Enable Copyleaks for this institution</label>
                 <label class="checkbox-row"><input type="checkbox" name="plagiarism_enabled" {% if project_policy.plagiarism_enabled %}checked{% endif %}> Require plagiarism and similarity screening</label>
                 <label class="checkbox-row"><input type="checkbox" name="ai_screening_enabled" {% if project_policy.ai_screening_enabled %}checked{% endif %}> Require AI screening</label>
                 <label class="checkbox-row"><input type="checkbox" name="copyleaks_ai_required" {% if project_policy.copyleaks_ai_required %}checked{% endif %}> Require Copyleaks AI detection</label>
-                <label class="checkbox-row"><input type="checkbox" name="turnitin_ai_required" {% if project_policy.turnitin_ai_required %}checked{% endif %}> Require Turnitin AI Writing result</label>
-                <label class="checkbox-row"><input type="checkbox" name="turnitin_plagiarism_required" {% if project_policy.turnitin_plagiarism_required %}checked{% endif %}> Require Turnitin Similarity result</label>
-                <p class="muted-note">Copyleaks results run automatically. An authorized HOD records both Turnitin percentages after checking the institution's Turnitin report.</p>
+                <p class="muted-note">Copyleaks plagiarism and AI detection are tracked independently. An AI score flags work for human review and is not a misconduct finding.</p>
                 <label for="project-session-settings">Academic session</label>
                 <select id="project-session-settings" name="academic_session"><option value="">Use current session</option>{% for session in project_sessions %}<option value="{{ session.id }}" {% if project_policy.academic_session_id == session.id %}selected{% endif %}>{{ session.name }}</option>{% endfor %}</select>
                 <label for="project-deadline">Submission deadline</label>
@@ -43,15 +42,16 @@
 </section>
 
 <section class="panel-card">
-    <div class="panel-head"><div><h2>External screening data authorization</h2><p class="muted-note">Project documents remain in private storage. Approval permits the screening worker to send documents to Copyleaks and authorizes institutional HODs to submit them to the institution's Turnitin account for enabled checks. EduConnect does not upload documents to Turnitin or retrieve its report scores automatically.</p></div>
+    <div class="panel-head"><div><h2>External screening data authorization</h2><p class="muted-note">Project documents remain in private storage. Approval permits the screening worker to send enabled project documents to Copyleaks for plagiarism and AI detection. Copyleaks is an external processor; review your institution's provider retention and privacy settings before approving egress.</p></div>
         {% if project_egress_authorized %}<span class="status-pill success">Authorized until {{ project_egress_approval.expires_at|date:"M j, Y" }}</span>{% else %}<span class="status-pill warning">Not authorized</span>{% endif %}
     </div>
     {% if project_egress_approval %}<p>Approval history: {% if project_egress_approval.revoked_at %}revoked {{ project_egress_approval.revoked_at|date:"M j, Y H:i" }}{% elif project_egress_approval.expires_at %}expires {{ project_egress_approval.expires_at|date:"M j, Y H:i" }}{% else %}inactive{% endif %}{% if project_egress_approval.approved_by %} · granted by {{ project_egress_approval.approved_by.full_name }}{% endif %}</p>{% endif %}
     <div class="project-provider-grid">
-        <article class="metric-card"><span>Copyleaks credentials</span><strong>{% if project_credentials.copyleaks %}Configured{% else %}Missing{% endif %}</strong></article>
-        <article class="metric-card"><span>Turnitin workflow</span><strong>{% if project_credentials.turnitin_manual %}HOD report entry{% else %}Unavailable{% endif %}</strong></article>
-        <article class="metric-card"><span>Public HTTPS callback URL</span><strong>{% if project_credentials.webhook %}Configured{% else %}Missing{% endif %}</strong></article>
+        <article class="metric-card"><span>Copyleaks credentials</span><strong>{% if project_credentials.copyleaks %}Configured{% else %}Missing{% endif %}</strong><p class="muted-note">Mode: {% if project_credentials.copyleaks_sandbox %}Sandbox mock results{% else %}Live{% endif %} · deployment switch: {% if project_credentials.copyleaks_enabled %}enabled{% else %}disabled{% endif %}</p></article>
+        <article class="metric-card"><span>Project screening switch</span><strong>{% if project_credentials.screening_enabled %}Enabled{% else %}Disabled{% endif %}</strong></article>
+        <article class="metric-card"><span>Public HTTPS callback URL</span><strong>{% if project_credentials.webhook %}Configured{% else %}Missing or invalid{% endif %}</strong><p class="muted-note">Callback signing secret: {% if project_credentials.callback_secret %}configured{% else %}per-run random token only{% endif %}</p></article>
     </div>
+    <p class="muted-note">Provider keys are read from server environment variables and are never shown here. Institutional egress approval is still required before Copyleaks receives a document.</p>
     <form method="post" class="inline-form">
         {% csrf_token %}<input type="hidden" name="action" value="grant-egress">
         <label for="egress-days">Approval duration (days)</label><input id="egress-days" type="number" name="expires_days" min="1" max="365" value="90" required>
@@ -68,7 +68,7 @@
     <div class="panel-head"><div><h2>Provider usage and reported costs</h2><p class="muted-note">Usage from the last 30 days. Totals use only values returned by a provider; EduConnect does not estimate prices.</p></div></div>
     <div class="table-wrap"><table><thead><tr><th>Provider</th><th>Provider results with attempts</th><th>Credits reported</th><th>Cost reported</th></tr></thead><tbody>
         {% for row in project_recent_usage %}
-        <tr><td>{% if row.provider == "copyleaks_plagiarism" %}Copyleaks plagiarism{% elif row.provider == "copyleaks_ai" %}Copyleaks AI{% elif row.provider == "turnitin_plagiarism" %}Turnitin Similarity{% elif row.provider == "turnitin_ai" %}Turnitin AI Writing{% else %}GPTZero AI (legacy){% endif %}</td><td>{{ row.screening_count }}</td><td>{{ row.provider_credits|default:"Not reported" }}</td><td>{% if row.reported_cost != None %}{{ row.reported_cost }} {{ row.cost_currency|default:"" }}{% else %}Not reported{% endif %}</td></tr>
+        <tr><td>{% if row.provider == "copyleaks_plagiarism" %}Copyleaks plagiarism{% elif row.provider == "copyleaks_ai" %}Copyleaks AI detection{% elif row.provider == "turnitin_plagiarism" %}Turnitin Similarity (historical){% elif row.provider == "turnitin_ai" %}Turnitin AI Writing (historical){% elif row.provider == "gptzero_ai" %}GPTZero (historical){% elif row.provider|slice:":10" == "originality" %}Originality.ai (historical){% else %}{{ row.provider }}{% endif %}</td><td>{{ row.screening_count }}</td><td>{{ row.provider_credits|default:"Not reported" }}</td><td>{% if row.reported_cost != None %}{{ row.reported_cost }} {{ row.cost_currency|default:"" }}{% else %}Not reported{% endif %}</td></tr>
         {% empty %}<tr><td colspan="4">No provider usage has been recorded in the last 30 days.</td></tr>{% endfor %}
     </tbody></table></div>
 </section>

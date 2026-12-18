@@ -15,4 +15,16 @@
     <form method="post" class="stack-form">{% csrf_token %}{{ gateway_form.as_p }}<button class="primary-btn">Save payment gateway</button></form>
   </section>
 </div>
+<section class="panel-card" style="margin-top: 1rem">
+  <div class="panel-head"><h2>Academic screening provider status</h2></div>
+  <p class="muted-note">Provider credentials are managed in deployment environment settings. This page shows configuration status only and never displays secret values.</p>
+  <div class="detail-grid">
+    <article class="resource-card"><span class="muted-note">Copyleaks credentials</span><strong>{% if screening_configuration.copyleaks_configured %}Configured{% else %}Not configured{% endif %}</strong><p class="muted-note">Mode: {% if screening_configuration.copyleaks_sandbox %}Sandbox mock results{% else %}Live{% endif %} · enabled: {% if screening_configuration.copyleaks_enabled %}yes{% else %}no{% endif %}</p></article>
+    <article class="resource-card"><span class="muted-note">Project screening switch</span><strong>{% if screening_configuration.screening_enabled %}Enabled{% else %}Disabled{% endif %}</strong></article>
+    <article class="resource-card"><span class="muted-note">Copyleaks callback base URL</span><strong>{% if screening_configuration.webhook_configured %}HTTPS origin configured{% else %}Missing or invalid{% endif %}</strong></article>
+    <article class="resource-card"><span class="muted-note">Webhook signing secret</span><strong>{% if screening_configuration.callback_secret_configured %}Configured{% else %}Per-run random tokens{% endif %}</strong></article>
+    <article class="resource-card"><span class="muted-note">Active institution project egress approvals</span><strong>{{ active_project_egress_approvals }}</strong></article>
+  </div>
+  <p class="muted-note">Turnitin and GPTZero remain historical records only. No provider credential values are displayed on this page.</p>
+</section>
 {% endblock %}

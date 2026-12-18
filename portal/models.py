@@ -2758,9 +2758,11 @@ class ProjectPolicy(TimeStampedModel):
         validators=[MinValueValidator(Decimal("0.00")), MaxValueValidator(Decimal("20.00"))],
     )
     copyleaks_ai_required = models.BooleanField(default=True)
+    copyleaks_enabled = models.BooleanField(default=True)
+    # Kept for pre-provider-selection policy rows; new screening ignores these.
     turnitin_ai_required = models.BooleanField(default=True)
     turnitin_plagiarism_required = models.BooleanField(default=True)
-    # Kept so historical screening snapshots and provider records remain readable.
+    # Retained for historical policy snapshots only. New screening ignores it.
     gptzero_required = models.BooleanField(default=True)
     academic_session = models.ForeignKey(
         AcademicSession, null=True, blank=True, on_delete=models.SET_NULL,
@@ -3053,7 +3055,7 @@ class ProjectScreeningRun(TimeStampedModel):
         APPROVED = "approved", "Approved after review"
         FAILED_TO_COMPLETE = "failed_to_complete", "Failed to complete"
 
-    submission = models.OneToOneField(ProjectSubmission, on_delete=models.PROTECT, related_name="screening_run")
+    submission = models.ForeignKey(ProjectSubmission, on_delete=models.PROTECT, related_name="screening_runs")
     status = models.CharField(max_length=24, choices=Status.choices, default=Status.QUEUED)
     decision = models.CharField(max_length=40, blank=True)
     plagiarism_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
@@ -3075,6 +3077,7 @@ class ProjectScreeningRun(TimeStampedModel):
         indexes = [
             models.Index(fields=["institution", "status", "next_attempt_at"]),
             models.Index(fields=["lease_until", "status"]),
+            models.Index(fields=["submission", "-queued_at"]),
         ]
 
 
@@ -3082,9 +3085,6 @@ class ProjectProviderResult(TimeStampedModel):
     class Provider(models.TextChoices):
         COPYLEAKS_PLAGIARISM = "copyleaks_plagiarism", "Copyleaks plagiarism"
         COPYLEAKS_AI = "copyleaks_ai", "Copyleaks AI detector"
-        TURNITIN_PLAGIARISM = "turnitin_plagiarism", "Turnitin Similarity"
-        TURNITIN_AI = "turnitin_ai", "Turnitin AI Writing"
-        GPTZERO_AI = "gptzero_ai", "GPTZero AI detector"
 
     class Status(models.TextChoices):
         QUEUED = "queued", "Queued"

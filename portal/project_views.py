@@ -43,10 +43,15 @@ from .models import (
     User,
     UserAlert,
 )
-from .project_screening import receive_copyleaks_export_webhook, receive_copyleaks_webhook
+from .project_screening import (
+    project_provider_configuration_status,
+    receive_copyleaks_export_webhook,
+    receive_copyleaks_webhook,
+)
 from .project_services import (
     create_project_allocation_batch,
     create_project_review,
+    create_project_screening_rescan,
     defence_eligibility,
     departments_for_hod,
     eligible_project_supervisors,
@@ -56,10 +61,10 @@ from .project_services import (
     project_session,
     publish_project_allocation,
     record_project_approval,
-    record_turnitin_screening_results,
     registered_final_year_students,
     reassign_project_student,
     require_hod_department,
+    latest_screening_run,
     screening_egress_is_authorized,
     student_is_final_year,
 )
@@ -113,42 +118,16 @@ def _enrollment_view_data(enrollment):
     assignment = _current_assignment(enrollment)
     submissions = list(
         ProjectSubmission.all_objects.filter(institution_id=enrollment.institution_id, enrollment=enrollment)
-        .select_related("screening_run")
-        .prefetch_related("screening_run__provider_results", "reviews", "approvals")
+        .prefetch_related("screening_runs__provider_results", "reviews", "approvals")
         .order_by("-submitted_at", "-version")
     )
     for submission in submissions:
-        try:
-            screening_run = submission.screening_run
-        except ProjectScreeningRun.DoesNotExist:
-            submission.turnitin_entry_pending = False
-            continue
-        turnitin_results = {
-            result.provider: result
-            for result in screening_run.provider_results.all()
-            if result.provider in {
-                ProjectProviderResult.Provider.TURNITIN_AI,
-                ProjectProviderResult.Provider.TURNITIN_PLAGIARISM,
-            }
-        }
-        submission.turnitin_entry_pending = any(
-            result.status != ProjectProviderResult.Status.COMPLETE
-            and result.status != ProjectProviderResult.Status.NOT_REQUIRED
-            for result in turnitin_results.values()
-        )
-        policy_snapshot = screening_run.policy_snapshot or {}
-        submission.turnitin_entry_required = bool(
-            (policy_snapshot.get("ai_screening_enabled", True) and policy_snapshot.get("turnitin_ai_required", False))
-            or (policy_snapshot.get("plagiarism_enabled", True) and policy_snapshot.get("turnitin_plagiarism_required", False))
-        )
-        submission.turnitin_entry_pending = submission.turnitin_entry_pending and submission.turnitin_entry_required
-        submission.turnitin_ai_percent = turnitin_results.get(ProjectProviderResult.Provider.TURNITIN_AI).score_percent if turnitin_results.get(ProjectProviderResult.Provider.TURNITIN_AI) else ""
-        submission.turnitin_similarity_percent = turnitin_results.get(ProjectProviderResult.Provider.TURNITIN_PLAGIARISM).score_percent if turnitin_results.get(ProjectProviderResult.Provider.TURNITIN_PLAGIARISM) else ""
-        submission.turnitin_report_reference = next(
-            (result.normalized_report.get("report_reference", "") for result in turnitin_results.values() if result.normalized_report.get("report_reference")),
-            "",
-        )
+        submission.screening_history = list(submission.screening_runs.all())
+        submission.screening_run = submission.screening_history[0] if submission.screening_history else None
     eligible, clearance_reasons, final_submission = defence_eligibility(enrollment)
+    if final_submission:
+        final_submission.screening_history = list(final_submission.screening_runs.all())
+        final_submission.screening_run = final_submission.screening_history[0] if final_submission.screening_history else None
     defence_decision = ProjectApproval.all_objects.filter(
         institution_id=enrollment.institution_id,
         enrollment=enrollment,
@@ -260,7 +239,12 @@ def _submit_project_document(request, enrollment):
     if policy.require_topic_approval and enrollment.topic_status != ProjectEnrollment.TopicStatus.APPROVED:
         raise ValidationError("Wait until your project topic has been approved before submitting documents.")
     allowed = set(policy.allowed_file_types or ["pdf", "docx"])
-    max_size = policy.max_upload_size_mb * 1024 * 1024
+    try:
+        environment_limit = int(os.getenv("PROJECT_SCREENING_MAX_DOCUMENT_SIZE_MB", "25"))
+    except (TypeError, ValueError):
+        environment_limit = 25
+    max_size_mb = min(policy.max_upload_size_mb, max(1, min(25, environment_limit)))
+    max_size = max_size_mb * 1024 * 1024
     upload = request.FILES.get("document")
     if not upload:
         raise ValidationError("Choose a PDF or DOCX project document to upload.")
@@ -383,7 +367,9 @@ def student_project_home(request):
                 if not latest or latest.kind != ProjectSubmission.Kind.FINAL:
                     raise ValidationError("An appeal can be submitted after a completed project has been screened.")
                 try:
-                    screening_run = latest.screening_run
+                    screening_run = latest_screening_run(latest)
+                    if screening_run is None:
+                        raise ProjectScreeningRun.DoesNotExist
                 except ProjectScreeningRun.DoesNotExist as exc:
                     raise ValidationError("The latest project version has no screening result to appeal.") from exc
                 if screening_run.status not in {
@@ -442,10 +428,7 @@ def project_supervisor_home(request):
     defence_cleared_count = 0
     for assignment in assignments:
         final_submission = assignment.enrollment.submissions.filter(kind=ProjectSubmission.Kind.FINAL).order_by("-version").first()
-        try:
-            run = final_submission.screening_run if final_submission else None
-        except ProjectScreeningRun.DoesNotExist:
-            run = None
+        run = latest_screening_run(final_submission) if final_submission else None
         clearance_eligible, clearance_reasons, latest_submission = defence_eligibility(assignment.enrollment)
         defence_decision = ProjectApproval.all_objects.filter(
             institution_id=request.user.institution_id,
@@ -615,11 +598,8 @@ def _project_dashboard_rows(enrollments):
             institution_id=enrollment.institution_id,
             enrollment=enrollment,
             kind=ProjectSubmission.Kind.FINAL,
-        ).select_related("screening_run").order_by("-version", "-submitted_at").first()
-        try:
-            run = final_submission.screening_run if final_submission else None
-        except ProjectScreeningRun.DoesNotExist:
-            run = None
+        ).order_by("-version", "-submitted_at").first()
+        run = latest_screening_run(final_submission) if final_submission else None
         eligible, reasons, latest = defence_eligibility(enrollment)
         defence_decision = ProjectApproval.all_objects.filter(
             institution_id=enrollment.institution_id,
@@ -832,7 +812,9 @@ def project_hod_student_detail(request, enrollment_id):
                 messages.success(request, "Supervisor reassignment saved with its reason and history.")
             elif action == "human-review":
                 submission = get_object_or_404(ProjectSubmission.all_objects, pk=request.POST.get("submission_id"), enrollment=enrollment)
-                run = get_object_or_404(ProjectScreeningRun.all_objects, submission=submission)
+                run = latest_screening_run(submission)
+                if not run:
+                    raise ValidationError("There is no screening result to review for this submission.")
                 outcome = request.POST.get("outcome")
                 if outcome not in ProjectReview.Outcome.values:
                     raise ValidationError("Choose a valid academic review outcome.")
@@ -846,24 +828,17 @@ def project_hod_student_detail(request, enrollment_id):
                     explanation=request.POST.get("explanation"),
                 )
                 messages.success(request, "The academic screening review was recorded and audited.")
-            elif action == "turnitin-results":
+            elif action == "rescan":
                 submission = get_object_or_404(
                     ProjectSubmission.all_objects,
                     pk=request.POST.get("submission_id"),
                     enrollment=enrollment,
                 )
-                run = get_object_or_404(ProjectScreeningRun.all_objects, submission=submission)
-                record_turnitin_screening_results(
+                create_project_screening_rescan(
                     user=request.user,
-                    enrollment=enrollment,
                     submission=submission,
-                    screening_run=run,
-                    ai_percent=request.POST.get("turnitin_ai_percent"),
-                    similarity_percent=request.POST.get("turnitin_similarity_percent"),
-                    report_reference=request.POST.get("turnitin_report_reference"),
-                    confirm_report=request.POST.get("turnitin_confirm") == "on",
                 )
-                messages.success(request, "Turnitin AI Writing and Similarity results were recorded and screening was updated.")
+                messages.success(request, "A new Copyleaks screening run was queued. Previous scan results remain in the history.")
             elif action in {"department-approval", "defence-approval"}:
                 submission = get_object_or_404(ProjectSubmission.all_objects, pk=request.POST.get("submission_id"), enrollment=enrollment, kind=ProjectSubmission.Kind.FINAL)
                 record_project_approval(
@@ -882,12 +857,26 @@ def project_hod_student_detail(request, enrollment_id):
             messages.error(request, detail)
         return redirect("portal:project-hod-student-detail", enrollment_id=enrollment.pk)
     data = _enrollment_view_data(enrollment)
+    policy = project_policy(request.user.institution_id) or ProjectPolicy(institution_id=request.user.institution_id)
+    egress_authorized = screening_egress_is_authorized(request.user.institution_id)
+    provider_configuration = project_provider_configuration_status()
+    rescan_enabled = bool(
+        egress_authorized
+        and policy.enabled
+        and policy.copyleaks_enabled
+        and (policy.plagiarism_enabled or policy.ai_screening_enabled)
+        and provider_configuration["screening_enabled"]
+        and provider_configuration["copyleaks_enabled"]
+        and provider_configuration["copyleaks_configured"]
+        and (not policy.plagiarism_enabled or provider_configuration["webhook_configured"])
+    )
     return render(request, "portal/project_hod_student_detail.html", _make_context(
         request,
         "Project record",
         project_department=department,
         project_supervisors=eligible_project_supervisors(department),
-        project_egress_authorized=screening_egress_is_authorized(request.user.institution_id),
+        project_egress_authorized=egress_authorized,
+        project_rescan_enabled=rescan_enabled,
         **data,
     ))
 
@@ -903,10 +892,8 @@ def project_settings(request):
                 policy.enabled = request.POST.get("enabled") == "on"
                 policy.plagiarism_enabled = request.POST.get("plagiarism_enabled") == "on"
                 policy.ai_screening_enabled = request.POST.get("ai_screening_enabled") == "on"
+                policy.copyleaks_enabled = request.POST.get("copyleaks_enabled") == "on"
                 policy.copyleaks_ai_required = request.POST.get("copyleaks_ai_required") == "on"
-                policy.turnitin_ai_required = request.POST.get("turnitin_ai_required") == "on"
-                policy.turnitin_plagiarism_required = request.POST.get("turnitin_plagiarism_required") == "on"
-                policy.gptzero_required = False
                 policy.require_topic_approval = request.POST.get("require_topic_approval") == "on"
                 policy.require_supervisor_approval = request.POST.get("require_supervisor_approval") == "on"
                 policy.require_hod_approval = request.POST.get("require_hod_approval") == "on"
@@ -930,10 +917,11 @@ def project_settings(request):
                     object_id=str(policy.pk),
                     new_value={
                         "enabled": policy.enabled,
+                        "copyleaks_enabled": policy.copyleaks_enabled,
+                        "plagiarism_enabled": policy.plagiarism_enabled,
+                        "ai_screening_enabled": policy.ai_screening_enabled,
                         "plagiarism_threshold": str(policy.plagiarism_threshold),
                         "ai_threshold": str(policy.ai_threshold),
-                        "turnitin_ai_required": policy.turnitin_ai_required,
-                        "turnitin_plagiarism_required": policy.turnitin_plagiarism_required,
                         "session_id": policy.academic_session_id,
                     },
                 )
@@ -1014,10 +1002,14 @@ def project_settings(request):
         provider_credits=Sum("credits_consumed"),
         reported_cost=Sum("cost_amount"),
     ).order_by("provider", "cost_currency")
+    provider_configuration = project_provider_configuration_status()
     credentials = {
-        "copyleaks": bool(os.getenv("COPYLEAKS_EMAIL", "").strip() and os.getenv("COPYLEAKS_API_KEY", "").strip()),
-        "turnitin_manual": True,
-        "webhook": os.getenv("PROJECT_SCREENING_WEBHOOK_BASE_URL", "").strip().startswith("https://"),
+        "copyleaks": provider_configuration["copyleaks_configured"],
+        "copyleaks_sandbox": provider_configuration["copyleaks_sandbox"],
+        "copyleaks_enabled": provider_configuration["copyleaks_enabled"],
+        "screening_enabled": provider_configuration["screening_enabled"],
+        "webhook": provider_configuration["webhook_configured"],
+        "callback_secret": provider_configuration["callback_secret_configured"],
     }
     return render(request, "portal/project_settings.html", _make_context(
         request,

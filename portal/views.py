@@ -183,6 +183,7 @@ from .forms import (
 )
 from .models import (
     AcademicSession,
+    AIDataEgressApproval,
     AccommodationAllocation,
     AccommodationApplication,
     AccommodationSession,
@@ -244,6 +245,7 @@ from .models import (
     curriculum_for_department,
     curriculum_for_programme,
 )
+from .project_screening import project_provider_configuration_status
 from .services import (
     grant_free_trial_subscription,
     deliver_notification,
@@ -1064,6 +1066,7 @@ def sidebar_links(request):
                 "children": [
                     {"label": "Payment Link and Document", "url_name": "portal:hod-api-and-document"},
                     {"label": "Practical manual", "url_name": "portal:hod-practical-manual"},
+                    {"label": "Department Report", "url_name": "portal:hod-department-report"},
                     {"label": "Set Fee", "url_name": "portal:hod-departmental-fees"},
                     {"label": "Students", "url_name": "portal:hod-department-students"},
                     {"label": "Lecturers", "url_name": "portal:hod-department-lecturers"},
@@ -1123,6 +1126,7 @@ def sidebar_links(request):
             departmental_links[:] = [
                 {"label": "Payment Link and Document", "url_name": "portal:hod-api-and-document"},
                 {"label": "Practical manual", "url_name": "portal:hod-practical-manual"},
+                {"label": "Department Report", "url_name": "portal:hod-department-report"},
                 {"label": "Set Fee", "url_name": "portal:hod-departmental-fees"},
                 {"label": "Students", "url_name": "portal:hod-department-students"},
                 {"label": "Lecturers", "url_name": "portal:hod-department-lecturers"},
@@ -3045,9 +3049,18 @@ def super_admin_settings(request):
             messages.success(request, "Subscription payment gateway saved.")
             return redirect("portal:super-admin-settings")
     subscription_public_key, subscription_secret_key = subscription_paystack_credentials()
+    screening_configuration = project_provider_configuration_status()
+    active_project_egress_approvals = sum(
+        approval.authorizes(approval.institution_id, AIDataEgressApproval.Purpose.PROJECT_SCREENING)
+        for approval in AIDataEgressApproval.all_objects.filter(
+            purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
+        ).select_related("approved_by")
+    )
     return render(request, "portal/super_admin_settings.html", {
         "platform_domain": settings.PLATFORM_BASE_DOMAIN,
         "paystack_configured": bool(subscription_public_key and subscription_secret_key),
+        "screening_configuration": screening_configuration,
+        "active_project_egress_approvals": active_project_egress_approvals,
         "gateway_form": form,
     })
 

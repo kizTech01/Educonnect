@@ -1,8 +1,7 @@
 """Provider adapters and durable project-screening worker operations.
 
-Copyleaks calls run from the management-command worker. Turnitin report scores
-are entered by an authorized HOD after checking the institutional report; legacy
-GPTZero adapters remain available for historical screening runs.
+Copyleaks calls run from the management-command worker. Turnitin and GPTZero
+records remain available as history but are never used for new screenings.
 """
 
 import base64
@@ -10,7 +9,7 @@ import hashlib
 import hmac
 import json
 import logging
-import mimetypes
+import math
 import os
 import secrets
 import time
@@ -46,10 +45,11 @@ from .services import create_alert
 
 
 LOGGER = logging.getLogger(__name__)
-MAX_PROVIDER_TEXT_CHARACTERS = 150_000
+MAX_PROVIDER_TEXT_CHARACTERS = 100_000
 MAX_WEBHOOK_BYTES = 2 * 1024 * 1024
 _COPYLEAKS_ACCESS_TOKEN = ""
 _COPYLEAKS_ACCESS_TOKEN_EXPIRES_AT = 0
+_COPYLEAKS_CREDIT_BALANCE_CACHE = {}
 
 
 def _notify_screening_status(run):
@@ -157,7 +157,65 @@ def _safe_http_url(value):
     return candidate[:2000]
 
 
-def _open_json(url, *, method="POST", body=None, headers=None, timeout=45):
+def _public_https_base(value):
+    candidate = str(value or "").strip()
+    try:
+        parsed = urlparse(candidate)
+        _ = parsed.port
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+    ):
+        return ""
+    return candidate.rstrip("/")
+
+
+def project_provider_configuration_status():
+    """Return safe status flags without returning provider credentials or URLs."""
+    copyleaks_email = os.getenv("COPYLEAKS_EMAIL", "").strip()
+    copyleaks_key = os.getenv("COPYLEAKS_API_KEY", "").strip()
+    return {
+        "copyleaks_configured": bool(copyleaks_email and copyleaks_key),
+        "copyleaks_enabled": os.getenv("COPYLEAKS_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"},
+        "copyleaks_sandbox": os.getenv("COPYLEAKS_SANDBOX", "false").strip().lower() in {"1", "true", "yes", "on"},
+        "screening_enabled": os.getenv("PROJECT_SCREENING_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"},
+        "webhook_configured": bool(_public_https_base(os.getenv("PROJECT_SCREENING_WEBHOOK_BASE_URL", ""))),
+        "callback_secret_configured": bool(os.getenv("PROJECT_SCREENING_CALLBACK_SECRET", "").strip()),
+    }
+
+
+def max_project_document_size_mb():
+    try:
+        configured = int(os.getenv("PROJECT_SCREENING_MAX_DOCUMENT_SIZE_MB", "25"))
+    except (TypeError, ValueError):
+        configured = 25
+    return max(1, min(25, configured))
+
+
+def _provider_timeout_seconds():
+    try:
+        configured = int(os.getenv("PROJECT_SCREENING_TIMEOUT_SECONDS", "90"))
+    except (TypeError, ValueError):
+        configured = 90
+    return max(5, min(180, configured))
+
+
+def _max_provider_attempts():
+    try:
+        retries = int(os.getenv("PROJECT_SCREENING_MAX_RETRIES", "3"))
+    except (TypeError, ValueError):
+        retries = 3
+    return 1 + max(0, min(8, retries))
+
+
+def _open_json(url, *, method="POST", body=None, headers=None, timeout=None):
     request_headers = {"Accept": "application/json", **(headers or {})}
     encoded_body = None
     if body is not None:
@@ -165,7 +223,7 @@ def _open_json(url, *, method="POST", body=None, headers=None, timeout=45):
         encoded_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
     request = Request(url, data=encoded_body, headers=request_headers, method=method)
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with urlopen(request, timeout=timeout or _provider_timeout_seconds()) as response:
             raw = response.read(8 * 1024 * 1024 + 1)
             if len(raw) > 8 * 1024 * 1024:
                 raise ProviderFailure("response_too_large", "Provider response exceeded the 8 MB limit.")
@@ -198,7 +256,6 @@ def _copyleaks_token():
     payload, _ = _open_json(
         "https://id.copyleaks.com/v3/account/login/api",
         body={"email": email, "key": api_key},
-        timeout=20,
     )
     token = payload.get("access_token")
     if not isinstance(token, str) or not token:
@@ -206,6 +263,34 @@ def _copyleaks_token():
     _COPYLEAKS_ACCESS_TOKEN = token
     _COPYLEAKS_ACCESS_TOKEN_EXPIRES_AT = now + 47 * 60 * 60
     return token
+
+
+def _copyleaks_credit_balance(product):
+    """Read the documented balance endpoint; cache briefly to respect rate limits."""
+    now = time.time()
+    cached = _COPYLEAKS_CREDIT_BALANCE_CACHE.get(product)
+    if cached and cached[0] > now:
+        return cached[1]
+    token = _copyleaks_token()
+    endpoint = (
+        "https://api.copyleaks.com/v2/writer-detector/credits"
+        if product == "ai"
+        else "https://api.copyleaks.com/v3/scans/credits"
+    )
+    payload, _ = _open_json(endpoint, method="GET", headers={"Authorization": f"Bearer {token}"})
+    raw_balance = payload.get("credits") if product == "ai" else payload.get("Amount")
+    if isinstance(raw_balance, bool) or not isinstance(raw_balance, (int, float)) or raw_balance < 0:
+        raise ProviderFailure("credit_balance_unavailable", "Copyleaks did not return a valid credit balance.", retryable=True)
+    balance = int(raw_balance)
+    _COPYLEAKS_CREDIT_BALANCE_CACHE[product] = (now + 60, balance)
+    return balance
+
+
+def _require_credit_balance(product, *, required=1):
+    if os.getenv("COPYLEAKS_SANDBOX", "false").strip().lower() in {"1", "true", "yes", "on"}:
+        return
+    if _copyleaks_credit_balance(product) < required:
+        raise ProviderFailure("insufficient_credits", "Copyleaks reports insufficient credits; no scan was submitted.")
 
 
 def _extract_document_text(content, filename):
@@ -257,7 +342,11 @@ def _save_provider_error(result, error):
     result.error_message = str(error)[:300]
     result.attempts += 1
     result.completed_at = now
-    result.next_attempt_at = now + timedelta(minutes=5) if error.retryable and result.attempts < 4 else None
+    retry_delay_minutes = min(60, 2 ** max(0, result.attempts - 1))
+    result.next_attempt_at = (
+        now + timedelta(minutes=retry_delay_minutes)
+        if error.retryable and result.attempts < _max_provider_attempts() else None
+    )
     result.save(update_fields=[
         "status", "error_code", "error_message", "attempts", "completed_at",
         "next_attempt_at", "updated_at",
@@ -285,14 +374,17 @@ def _complete_provider(result, response, *, score, confidence=None, interpretati
 
 
 def _copyleaks_ai(text, result):
+    if not isinstance(text, str) or len(text) < 255 or len(text) > MAX_PROVIDER_TEXT_CHARACTERS:
+        raise ProviderFailure("ai_text_length_invalid", "Copyleaks AI detection requires 255 to 100,000 extracted characters.")
+    required_credits = max(1, math.ceil(len(text.split()) / 250))
+    _require_credit_balance("ai", required=required_credits)
     token = _copyleaks_token()
-    scan_id = f"{result.run_id:x}ai"
+    scan_id = f"ec{result.pk:x}ai"
     sandbox = os.getenv("COPYLEAKS_SANDBOX", "").strip().lower() in {"1", "true", "yes", "on"}
     payload, _ = _open_json(
         f"https://api.copyleaks.com/v2/writer-detector/{scan_id}/check",
         body={"text": text, "sandbox": sandbox},
         headers={"Authorization": f"Bearer {token}"},
-        timeout=120,
     )
     summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
     score = _percent(summary.get("ai"), fraction=True)
@@ -341,89 +433,45 @@ def _copyleaks_ai(text, result):
     )
 
 
-def _gptzero_ai(content, filename, result):
-    api_key = os.getenv("GPTZERO_API_KEY", "").strip()
-    if not api_key:
-        raise ProviderFailure("credentials_missing", "GPTZero credentials are not configured.")
-    extension = os.path.splitext(filename.lower())[1]
-    mime_type = "application/pdf" if extension == ".pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    boundary = "----EduConnect" + secrets.token_hex(18)
-    safe_filename = os.path.basename(filename).replace('"', "_").replace("\r", "_").replace("\n", "_")
-    body = (
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="files"; filename="{safe_filename}"\r\n'
-        f"Content-Type: {mime_type}\r\n\r\n"
-    ).encode("utf-8") + content + f"\r\n--{boundary}--\r\n".encode("ascii")
-    request = Request(
-        "https://api.gptzero.me/v2/predict/files",
-        data=body,
-        headers={"Accept": "application/json", "Content-Type": f"multipart/form-data; boundary={boundary}", "x-api-key": api_key},
-        method="POST",
-    )
-    try:
-        with urlopen(request, timeout=120) as response:
-            raw = response.read(8 * 1024 * 1024 + 1)
-            if len(raw) > 8 * 1024 * 1024:
-                raise ProviderFailure("response_too_large", "GPTZero response exceeded the 8 MB limit.")
-            payload = json.loads(raw.decode("utf-8")) if raw else {}
-    except HTTPError as exc:
-        code = "rate_limited" if exc.code == 429 else "provider_unavailable" if exc.code >= 500 else "invalid_credentials" if exc.code in {401, 403} else "provider_rejected"
-        raise ProviderFailure(code, f"GPTZero returned HTTP {exc.code}.", retryable=exc.code in {408, 425, 429} or exc.code >= 500) from exc
-    except (TimeoutError, URLError, OSError) as exc:
-        raise ProviderFailure("network_timeout", "GPTZero connection failed or timed out.", retryable=True) from exc
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ProviderFailure("malformed_response", "GPTZero returned an unreadable response.") from exc
-    if payload.get("error"):
-        status = payload.get("status")
-        raise ProviderFailure("provider_rejected", str(payload["error"])[:250], retryable=status == 429 or status and status >= 500)
-    documents = payload.get("documents") if isinstance(payload.get("documents"), list) else []
-    if len(documents) != 1 or not isinstance(documents[0], dict):
-        raise ProviderFailure("malformed_response", "GPTZero did not return exactly one document result.")
-    document = documents[0]
-    probabilities = document.get("class_probabilities") if isinstance(document.get("class_probabilities"), dict) else {}
-    score = _percent(probabilities.get("ai"), fraction=True)
-    confidence = _percent(document.get("confidence_score"), fraction=True)
-    sentences = document.get("sentences") if isinstance(document.get("sentences"), list) else []
-    flagged = []
-    for sentence in sentences:
-        if not isinstance(sentence, dict):
-            continue
-        probability = _percent(sentence.get("generated_prob"), fraction=True)
-        if sentence.get("highlight_sentence_for_ai") or (probability is not None and probability > Decimal("50")):
-            flagged.append({"text": str(sentence.get("sentence", ""))[:1600], "probability_percent": str(probability) if probability is not None else None})
-    normalized = {
-        "predicted_class": document.get("predicted_class"),
-        "class_probabilities": probabilities,
-        "confidence_category": document.get("confidence_category"),
-        "paragraph_count": len(document.get("paragraphs", [])) if isinstance(document.get("paragraphs"), list) else None,
-        "flagged_passages": flagged[:200],
-    }
-    _complete_provider(
-        result,
-        payload,
-        score=score,
-        confidence=confidence,
-        interpretation="GPTZero document AI-class probability",
-        normalized=normalized,
-    )
-
-
 def _callback_url(run, token):
-    base = os.getenv("PROJECT_SCREENING_WEBHOOK_BASE_URL", "").strip().rstrip("/")
-    parsed = urlparse(base)
-    if parsed.scheme != "https" or not parsed.netloc or parsed.query or parsed.fragment:
+    base = _public_https_base(os.getenv("PROJECT_SCREENING_WEBHOOK_BASE_URL", ""))
+    if not base:
         raise ProviderFailure(
             "webhook_unavailable",
-            "Set PROJECT_SCREENING_WEBHOOK_BASE_URL to the public HTTPS portal base URL before enabling Copyleaks scans.",
+            "Set PROJECT_SCREENING_WEBHOOK_BASE_URL to the HTTPS portal origin before enabling Copyleaks scans.",
         )
     return f"{base}/project/webhooks/copyleaks/{{STATUS}}/{run.copyleaks_scan_id}/{token}/"
 
 
+def _new_callback_token(run):
+    nonce = secrets.token_urlsafe(40)
+    secret = os.getenv("PROJECT_SCREENING_CALLBACK_SECRET", "").strip()
+    if not secret:
+        return nonce
+    message = f"{run.institution_id}:{run.pk}:{run.copyleaks_scan_id}:{nonce}".encode("utf-8")
+    signature = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return f"{nonce}.{signature}"
+
+
+def _callback_token_is_valid(run, token):
+    if not token or not hmac.compare_digest(run.copyleaks_webhook_token or "", token):
+        return False
+    secret = os.getenv("PROJECT_SCREENING_CALLBACK_SECRET", "").strip()
+    if not secret:
+        return True
+    try:
+        nonce, signature = token.rsplit(".", 1)
+    except ValueError:
+        return False
+    message = f"{run.institution_id}:{run.pk}:{run.copyleaks_scan_id}:{nonce}".encode("utf-8")
+    expected = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
+
+
 def _export_callback_url(run, artifact, index, token):
-    base = os.getenv("PROJECT_SCREENING_WEBHOOK_BASE_URL", "").strip().rstrip("/")
-    parsed = urlparse(base)
-    if parsed.scheme != "https" or not parsed.netloc or parsed.query or parsed.fragment:
-        raise ProviderFailure("webhook_unavailable", "Set a public HTTPS screening webhook URL before exporting the report.")
+    base = _public_https_base(os.getenv("PROJECT_SCREENING_WEBHOOK_BASE_URL", ""))
+    if not base:
+        raise ProviderFailure("webhook_unavailable", "Set an HTTPS portal origin before exporting the report.")
     return (
         f"{base}/project/webhooks/copyleaks/export/{run.copyleaks_scan_id}/"
         f"{run.copyleaks_export_id}/{artifact}/{index}/{token}/"
@@ -431,10 +479,11 @@ def _export_callback_url(run, artifact, index, token):
 
 
 def _submit_copyleaks_plagiarism(content, filename, run, result):
+    _require_credit_balance("plagiarism")
     token = _copyleaks_token()
     if not run.copyleaks_scan_id:
         run.copyleaks_scan_id = uuid.uuid4().hex
-    callback_token = run.copyleaks_webhook_token or secrets.token_urlsafe(40)
+    callback_token = run.copyleaks_webhook_token or _new_callback_token(run)
     run.copyleaks_webhook_token = callback_token
     run.save(update_fields=["copyleaks_scan_id", "copyleaks_webhook_token", "updated_at"])
     callback = _callback_url(run, callback_token)
@@ -447,9 +496,11 @@ def _submit_copyleaks_plagiarism(content, filename, run, result):
                 "statusHeaders": [["X-EduConnect-Copyleaks-Token", callback_token]],
             },
             "sandbox": os.getenv("COPYLEAKS_SANDBOX", "").strip().lower() in {"1", "true", "yes", "on"},
+            "expiration": 72,
             "includeHtml": True,
             "cheatDetection": True,
             "scanning": {"internet": True},
+            "developerPayload": f"educonnect:{run.institution_id}:{run.pk}",
         },
     }
     _open_json(
@@ -457,7 +508,6 @@ def _submit_copyleaks_plagiarism(content, filename, run, result):
         method="PUT",
         body=payload,
         headers={"Authorization": f"Bearer {token}"},
-        timeout=60,
     )
     result.status = ProjectProviderResult.Status.SUBMITTED
     result.external_scan_id = run.copyleaks_scan_id
@@ -478,7 +528,7 @@ def _handle_provider_call(result, function, *args):
     if result.status == ProjectProviderResult.Status.SUBMITTED and result.error_code != "export_pending":
         return
     if result.status == ProjectProviderResult.Status.ERROR:
-        if not result.next_attempt_at or result.next_attempt_at > timezone.now() or result.attempts >= 4:
+        if not result.next_attempt_at or result.next_attempt_at > timezone.now() or result.attempts >= _max_provider_attempts():
             return
     result.started_at = result.started_at or timezone.now()
     result.save(update_fields=["started_at", "updated_at"])
@@ -555,7 +605,6 @@ def _submit_copyleaks_export(run, result):
         f"https://api.copyleaks.com/v3/downloads/{run.copyleaks_scan_id}/export/{run.copyleaks_export_id}",
         body=body,
         headers={"Authorization": f"Bearer {_copyleaks_token()}"},
-        timeout=60,
     )
 
 
@@ -699,23 +748,29 @@ def process_project_screening_run(run_id):
         "plagiarism_enabled": policy.plagiarism_enabled,
         "ai_screening_enabled": policy.ai_screening_enabled,
         "copyleaks_ai_required": policy.copyleaks_ai_required,
-        "turnitin_ai_required": policy.turnitin_ai_required,
-        "turnitin_plagiarism_required": policy.turnitin_plagiarism_required,
-        "gptzero_required": policy.gptzero_required,
+        "copyleaks_enabled": policy.copyleaks_enabled,
         "max_upload_size_mb": policy.max_upload_size_mb,
     }
     plagiarism_enabled = snapshot.get("plagiarism_enabled", True)
     ai_enabled = snapshot.get("ai_screening_enabled", True)
     copyleaks_ai_required = snapshot.get("copyleaks_ai_required", True)
-    has_turnitin_plan = "turnitin_ai_required" in snapshot or "turnitin_plagiarism_required" in snapshot
-    turnitin_ai_required = snapshot.get("turnitin_ai_required", False)
-    turnitin_plagiarism_required = snapshot.get("turnitin_plagiarism_required", False)
-    gptzero_required = snapshot.get("gptzero_required", True) if not has_turnitin_plan else False
-    max_upload_size_mb = int(snapshot.get("max_upload_size_mb", 25))
+    copyleaks_enabled = snapshot.get("copyleaks_enabled", True)
+    max_upload_size_mb = min(max_project_document_size_mb(), max(1, min(25, int(snapshot.get("max_upload_size_mb", 25)))))
     required_results = list(run.provider_results.all())
+    # Retire queued legacy operations without deleting their historical records.
+    for historical_result in required_results:
+        if historical_result.provider not in ProjectProviderResult.Provider.values and historical_result.status in {
+            ProjectProviderResult.Status.QUEUED,
+            ProjectProviderResult.Status.SUBMITTED,
+            ProjectProviderResult.Status.AWAITING_AUTHORIZATION,
+        }:
+            historical_result.status = ProjectProviderResult.Status.NOT_REQUIRED
+            historical_result.error_code = "provider_retired"
+            historical_result.error_message = "This provider is historical and is not used for current project decisions."
+            historical_result.save(update_fields=["status", "error_code", "error_message", "updated_at"])
     external_provider_required = bool(
         plagiarism_enabled
-        or (ai_enabled and (copyleaks_ai_required or turnitin_ai_required or gptzero_required))
+        or (ai_enabled and copyleaks_ai_required)
     )
     if not external_provider_required:
         for result in required_results:
@@ -725,9 +780,44 @@ def process_project_screening_run(run_id):
         run.lease_until = None
         run.save(update_fields=["lease_until", "updated_at"])
         return evaluate_screening_run(run)
+
+    active_provider_results = {
+        item.provider: item for item in required_results
+        if item.provider in ProjectProviderResult.Provider.values
+    }
+    now = timezone.now()
+    remote_operation_needed = False
+    required_provider_names = set()
+    if plagiarism_enabled:
+        required_provider_names.add(ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM)
+    if ai_enabled and copyleaks_ai_required:
+        required_provider_names.add(ProjectProviderResult.Provider.COPYLEAKS_AI)
+    for provider_name in required_provider_names:
+        result = active_provider_results.get(provider_name)
+        if not result:
+            continue
+        if result.status == ProjectProviderResult.Status.QUEUED:
+            remote_operation_needed = True
+        elif result.status == ProjectProviderResult.Status.ERROR and result.next_attempt_at and result.next_attempt_at <= now:
+            remote_operation_needed = True
+        elif (
+            provider_name == ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM
+            and result.status in {ProjectProviderResult.Status.SUBMITTED, ProjectProviderResult.Status.ERROR}
+            and result.error_code == "export_pending"
+        ):
+            remote_operation_needed = True
+    if not remote_operation_needed:
+        run.lease_until = None
+        run.save(update_fields=["lease_until", "updated_at"])
+        return evaluate_screening_run(run)
+
     if not screening_egress_is_authorized(run.institution_id):
         for result in required_results:
-            if result.status in {ProjectProviderResult.Status.QUEUED, ProjectProviderResult.Status.AWAITING_AUTHORIZATION}:
+            if result.status in {
+                ProjectProviderResult.Status.QUEUED,
+                ProjectProviderResult.Status.AWAITING_AUTHORIZATION,
+                ProjectProviderResult.Status.ERROR,
+            }:
                 result.status = ProjectProviderResult.Status.AWAITING_AUTHORIZATION
                 result.error_code = "institutional_approval_required"
                 result.error_message = "The institution has not authorized project-document screening data egress."
@@ -735,31 +825,62 @@ def process_project_screening_run(run_id):
         run.lease_until = None
         run.last_error = "Institutional project-screening egress approval is required."
         run.save(update_fields=["lease_until", "last_error", "updated_at"])
+        AuditLog.objects.create(
+            institution_id=run.institution_id,
+            user=None,
+            action="project_screening_egress_denied",
+            description=f"Blocked Copyleaks data egress for screening run {run.pk}; current institutional authorization is absent.",
+            object_type="ProjectScreeningRun",
+            object_id=str(run.pk),
+            new_value={"submission_id": run.submission_id, "authorized": False},
+        )
         return evaluate_screening_run(run)
 
-    # Turnitin's custom API does not return the AI Writing percentage. Keep
-    # these records open for the HOD to enter both values from the Turnitin
-    # Similarity Report after institutional authorization has been granted.
-    for provider, is_required in (
-        (ProjectProviderResult.Provider.TURNITIN_AI, ai_enabled and turnitin_ai_required),
-        (ProjectProviderResult.Provider.TURNITIN_PLAGIARISM, plagiarism_enabled and turnitin_plagiarism_required),
-    ):
-        manual_result = next((item for item in required_results if item.provider == provider), None)
-        if not manual_result:
-            continue
-        if is_required and manual_result.status in {
-            ProjectProviderResult.Status.QUEUED,
-            ProjectProviderResult.Status.AWAITING_AUTHORIZATION,
-        }:
-            manual_result.status = ProjectProviderResult.Status.SUBMITTED
-            manual_result.error_code = "manual_turnitin_report_entry_required"
-            manual_result.error_message = "An authorized HOD must enter the scores shown in the institutional Turnitin report."
-            manual_result.save(update_fields=["status", "error_code", "error_message", "updated_at"])
-        elif not is_required and manual_result.status != ProjectProviderResult.Status.NOT_REQUIRED:
-            manual_result.status = ProjectProviderResult.Status.NOT_REQUIRED
-            manual_result.error_code = ""
-            manual_result.error_message = ""
-            manual_result.save(update_fields=["status", "error_code", "error_message", "updated_at"])
+    configuration = project_provider_configuration_status()
+    config_error = None
+    if not policy.enabled or not copyleaks_enabled:
+        config_error = ProviderFailure("institution_provider_disabled", "The institution has disabled Copyleaks project screening.")
+    elif not configuration["screening_enabled"] or not configuration["copyleaks_enabled"]:
+        config_error = ProviderFailure("screening_disabled", "Project screening is disabled in deployment settings.")
+    elif not configuration["copyleaks_configured"]:
+        config_error = ProviderFailure("credentials_missing", "Copyleaks credentials are not configured.")
+    elif plagiarism_enabled and not configuration["webhook_configured"]:
+        config_error = ProviderFailure("webhook_unavailable", "A public HTTPS callback URL is required for Copyleaks plagiarism scans.")
+    AuditLog.objects.create(
+        institution_id=run.institution_id,
+        user=None,
+        action="project_screening_egress_authorized" if not config_error else "project_screening_provider_unavailable",
+        description=(
+            f"Authorized Copyleaks egress for screening run {run.pk}." if not config_error
+            else f"Prevented Copyleaks egress for screening run {run.pk} because required configuration was unavailable."
+        ),
+        object_type="ProjectScreeningRun",
+        object_id=str(run.pk),
+        new_value={
+            "submission_id": run.submission_id,
+            "authorized": not bool(config_error),
+            "provider_enabled": bool(policy.copyleaks_enabled and copyleaks_enabled),
+            "credentials_configured": configuration["copyleaks_configured"],
+            "sandbox": configuration["copyleaks_sandbox"],
+        },
+    )
+    if config_error:
+        for result in required_results:
+            if result.provider in ProjectProviderResult.Provider.values and result.status in {
+                ProjectProviderResult.Status.QUEUED,
+                ProjectProviderResult.Status.AWAITING_AUTHORIZATION,
+                ProjectProviderResult.Status.ERROR,
+            }:
+                result.status = ProjectProviderResult.Status.ERROR
+                result.error_code = config_error.code
+                result.error_message = str(config_error)[:300]
+                result.completed_at = timezone.now()
+                result.next_attempt_at = None
+                result.save(update_fields=["status", "error_code", "error_message", "completed_at", "next_attempt_at", "updated_at"])
+        run.lease_until = None
+        run.last_error = config_error.code
+        run.save(update_fields=["lease_until", "last_error", "updated_at"])
+        return evaluate_screening_run(run)
 
     try:
         with run.submission.file.open("rb") as source:
@@ -794,12 +915,10 @@ def process_project_screening_run(run_id):
     text = ""
     ai_results = {
         ProjectProviderResult.Provider.COPYLEAKS_AI: run.provider_results.filter(provider=ProjectProviderResult.Provider.COPYLEAKS_AI).first(),
-        ProjectProviderResult.Provider.GPTZERO_AI: run.provider_results.filter(provider=ProjectProviderResult.Provider.GPTZERO_AI).first(),
     }
     if any(
         result and ai_enabled and (
-            (result.provider == ProjectProviderResult.Provider.COPYLEAKS_AI and copyleaks_ai_required)
-            or (result.provider == ProjectProviderResult.Provider.GPTZERO_AI and gptzero_required)
+            result.provider == ProjectProviderResult.Provider.COPYLEAKS_AI and copyleaks_ai_required
         ) and result.status in {ProjectProviderResult.Status.QUEUED, ProjectProviderResult.Status.ERROR}
         and (result.status != ProjectProviderResult.Status.ERROR or (result.next_attempt_at and result.next_attempt_at <= timezone.now()))
         for result in ai_results.values()
@@ -812,7 +931,7 @@ def process_project_screening_run(run_id):
                 _save_provider_error(copyleaks_ai, exc)
         else:
             if len(text) > MAX_PROVIDER_TEXT_CHARACTERS:
-                error = ProviderFailure("document_text_too_long", "The extracted text exceeds the documented 150,000 character API limit.")
+                error = ProviderFailure("document_text_too_long", "The extracted text exceeds Copyleaks' 100,000 character AI detector limit.")
                 for result in ai_results.values():
                     if result and result.status in {ProjectProviderResult.Status.QUEUED, ProjectProviderResult.Status.ERROR}:
                         _save_provider_error(result, error)
@@ -825,12 +944,6 @@ def process_project_screening_run(run_id):
         elif copyleaks_ai and not copyleaks_ai_required:
             copyleaks_ai.status = ProjectProviderResult.Status.NOT_REQUIRED
             copyleaks_ai.save(update_fields=["status", "updated_at"])
-        gptzero_ai = ai_results.get(ProjectProviderResult.Provider.GPTZERO_AI)
-        if gptzero_required and gptzero_ai:
-            _handle_provider_call(gptzero_ai, _gptzero_ai, content, run.submission.original_filename)
-        elif gptzero_ai:
-            gptzero_ai.status = ProjectProviderResult.Status.NOT_REQUIRED
-            gptzero_ai.save(update_fields=["status", "updated_at"])
     else:
         for ai_result in ai_results.values():
             if ai_result:
@@ -919,7 +1032,9 @@ def receive_copyleaks_webhook(*, status, scan_id, token, header_token, raw_body)
         return False
     with transaction.atomic():
         run = ProjectScreeningRun.all_objects.select_for_update().filter(copyleaks_scan_id=scan_id).first()
-        if not run or not hmac.compare_digest(run.copyleaks_webhook_token or "", token):
+        if not run or not _callback_token_is_valid(run, token):
+            return False
+        if payload.get("developerPayload") != f"educonnect:{run.institution_id}:{run.pk}":
             return False
         plagiarism = ProjectProviderResult.all_objects.select_for_update().filter(
             run_id=run.pk,
@@ -1033,7 +1148,7 @@ def receive_copyleaks_export_webhook(*, scan_id, export_id, artifact, index, tok
             copyleaks_scan_id=scan_id,
             copyleaks_export_id=export_id,
         ).first()
-        if not run or not hmac.compare_digest(run.copyleaks_webhook_token or "", token):
+        if not run or not _callback_token_is_valid(run, token):
             return False
         result = ProjectProviderResult.all_objects.select_for_update().filter(
             run_id=run.pk,

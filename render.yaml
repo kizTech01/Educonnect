@@ -62,6 +62,213 @@ services:
         sync: false
       - key: VAPID_CLAIMS_EMAIL
         sync: false
+      # Provider credentials are environment-only. The HOD interface displays
+      # presence/mode only and never returns these values to the browser.
+      - key: COPYLEAKS_EMAIL
+        sync: false
+      - key: COPYLEAKS_API_KEY
+        sync: false
+      - key: COPYLEAKS_SANDBOX
+        value: "True"
+      # Live paid screening remains off until credentials, credits, and
+      # institution-specific egress approval are confirmed.
+      - key: COPYLEAKS_ENABLED
+        value: "False"
+      - key: PROJECT_SCREENING_ENABLED
+        value: "True"
+      - key: PROJECT_SCREENING_WEBHOOK_BASE_URL
+        sync: false
+      - key: PROJECT_SCREENING_CALLBACK_SECRET
+        sync: false
+      - key: PROJECT_SCREENING_TIMEOUT_SECONDS
+        value: "90"
+      - key: PROJECT_SCREENING_MAX_RETRIES
+        value: "3"
+      - key: PROJECT_SCREENING_MAX_DOCUMENT_SIZE_MB
+        value: "25"
+      - key: PROJECT_SCREENING_MAX_RESCANS
+        value: "3"
+
+  - type: worker
+    name: educonnect-project-screening-worker
+    runtime: python
+    plan: standard
+    buildCommand: pip install -r requirements.txt
+    startCommand: sh -c "until python manage.py migrate --check; do sleep 2; done && python manage.py run_project_screening_worker --sleep 5"
+    envVars:
+      - key: DJANGO_DEBUG
+        value: "False"
+      - key: DJANGO_TIME_ZONE
+        value: Africa/Lagos
+      - key: DJANGO_SECRET_KEY
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: DJANGO_SECRET_KEY
+      - key: DATABASE_URL
+        fromDatabase:
+          name: educonnect-db
+          property: connectionString
+      - key: PAYSTACK_CREDENTIALS_ENCRYPTION_KEY
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: PAYSTACK_CREDENTIALS_ENCRYPTION_KEY
+      - key: PAYSTACK_CREDENTIALS_PREVIOUS_ENCRYPTION_KEYS
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: PAYSTACK_CREDENTIALS_PREVIOUS_ENCRYPTION_KEYS
+      - key: COPYLEAKS_EMAIL
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: COPYLEAKS_EMAIL
+      - key: COPYLEAKS_API_KEY
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: COPYLEAKS_API_KEY
+      - key: COPYLEAKS_SANDBOX
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: COPYLEAKS_SANDBOX
+      - key: COPYLEAKS_ENABLED
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: COPYLEAKS_ENABLED
+      - key: PROJECT_SCREENING_ENABLED
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: PROJECT_SCREENING_ENABLED
+      - key: PROJECT_SCREENING_WEBHOOK_BASE_URL
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: PROJECT_SCREENING_WEBHOOK_BASE_URL
+      - key: PROJECT_SCREENING_CALLBACK_SECRET
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: PROJECT_SCREENING_CALLBACK_SECRET
+      - key: PROJECT_SCREENING_TIMEOUT_SECONDS
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: PROJECT_SCREENING_TIMEOUT_SECONDS
+      - key: PROJECT_SCREENING_MAX_RETRIES
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: PROJECT_SCREENING_MAX_RETRIES
+      - key: PROJECT_SCREENING_MAX_DOCUMENT_SIZE_MB
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: PROJECT_SCREENING_MAX_DOCUMENT_SIZE_MB
+      - key: PROJECT_SCREENING_MAX_RESCANS
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: PROJECT_SCREENING_MAX_RESCANS
+      - key: AWS_ACCESS_KEY_ID
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: AWS_ACCESS_KEY_ID
+      - key: AWS_SECRET_ACCESS_KEY
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: AWS_SECRET_ACCESS_KEY
+      - key: AWS_STORAGE_BUCKET_NAME
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: AWS_STORAGE_BUCKET_NAME
+      - key: AWS_S3_ENDPOINT_URL
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: AWS_S3_ENDPOINT_URL
+      - key: AWS_S3_REGION_NAME
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: AWS_S3_REGION_NAME
+      - key: AWS_DEFAULT_ACL
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: AWS_DEFAULT_ACL
+      - key: AWS_QUERYSTRING_AUTH
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: AWS_QUERYSTRING_AUTH
+      - key: EMAIL_BACKEND
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: EMAIL_BACKEND
+      - key: EMAIL_HOST
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: EMAIL_HOST
+      - key: EMAIL_PORT
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: EMAIL_PORT
+      - key: EMAIL_HOST_USER
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: EMAIL_HOST_USER
+      - key: EMAIL_HOST_PASSWORD
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: EMAIL_HOST_PASSWORD
+      - key: EMAIL_USE_TLS
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: EMAIL_USE_TLS
+      - key: EMAIL_USE_SSL
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: EMAIL_USE_SSL
+      - key: EMAIL_TIMEOUT
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: EMAIL_TIMEOUT
+      - key: DEFAULT_FROM_EMAIL
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: DEFAULT_FROM_EMAIL
+      - key: VAPID_PUBLIC_KEY
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: VAPID_PUBLIC_KEY
+      - key: VAPID_PRIVATE_KEY
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: VAPID_PRIVATE_KEY
+      - key: VAPID_CLAIMS_EMAIL
+        fromService:
+          type: web
+          name: educonnect-web
+          envVarKey: VAPID_CLAIMS_EMAIL
 
   - type: cron
     name: educonnect-subscription-notifications

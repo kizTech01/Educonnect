@@ -41,9 +41,11 @@
                 <p><strong>Screening:</strong> {{ submission.screening_run.get_status_display }} · {{ submission.screening_run.decision }}</p>
                 <div class="project-provider-grid">
                 {% for result in submission.screening_run.provider_results.all %}
+                    {% if result.provider == "copyleaks_plagiarism" or result.provider == "copyleaks_ai" %}
                     {% if result.status != "not_required" %}
                     <article class="panel-card">
                         <h4>{{ result.get_provider_display }}</h4>
+                        {% if result.provider == "copyleaks_ai" %}<p class="muted-note">AI detection is an indicator for review and is not proof of misconduct.</p>{% endif %}
                         <p>{{ result.get_status_display }}{% if result.score_percent != None %} · {{ result.score_percent }}%{% endif %}</p>
                         {% if result.confidence_percent != None %}<p>Provider confidence: {{ result.confidence_percent }}%</p>{% endif %}
                         {% if result.interpretation %}<p class="muted-note">{{ result.interpretation }}</p>{% endif %}
@@ -53,8 +55,25 @@
                         {% if result.normalized_report.detailed_results_truncated %}<p class="muted-note">Passage excerpts cover up to {{ result.normalized_report.detailed_result_limit }} matched sources. The matched source summary above may include more.</p>{% endif %}
                     </article>
                     {% endif %}
+                    {% endif %}
                 {% endfor %}
                 </div>
+                {% for result in submission.screening_run.provider_results.all %}
+                    {% if result.provider != "copyleaks_plagiarism" and result.provider != "copyleaks_ai" %}
+                    <details class="panel-card">
+                        <summary>Historical {% if result.provider == "turnitin_ai" %}Turnitin AI Writing{% elif result.provider == "turnitin_plagiarism" %}Turnitin Similarity{% elif result.provider == "gptzero_ai" %}GPTZero{% elif result.provider|slice:":10" == "originality" %}Originality.ai{% else %}{{ result.provider }}{% endif %} result (not used for current screening)</summary>
+                        <p>Status: {% if result.error_code == "provider_retired" %}Retired before submission{% else %}{{ result.get_status_display }}{% endif %}</p>
+                        <p>Historical score: {% if result.score_percent != None %}{{ result.score_percent }}%{% else %}Not recorded{% endif %}</p>
+                        {% if result.normalized_report.report_reference %}<p>Historical report reference: {{ result.normalized_report.report_reference }}</p>{% endif %}
+                        {% if result.normalized_report.flagged_passages %}<h5>Historical flagged passages</h5><ul>{% for passage in result.normalized_report.flagged_passages %}<li>{% if passage.text %}{{ passage.text }}{% else %}Passage at character {{ passage.start }}{% endif %}{% if passage.probability_percent %} · {{ passage.probability_percent }}%{% endif %}</li>{% endfor %}</ul>{% endif %}
+                    </details>
+                    {% endif %}
+                {% endfor %}
+                {% for previous_run in submission.screening_history %}
+                    {% if not forloop.first %}<details class="panel-card"><summary>Previous screening run · {{ previous_run.queued_at|date:"M j, Y H:i" }} · {{ previous_run.get_status_display }}</summary>
+                        {% for result in previous_run.provider_results.all %}<p><strong>{{ result.get_provider_display }}:</strong> {{ result.get_status_display }}{% if result.score_percent != None %} · {{ result.score_percent }}%{% endif %}{% if result.error_code == "provider_retired" %} · provider retired{% endif %}</p>{% endfor %}
+                    </details>{% endif %}
+                {% endfor %}
             {% endif %}
             {% for review in submission.reviews.all %}<p><strong>{{ review.get_kind_display }} — {{ review.reviewer.full_name }}:</strong> {{ review.explanation }}</p>{% endfor %}
             <div class="split-layout project-forms">
