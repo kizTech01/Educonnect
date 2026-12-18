@@ -148,7 +148,7 @@
                             </div>
                             {% for review in submission.reviews.all %}<p><strong>{{ review.get_kind_display }}:</strong> {{ review.explanation }}</p>{% endfor %}
                             {% if submission.kind == "final" %}
-                            {% if submission.screening_run.status == "screening_failed" or submission.screening_run.status == "detector_disagreement" or submission.screening_run.status == "failed_to_complete" %}
+                            {% if submission.screening_run.status == "screening_failed" or submission.screening_run.status == "detector_disagreement" or submission.screening_run.status == "partially_completed" or submission.screening_run.status == "failed_to_complete" or submission.screening_run.status == "provider_error" %}
                                 <form method="post" class="form-stack">
                                     {% csrf_token %}<input type="hidden" name="action" value="appeal"><input type="hidden" name="enrollment_id" value="{{ enrollment.id }}">
                                     <label for="appeal-{{ submission.id }}">Ask for academic review</label><textarea id="appeal-{{ submission.id }}" name="explanation" minlength="8" required></textarea>

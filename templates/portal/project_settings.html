@@ -60,4 +60,13 @@
     </form>
     {% endif %}
 </section>
+
+<section class="panel-card">
+    <div class="panel-head"><div><h2>Provider usage and reported costs</h2><p class="muted-note">Usage from the last 30 days. Totals use only values returned by a provider; EduConnect does not estimate prices.</p></div></div>
+    <div class="table-wrap"><table><thead><tr><th>Provider</th><th>Provider results with attempts</th><th>Credits reported</th><th>Cost reported</th></tr></thead><tbody>
+        {% for row in project_recent_usage %}
+        <tr><td>{% if row.provider == "copyleaks_plagiarism" %}Copyleaks plagiarism{% elif row.provider == "copyleaks_ai" %}Copyleaks AI{% else %}GPTZero AI{% endif %}</td><td>{{ row.screening_count }}</td><td>{{ row.provider_credits|default:"Not reported" }}</td><td>{% if row.reported_cost != None %}{{ row.reported_cost }} {{ row.cost_currency|default:"" }}{% else %}Not reported{% endif %}</td></tr>
+        {% empty %}<tr><td colspan="4">No provider usage has been recorded in the last 30 days.</td></tr>{% endfor %}
+    </tbody></table></div>
+</section>
 {% endblock %}

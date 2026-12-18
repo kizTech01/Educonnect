@@ -75,3 +75,110 @@ Provider integration details are based on the official
 [Copyleaks scan and report export guide](https://docs.copyleaks.com/guides/authenticity/detect-plagiarism-text/),
 [Copyleaks custom report guide](https://docs.copyleaks.com/guides/display/build-custom-report),
 and [GPTZero API reference](https://docs.gptzero.me/api-reference/).
+
+## Architecture and role boundaries
+
+Project data is stored in tenant-scoped records. `ProjectEnrollment` links a
+student, department/programme, project course, and academic session.
+`ProjectAllocationBatch`, `ProjectSupervisorSelection`, and
+`ProjectProposedAssignment` keep the HOD's draft allocation separate from
+published `ProjectAssignment` records. Reassignments preserve the old
+assignment and write an audit record.
+
+Topic versions, document submissions, screening runs, provider results,
+academic reviews, approvals, and defence decisions are versioned or
+submission-specific. Provider scores and raw provider payloads are not shared
+between institutions; sensitive screening payloads use encrypted fields.
+Screening decisions use the policy snapshot saved with that submission, so
+later threshold changes do not rewrite an earlier result.
+
+The main role-scoped pages are:
+
+- `/project/student/`: a final-year student’s own enrollment, topic, documents,
+  screening reports, reviews, and defence state.
+- `/project/supervisor/` and `/project/supervisor/students/<id>/`: active
+  assignments for the signed-in supervisor only.
+- `/project/hod/coordinator/`, `/project/hod/supervisors/`, and
+  `/project/hod/students/`: allocation, staff capacity, and department-scoped
+  reporting for the HOD’s authorized department.
+- `/project/hod/students/<id>/`: reassignment, human review, and
+  version-specific departmental and defence decisions.
+- `/project/settings/`: institution-wide policy, screening egress approval,
+  provider configuration status, and recent provider usage for institution
+  administrators.
+
+Document downloads use authenticated routes and check tenant, owner,
+assignment, or department scope on the server. File URLs are never exposed as
+public media links. Uploads validate PDF/DOCX structure, size, extension, and
+SHA-256 checksum. This deployment has no malware-scanning service configured;
+the workflow does not claim files have been virus-scanned.
+
+## Screening decision rules
+
+Each configured provider keeps its own score and report. The threshold is
+independent for plagiarism and AI detection; a score exactly at the threshold
+passes, and only a score above it is a hold.
+
+| Required result | Decision |
+| --- | --- |
+| Plagiarism and all enabled AI scores are at or below their thresholds | Pass |
+| Plagiarism is above its threshold | Hold for academic review |
+| Both required AI providers are above threshold | Hold for academic review |
+| The required AI providers fall on opposite sides of threshold | Hold for human review |
+| Any required provider is queued or still processing | Await provider; no clearance |
+| A required provider errors, omits a score, or is missing | Incomplete or provider error; no zero score is substituted |
+
+Only an explicit HOD decision of **Cleared after academic review** can change a
+completed threshold hold to approved. “False positive suspected”, “inconclusive”,
+or other review outcomes leave the hold in place. A human reviewer cannot clear
+a run with a missing required provider result. Defence eligibility independently
+checks that each provider required by the saved policy completed successfully,
+that the submission is still the latest final version, and that configured
+topic and approval requirements are met.
+
+## Alerts, usage, and operations
+
+Project events create idempotent in-app alerts for students and assigned
+supervisors. Screening starts, completions, holds, provider errors, and review
+clearance are deduplicated by run and status. Review holds and student appeals
+also alert the department’s assigned HODs. Browser push is attempted only for
+recipients with push enabled and when VAPID keys are configured. Project alert
+email is queued only when the recipient has an email address, delivered by the
+screening worker through Django’s configured email backend, and retried up to
+five times with increasing delays. In-app history remains available when email
+or push delivery is unavailable.
+
+The institution settings page shows the last 30 days of provider result counts,
+provider-reported credits, and provider-reported costs by currency. It does not
+estimate provider prices. Copyleaks returns credits with completed scans. The
+current GPTZero adapter does not attribute billing-cycle usage to an individual
+project; its official API exposes plan-level usage statistics separately. A
+missing amount or credit value means the provider did not return that value to
+this adapter. See the [GPTZero usage stats reference](https://docs.gptzero.me/api-reference/#GET/v3/usage-stats)
+and [Copyleaks scanned document fields](https://docs.copyleaks.com/reference/data-types/authenticity/scanned-document).
+
+Useful checks and commands:
+
+```powershell
+python manage.py check
+python manage.py makemigrations --check --dry-run
+python manage.py test portal.test_project_workflows
+python manage.py test
+python manage.py run_project_screening_worker --sleep 5
+```
+
+The project workflow regression suite uses mocked provider responses and
+authenticated callback payloads. It does not make live Copyleaks or GPTZero
+requests. Before production egress is enabled, configure secrets privately,
+confirm outbound HTTPS access and the public callback route, test both providers
+in their sandbox/test environment, and verify returned credits and callback
+artifacts. The repository cannot verify provider credentials or live service
+availability on its own.
+
+If a student sees “awaiting provider”, check the worker is running and inspect
+the provider result state from the HOD project detail page. For an
+authorization-required result, an institution admin must grant project-screening
+egress in settings; adding credentials alone does not grant authorization. For
+missing credentials, API rejection, malformed responses, or timeouts, fix the
+deployment secret/configuration and let the worker retry, or use the review
+workflow only when all required provider results are complete.

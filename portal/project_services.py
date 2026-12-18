@@ -278,7 +278,7 @@ def _notify(recipient, *, title, body, target, dedupe_key):
             body,
             target,
             dedupe_key,
-            deliver_browser_push=False,
+            deliver_browser_push=True,
         )
 
 
@@ -508,6 +508,8 @@ def evaluate_screening_run(run):
             run.decision = "required_provider_result_missing"
             run.completed_at = timezone.now()
             run.save(update_fields=["status", "decision", "completed_at", "updated_at"])
+            from .project_screening import _notify_screening_status
+            _notify_screening_status(run)
             return run.status
 
     mandatory_results = [results[provider] for provider in required]
@@ -592,6 +594,8 @@ def evaluate_screening_run(run):
         "status", "decision", "plagiarism_percent", "completed_at",
         "next_attempt_at", "updated_at",
     ])
+    from .project_screening import _notify_screening_status
+    _notify_screening_status(run)
     return run.status
 
 
@@ -745,6 +749,30 @@ def create_project_review(*, user, enrollment, kind, outcome, explanation, submi
         raise PermissionDenied("The reviewed submission does not belong to this project.")
     if screening_run and (not submission or screening_run.submission_id != submission.pk):
         raise PermissionDenied("The screening report does not belong to this project version.")
+    if kind == ProjectReview.Kind.HUMAN_SCREENING_REVIEW and outcome == ProjectReview.Outcome.CLEARED:
+        if not screening_run:
+            raise ValidationError("A screening decision must be linked before it can be cleared.")
+        if screening_run.status not in {
+            ProjectScreeningRun.Status.FAILED,
+            ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT,
+        }:
+            raise ValidationError("Only a completed screening hold can be cleared after academic review.")
+        snapshot = screening_run.policy_snapshot or {}
+        required_providers = []
+        if snapshot.get("plagiarism_enabled", True):
+            required_providers.append(ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM)
+        if snapshot.get("ai_screening_enabled", True) and snapshot.get("copyleaks_ai_required", True):
+            required_providers.append(ProjectProviderResult.Provider.COPYLEAKS_AI)
+        if snapshot.get("ai_screening_enabled", True) and snapshot.get("gptzero_required", True):
+            required_providers.append(ProjectProviderResult.Provider.GPTZERO_AI)
+        provider_results = {item.provider: item for item in screening_run.provider_results.all()}
+        if any(
+            provider not in provider_results
+            or provider_results[provider].status != ProjectProviderResult.Status.COMPLETE
+            or provider_results[provider].score_percent is None
+            for provider in required_providers
+        ):
+            raise ValidationError("A screening hold cannot be cleared while a required provider result is incomplete.")
     review = ProjectReview.all_objects.create(
         institution_id=user.institution_id,
         enrollment=enrollment,
@@ -765,17 +793,71 @@ def create_project_review(*, user, enrollment, kind, outcome, explanation, submi
         object_id=str(review.pk),
         new_value={"enrollment_id": enrollment.pk, "submission_id": submission.pk, "kind": kind, "outcome": outcome},
     )
-    if kind == ProjectReview.Kind.HUMAN_SCREENING_REVIEW and screening_run and outcome in {
-        ProjectReview.Outcome.CLEARED,
-        ProjectReview.Outcome.FALSE_POSITIVE,
-        ProjectReview.Outcome.INCONCLUSIVE,
-    }:
+    if kind == ProjectReview.Kind.HUMAN_SCREENING_REVIEW and screening_run and outcome == ProjectReview.Outcome.CLEARED:
         screening_run.status = ProjectScreeningRun.Status.APPROVED
         screening_run.decision = f"human_review:{outcome}"
         screening_run.completed_at = timezone.now()
         screening_run.save(update_fields=["status", "decision", "completed_at", "updated_at"])
         submission.status = ProjectSubmission.Status.SCREENED
         submission.save(update_fields=["status", "updated_at"])
-    _notify(enrollment.student, title="Project review updated", body=explanation,
-            target="/project/student/", dedupe_key=f"project-review:{review.pk}:student")
+        from .project_screening import _notify_screening_status
+        _notify_screening_status(screening_run)
+    if kind == ProjectReview.Kind.STUDENT_APPEAL:
+        assignment = ProjectAssignment.all_objects.filter(
+            institution_id=enrollment.institution_id,
+            enrollment=enrollment,
+            is_active=True,
+        ).select_related("supervisor").first()
+        if assignment:
+            _notify(
+                assignment.supervisor,
+                title="Student requested project review",
+                body=f"{enrollment.student.full_name} appealed a screening result: {explanation}",
+                target=f"/project/supervisor/students/{enrollment.pk}/",
+                dedupe_key=f"project-review:{review.pk}:supervisor",
+            )
+        department = Department.all_objects.filter(pk=enrollment.department_id).first()
+        hod_ids = set(RoleAssignment.all_objects.filter(
+            institution_id=enrollment.institution_id,
+            department_id=enrollment.department_id,
+            role=User.Role.HOD,
+            is_active=True,
+        ).values_list("user_id", flat=True))
+        if department and department.head_of_department_id:
+            hod_ids.add(department.head_of_department_id)
+        hod_ids.update(User.all_objects.filter(
+            institution_id=enrollment.institution_id,
+            department_id=enrollment.department_id,
+            role=User.Role.HOD,
+            is_active=True,
+        ).values_list("pk", flat=True))
+        for hod in User.all_objects.filter(institution_id=enrollment.institution_id, pk__in=hod_ids):
+            _notify(
+                hod,
+                title="Student project appeal requires review",
+                body=f"{enrollment.student.full_name} appealed a screening result. Review the project and record a decision.",
+                target=f"/project/hod/students/{enrollment.pk}/",
+                dedupe_key=f"project-review:{review.pk}:hod:{hod.pk}",
+            )
+    elif kind == ProjectReview.Kind.HUMAN_SCREENING_REVIEW:
+        assignment = ProjectAssignment.all_objects.filter(
+            institution_id=enrollment.institution_id,
+            enrollment=enrollment,
+            is_active=True,
+        ).select_related("supervisor").first()
+        if assignment and outcome != ProjectReview.Outcome.CLEARED:
+            _notify(
+                assignment.supervisor,
+                title="Academic review recorded",
+                body="The screening hold remains active. " + explanation,
+                target=f"/project/supervisor/students/{enrollment.pk}/",
+                dedupe_key=f"project-review:{review.pk}:supervisor",
+            )
+        if outcome != ProjectReview.Outcome.CLEARED:
+            _notify(enrollment.student, title="Project review updated",
+                    body=f"Academic review was recorded. This project remains on hold: {explanation}",
+                    target="/project/student/", dedupe_key=f"project-review:{review.pk}:student")
+    else:
+        _notify(enrollment.student, title="Project review updated", body=explanation,
+                target="/project/student/", dedupe_key=f"project-review:{review.pk}:student")
     return review

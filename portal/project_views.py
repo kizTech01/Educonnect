@@ -10,7 +10,7 @@ from zipfile import BadZipFile, ZipFile
 from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import Count, Q
+from django.db.models import Count, Q, Sum
 from django.http import FileResponse, HttpResponse, HttpResponseForbidden
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -95,7 +95,7 @@ def _notify(recipient, *, title, body, target, dedupe_key):
             body,
             target,
             dedupe_key,
-            deliver_browser_push=False,
+            deliver_browser_push=True,
         )
 
 
@@ -345,30 +345,31 @@ def student_project_home(request):
                 submission = _submit_project_document(request, enrollment)
                 messages.success(request, f"Submission version {submission.version} was saved. Screening will run in the background.")
             elif action == "appeal":
-                latest = enrollment.submissions.select_related("screening_run").order_by("-submitted_at").first()
+                latest = enrollment.submissions.order_by("-submitted_at").first()
                 explanation = (request.POST.get("explanation") or "").strip()
                 if not latest or latest.kind != ProjectSubmission.Kind.FINAL:
                     raise ValidationError("An appeal can be submitted after a completed project has been screened.")
-                if latest.screening_run.status not in {
+                try:
+                    screening_run = latest.screening_run
+                except ProjectScreeningRun.DoesNotExist as exc:
+                    raise ValidationError("The latest project version has no screening result to appeal.") from exc
+                if screening_run.status not in {
                     ProjectScreeningRun.Status.FAILED,
                     ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT,
                     ProjectScreeningRun.Status.PARTIALLY_COMPLETED,
                     ProjectScreeningRun.Status.FAILED_TO_COMPLETE,
+                    ProjectScreeningRun.Status.PROVIDER_ERROR,
                 }:
                     raise ValidationError("Your current project does not have a reviewable screening decision.")
                 create_project_review(
                     user=user,
                     enrollment=enrollment,
                     submission=latest,
-                    screening_run=latest.screening_run,
+                    screening_run=screening_run,
                     kind=ProjectReview.Kind.STUDENT_APPEAL,
                     outcome=ProjectReview.Outcome.INCONCLUSIVE,
                     explanation=explanation,
                 )
-                assignment = _current_assignment(enrollment)
-                if assignment:
-                    _notify(assignment.supervisor, title="Student requested project review", body=f"{user.full_name} submitted an appeal for a screening result.",
-                            target=f"/project/supervisor/{enrollment.pk}/", dedupe_key=f"project-appeal:{latest.pk}:supervisor")
                 messages.success(request, "Your appeal was recorded for departmental review.")
             else:
                 raise ValidationError("Choose a valid project action.")
@@ -401,18 +402,51 @@ def project_supervisor_home(request):
         "enrollment__project_course", "enrollment__session",
     ).order_by("enrollment__student__last_name", "enrollment__student__first_name")
     rows = []
+    screening_passed_count = 0
+    screening_held_count = 0
+    screening_incomplete_count = 0
+    defence_eligible_count = 0
+    defence_cleared_count = 0
     for assignment in assignments:
         final_submission = assignment.enrollment.submissions.filter(kind=ProjectSubmission.Kind.FINAL).order_by("-version").first()
         try:
             run = final_submission.screening_run if final_submission else None
         except ProjectScreeningRun.DoesNotExist:
             run = None
-        rows.append({"assignment": assignment, "final_submission": final_submission, "screening_run": run})
+        clearance_eligible, clearance_reasons, latest_submission = defence_eligibility(assignment.enrollment)
+        defence_decision = ProjectApproval.all_objects.filter(
+            institution_id=request.user.institution_id,
+            enrollment=assignment.enrollment,
+            submission=latest_submission,
+            kind=ProjectApproval.Kind.DEFENCE,
+        ).order_by("-approved_at", "-id").first() if latest_submission else None
+        defence_cleared = bool(defence_decision and defence_decision.approved)
+        if run and run.status in {ProjectScreeningRun.Status.PASSED, ProjectScreeningRun.Status.APPROVED}:
+            screening_passed_count += 1
+        elif run and run.status in {ProjectScreeningRun.Status.FAILED, ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT}:
+            screening_held_count += 1
+        else:
+            screening_incomplete_count += 1
+        defence_eligible_count += int(clearance_eligible)
+        defence_cleared_count += int(defence_cleared)
+        rows.append({
+            "assignment": assignment,
+            "final_submission": final_submission,
+            "screening_run": run,
+            "clearance_eligible": clearance_eligible,
+            "clearance_reasons": clearance_reasons,
+            "defence_cleared": defence_cleared,
+        })
     return render(request, "portal/project_supervisor.html", _make_context(
         request,
         "Project supervision",
         project_rows=rows,
         assigned_count=len(rows),
+        screening_passed_count=screening_passed_count,
+        screening_held_count=screening_held_count,
+        screening_incomplete_count=screening_incomplete_count,
+        defence_eligible_count=defence_eligible_count,
+        defence_cleared_count=defence_cleared_count,
     ))
 
 
@@ -915,6 +949,15 @@ def project_settings(request):
         purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
     ).select_related("approved_by", "revoked_by").first()
     egress_authorized = bool(approval and approval.authorizes(institution_id, AIDataEgressApproval.Purpose.PROJECT_SCREENING))
+    recent_usage = ProjectProviderResult.all_objects.filter(
+        institution_id=institution_id,
+        created_at__gte=timezone.now() - timezone.timedelta(days=30),
+        attempts__gt=0,
+    ).values("provider", "cost_currency").annotate(
+        screening_count=Count("pk"),
+        provider_credits=Sum("credits_consumed"),
+        reported_cost=Sum("cost_amount"),
+    ).order_by("provider", "cost_currency")
     credentials = {
         "copyleaks": bool(os.getenv("COPYLEAKS_EMAIL", "").strip() and os.getenv("COPYLEAKS_API_KEY", "").strip()),
         "gptzero": bool(os.getenv("GPTZERO_API_KEY", "").strip()),
@@ -928,6 +971,7 @@ def project_settings(request):
         project_egress_approval=approval,
         project_egress_authorized=egress_authorized,
         project_credentials=credentials,
+        project_recent_usage=recent_usage,
     ))
 
 

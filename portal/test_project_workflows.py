@@ -23,15 +23,20 @@ from .models import (
     ProjectPolicy,
     ProjectProposedAssignment,
     ProjectProviderResult,
+    ProjectReview,
     ProjectScreeningRun,
     ProjectSubmission,
     ProjectTopicVersion,
     StudentCourseRegistration,
     User,
+    UserAlert,
     get_default_institution,
 )
 from .project_screening import (
+    ProviderFailure,
+    _copyleaks_ai,
     _copyleaks_flagged_passages,
+    _gptzero_ai,
     _safe_http_url,
     claim_next_project_screening_run,
     process_project_screening_run,
@@ -40,6 +45,7 @@ from .project_screening import (
 )
 from .project_services import (
     create_project_allocation_batch,
+    create_project_review,
     defence_eligibility,
     enrollment_for_registered_student,
     evaluate_screening_run,
@@ -48,6 +54,7 @@ from .project_services import (
     reassign_project_student,
 )
 from .project_storage import PrivateFileSystemStorage
+from .services import create_alert, deliver_pending_project_alert_emails
 
 
 class ProjectWorkflowTests(TestCase):
@@ -229,6 +236,57 @@ class ProjectWorkflowTests(TestCase):
         self.assertEqual(moved.reassignment_reason, "Balance the supervision workload.")
         self.assertTrue(AuditLog.objects.filter(action="project_supervisor_reassigned").exists())
 
+    def test_allocation_rejects_insufficient_capacity_and_cross_department_supervisors(self):
+        second_student = self.make_student("capacity-project-student")
+        self.register(second_student)
+        with self.assertRaises(ValidationError):
+            create_project_allocation_batch(
+                user=self.hod,
+                department=self.department,
+                course=self.course,
+                session=self.session,
+                capacities={self.supervisor.pk: 1},
+            )
+        other_department = Department.objects.create(name="Other Department", code="OTH", duration_years=4)
+        foreign_supervisor = User.objects.create_user(
+            username="foreign-project-supervisor", password="pass1234", role=User.Role.LECTURER,
+            department=other_department, is_approved=True,
+        )
+        with self.assertRaises(PermissionDenied):
+            create_project_allocation_batch(
+                user=self.hod,
+                department=self.department,
+                course=self.course,
+                session=self.session,
+                capacities={foreign_supervisor.pk: 3},
+            )
+
+    def test_only_current_supervisor_and_scoped_hod_can_open_project_detail(self):
+        ProjectAssignment.all_objects.create(
+            institution=self.institution,
+            enrollment=self.enrollment,
+            supervisor=self.supervisor,
+            assigned_by=self.hod,
+        )
+        other_supervisor = User.objects.create_user(
+            username="unassigned-project-supervisor", password="pass1234", role=User.Role.LECTURER,
+            department=self.department, is_approved=True,
+        )
+        self.client.force_login(other_supervisor)
+        response = self.client.get(reverse("portal:project-supervisor-detail", args=[self.enrollment.pk]))
+        self.assertEqual(response.status_code, 403)
+
+        other_department = Department.objects.create(name="Second Department", code="SEC", duration_years=4)
+        other_hod = User.objects.create_user(
+            username="second-project-hod", password="pass1234", role=User.Role.HOD,
+            department=other_department, is_approved=True,
+        )
+        other_department.head_of_department = other_hod
+        other_department.save(update_fields=["head_of_department"])
+        self.client.force_login(other_hod)
+        response = self.client.get(reverse("portal:project-hod-student-detail", args=[self.enrollment.pk]))
+        self.assertEqual(response.status_code, 404)
+
     def test_screening_decision_requires_each_mandatory_result_and_uses_independent_thresholds(self):
         submission = self.make_submission()
         run = ProjectScreeningRun.all_objects.create(
@@ -269,6 +327,195 @@ class ProjectWorkflowTests(TestCase):
         providers[ProjectProviderResult.Provider.GPTZERO_AI].status = ProjectProviderResult.Status.QUEUED
         providers[ProjectProviderResult.Provider.GPTZERO_AI].save(update_fields=["status"])
         self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.AWAITING_PROVIDER)
+
+    def test_screening_notifications_are_deduplicated(self):
+        submission = self.make_submission()
+        run = ProjectScreeningRun.all_objects.create(
+            institution=self.institution,
+            submission=submission,
+            status=ProjectScreeningRun.Status.RUNNING,
+            policy_snapshot={
+                "plagiarism_enabled": True,
+                "ai_screening_enabled": False,
+                "plagiarism_threshold": "20.00",
+            },
+        )
+        for provider in ProjectProviderResult.Provider.values:
+            ProjectProviderResult.all_objects.create(
+                institution=self.institution,
+                run=run,
+                provider=provider,
+                status=(ProjectProviderResult.Status.COMPLETE if provider == ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM
+                        else ProjectProviderResult.Status.NOT_REQUIRED),
+                score_percent=Decimal("20.00"),
+            )
+        self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.PASSED)
+        self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.PASSED)
+        self.assertEqual(UserAlert.objects.filter(
+            recipient=self.student,
+            dedupe_key=f"project-screening:{run.pk}:{ProjectScreeningRun.Status.PASSED}:{self.student.pk}",
+        ).count(), 1)
+
+    def test_project_alert_email_delivery_is_deduplicated_and_retries_failures(self):
+        from unittest.mock import MagicMock
+
+        self.student.email = "project-student@example.test"
+        self.student.save(update_fields=["email"])
+        alert = create_alert(
+            self.student,
+            UserAlert.AlertType.PROJECT,
+            "Project screening complete",
+            "Your project passed screening.",
+            "/project/student/",
+            "project-email-test:one",
+            deliver_browser_push=False,
+        )
+        duplicate = create_alert(
+            self.student,
+            UserAlert.AlertType.PROJECT,
+            "Project screening complete",
+            "Your project passed screening.",
+            "/project/student/",
+            "project-email-test:one",
+            deliver_browser_push=False,
+        )
+        self.assertEqual(alert.pk, duplicate.pk)
+        connection = MagicMock()
+        connection.send_messages.return_value = 1
+        with patch("portal.services.get_connection", return_value=connection):
+            result = deliver_pending_project_alert_emails()
+        alert.refresh_from_db()
+        self.assertEqual(result, {"sent": 1, "failed": 0})
+        self.assertIsNotNone(alert.email_sent_at)
+        self.assertEqual(alert.email_attempts, 1)
+
+        retry_alert = create_alert(
+            self.student,
+            UserAlert.AlertType.PROJECT,
+            "Another project update",
+            "A provider needs attention.",
+            "/project/student/",
+            "project-email-test:two",
+            deliver_browser_push=False,
+        )
+        failed_connection = MagicMock()
+        failed_connection.send_messages.side_effect = OSError("mail unavailable")
+        with patch("portal.services.get_connection", return_value=failed_connection):
+            result = deliver_pending_project_alert_emails()
+        retry_alert.refresh_from_db()
+        self.assertEqual(result, {"sent": 0, "failed": 1})
+        self.assertEqual(retry_alert.email_attempts, 1)
+        self.assertEqual(retry_alert.email_last_error, "OSError")
+        self.assertGreater(retry_alert.email_next_attempt_at, timezone.now())
+
+    def test_human_review_clears_only_on_explicit_clearance_after_complete_results(self):
+        submission = self.make_submission()
+        run = ProjectScreeningRun.all_objects.create(
+            institution=self.institution,
+            submission=submission,
+            status=ProjectScreeningRun.Status.FAILED,
+            policy_snapshot={
+                "plagiarism_enabled": True,
+                "ai_screening_enabled": True,
+                "copyleaks_ai_required": True,
+                "gptzero_required": True,
+                "plagiarism_threshold": "20.00",
+                "ai_threshold": "20.00",
+            },
+        )
+        for provider in ProjectProviderResult.Provider.values:
+            ProjectProviderResult.all_objects.create(
+                institution=self.institution,
+                run=run,
+                provider=provider,
+                status=ProjectProviderResult.Status.COMPLETE,
+                score_percent=Decimal("28.00"),
+            )
+
+        for outcome in (ProjectReview.Outcome.FALSE_POSITIVE, ProjectReview.Outcome.INCONCLUSIVE):
+            create_project_review(
+                user=self.hod,
+                enrollment=self.enrollment,
+                submission=submission,
+                screening_run=run,
+                kind=ProjectReview.Kind.HUMAN_SCREENING_REVIEW,
+                outcome=outcome,
+                explanation="The reviewer needs more evidence.",
+            )
+            run.refresh_from_db()
+            self.assertEqual(run.status, ProjectScreeningRun.Status.FAILED)
+
+        create_project_review(
+            user=self.hod,
+            enrollment=self.enrollment,
+            submission=submission,
+            screening_run=run,
+            kind=ProjectReview.Kind.HUMAN_SCREENING_REVIEW,
+            outcome=ProjectReview.Outcome.CLEARED,
+            explanation="Reviewed the cited sources and cleared this result.",
+        )
+        run.refresh_from_db()
+        self.assertEqual(run.status, ProjectScreeningRun.Status.APPROVED)
+
+    def test_human_review_cannot_clear_a_missing_provider_result(self):
+        submission = self.make_submission()
+        run = ProjectScreeningRun.all_objects.create(
+            institution=self.institution,
+            submission=submission,
+            status=ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT,
+            policy_snapshot={"plagiarism_enabled": False, "ai_screening_enabled": True},
+        )
+        ProjectProviderResult.all_objects.create(
+            institution=self.institution,
+            run=run,
+            provider=ProjectProviderResult.Provider.COPYLEAKS_AI,
+            status=ProjectProviderResult.Status.COMPLETE,
+            score_percent=Decimal("35.00"),
+        )
+        ProjectProviderResult.all_objects.create(
+            institution=self.institution,
+            run=run,
+            provider=ProjectProviderResult.Provider.GPTZERO_AI,
+            status=ProjectProviderResult.Status.ERROR,
+        )
+        with self.assertRaises(ValidationError):
+            create_project_review(
+                user=self.hod,
+                enrollment=self.enrollment,
+                submission=submission,
+                screening_run=run,
+                kind=ProjectReview.Kind.HUMAN_SCREENING_REVIEW,
+                outcome=ProjectReview.Outcome.CLEARED,
+                explanation="A missing result cannot be cleared.",
+            )
+        run.refresh_from_db()
+        self.assertEqual(run.status, ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT)
+
+    def test_student_appeal_notifies_assigned_supervisor_and_department_hod(self):
+        self.make_approved_topic_and_assignment()
+        submission = self.make_submission()
+        run = ProjectScreeningRun.all_objects.create(
+            institution=self.institution,
+            submission=submission,
+            status=ProjectScreeningRun.Status.FAILED,
+        )
+        review = create_project_review(
+            user=self.student,
+            enrollment=self.enrollment,
+            submission=submission,
+            screening_run=run,
+            kind=ProjectReview.Kind.STUDENT_APPEAL,
+            outcome=ProjectReview.Outcome.INCONCLUSIVE,
+            explanation="Please review the cited source passages.",
+        )
+        self.assertTrue(UserAlert.objects.filter(
+            recipient=self.supervisor,
+            dedupe_key=f"project-review:{review.pk}:supervisor",
+        ).exists())
+        self.assertTrue(UserAlert.objects.filter(
+            recipient=self.hod,
+            dedupe_key=f"project-review:{review.pk}:hod:{self.hod.pk}",
+        ).exists())
 
     def test_external_screening_stays_blocked_without_egress_approval(self):
         submission = self.make_submission()
@@ -431,6 +678,64 @@ class ProjectWorkflowTests(TestCase):
         self.assertTrue(plagiarism.normalized_report["detailed_report_ready"])
         self.assertIn("source passage", plagiarism.normalized_report["flagged_passages"][0]["excerpt"])
         self.assertEqual(run.status, ProjectScreeningRun.Status.PASSED)
+
+    def test_copyleaks_ai_adapter_records_score_and_returned_credits(self):
+        submission = self.make_submission()
+        run = ProjectScreeningRun.all_objects.create(institution=self.institution, submission=submission)
+        result = ProjectProviderResult.all_objects.create(
+            institution=self.institution,
+            run=run,
+            provider=ProjectProviderResult.Provider.COPYLEAKS_AI,
+        )
+        payload = {
+            "summary": {"ai": 0.45, "human": 0.55},
+            "results": [],
+            "scannedDocument": {"totalWords": 600, "actualCredits": 3},
+        }
+        with patch("portal.project_screening._copyleaks_token", return_value="mock-token"), \
+             patch("portal.project_screening._open_json", return_value=(payload, {})) as request:
+            _copyleaks_ai("Sample project text", result)
+        result.refresh_from_db()
+        self.assertEqual(result.status, ProjectProviderResult.Status.COMPLETE)
+        self.assertEqual(result.score_percent, Decimal("45.00"))
+        self.assertEqual(result.credits_consumed, 3)
+        self.assertIn("writer-detector", request.call_args.args[0])
+
+    def test_gptzero_adapter_parses_document_result_and_handles_rate_limit(self):
+        from unittest.mock import MagicMock
+        from urllib.error import HTTPError
+
+        submission = self.make_submission()
+        run = ProjectScreeningRun.all_objects.create(institution=self.institution, submission=submission)
+        result = ProjectProviderResult.all_objects.create(
+            institution=self.institution,
+            run=run,
+            provider=ProjectProviderResult.Provider.GPTZERO_AI,
+        )
+        response = MagicMock()
+        response.read.return_value = json.dumps({"documents": [{
+            "class_probabilities": {"ai": 0.62, "human": 0.38},
+            "confidence_score": 0.9,
+            "confidence_category": "high",
+            "sentences": [{"sentence": "Generated passage", "generated_prob": 0.9}],
+        }]}).encode()
+        response.__enter__.return_value = response
+        with patch.dict(os.environ, {"GPTZERO_API_KEY": "mock-gptzero-key"}), \
+             patch("portal.project_screening.urlopen", return_value=response):
+            _gptzero_ai(b"%PDF-1.4 fake content", "project.pdf", result)
+        result.refresh_from_db()
+        self.assertEqual(result.status, ProjectProviderResult.Status.COMPLETE)
+        self.assertEqual(result.score_percent, Decimal("62.00"))
+        self.assertEqual(result.confidence_percent, Decimal("90.00"))
+
+        with patch.dict(os.environ, {"GPTZERO_API_KEY": "mock-gptzero-key"}), \
+             patch("portal.project_screening.urlopen", side_effect=HTTPError(
+                 "https://api.gptzero.me/v2/predict/files", 429, "Rate limited", {}, None,
+             )):
+            with self.assertRaises(ProviderFailure) as error:
+                _gptzero_ai(b"%PDF-1.4 fake content", "project.pdf", result)
+        self.assertEqual(error.exception.code, "rate_limited")
+        self.assertTrue(error.exception.retryable)
 
     def test_private_file_storage_refuses_public_urls_and_download_checks_owner(self):
         private_storage = PrivateFileSystemStorage(location="C:/tmp/educonnect-private-test")

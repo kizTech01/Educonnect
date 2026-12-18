@@ -2607,6 +2607,12 @@ class UserAlert(TimeStampedModel):
     dedupe_key = models.CharField(max_length=255)
     is_read = models.BooleanField(default=False)
     browser_delivered_at = models.DateTimeField(null=True, blank=True)
+    email_queued_at = models.DateTimeField(null=True, blank=True)
+    email_claimed_at = models.DateTimeField(null=True, blank=True)
+    email_next_attempt_at = models.DateTimeField(null=True, blank=True)
+    email_sent_at = models.DateTimeField(null=True, blank=True)
+    email_attempts = models.PositiveSmallIntegerField(default=0)
+    email_last_error = models.CharField(max_length=80, blank=True)
 
     class Meta:
         ordering = ["-created_at"]
@@ -2615,6 +2621,10 @@ class UserAlert(TimeStampedModel):
         ]
         indexes = [
             models.Index(fields=["recipient", "browser_delivered_at", "is_read"]),
+            models.Index(
+                fields=["alert_type", "email_sent_at", "email_next_attempt_at"],
+                name="project_alert_email_idx",
+            ),
         ]
 
     def __str__(self):

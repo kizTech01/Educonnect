@@ -6,6 +6,7 @@ import time
 from django.core.management.base import BaseCommand
 
 from portal.project_screening import claim_next_project_screening_run, process_project_screening_run
+from portal.services import deliver_pending_project_alert_emails
 
 
 LOGGER = logging.getLogger(__name__)
@@ -22,6 +23,9 @@ class Command(BaseCommand):
         once = options["once"]
         sleep_seconds = max(1.0, min(options["sleep"], 60.0))
         while True:
+            email_result = deliver_pending_project_alert_emails()
+            if email_result["failed"]:
+                LOGGER.warning("project_alert_email_delivery_failed count=%s", email_result["failed"])
             run_id = claim_next_project_screening_run()
             if run_id is None:
                 if once:

@@ -43,7 +43,9 @@ services:
         condition: service_healthy
       web:
         condition: service_started
-    command: python manage.py run_project_screening_worker --sleep 5
+    command: >
+      sh -c "until python manage.py migrate --check; do sleep 2; done &&
+      python manage.py run_project_screening_worker --sleep 5"
     volumes:
       - private_project_files:/app/private_media
 

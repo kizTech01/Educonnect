@@ -31,13 +31,17 @@ from pypdf import PdfReader
 
 from .models import (
     AuditLog,
+    Department,
     ProjectPolicy,
+    ProjectAssignment,
     ProjectProviderResult,
     ProjectScreeningRun,
     ProjectSubmission,
+    RoleAssignment,
     User,
 )
 from .project_services import evaluate_screening_run, project_policy, screening_egress_is_authorized
+from .services import create_alert
 
 
 LOGGER = logging.getLogger(__name__)
@@ -45,6 +49,92 @@ MAX_PROVIDER_TEXT_CHARACTERS = 150_000
 MAX_WEBHOOK_BYTES = 2 * 1024 * 1024
 _COPYLEAKS_ACCESS_TOKEN = ""
 _COPYLEAKS_ACCESS_TOKEN_EXPIRES_AT = 0
+
+
+def _notify_screening_status(run):
+    """Create idempotent alerts when a screening reaches a meaningful state."""
+    messages_by_status = {
+        ProjectScreeningRun.Status.RUNNING: (
+            "Project screening started", "Your submitted project document is being screened."
+        ),
+        ProjectScreeningRun.Status.AWAITING_PROVIDER: (
+            "Project screening in progress", "The screening service is still processing your submitted document."
+        ),
+        ProjectScreeningRun.Status.PASSED: (
+            "Project screening complete", "All required screening results are complete and within policy thresholds."
+        ),
+        ProjectScreeningRun.Status.FAILED: (
+            "Project screening needs academic review", "A screening threshold was exceeded. An authorized reviewer must review this result."
+        ),
+        ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT: (
+            "Project screening needs academic review", "The required AI detectors disagree. An authorized reviewer must review this result."
+        ),
+        ProjectScreeningRun.Status.PARTIALLY_COMPLETED: (
+            "Project screening is incomplete", "A provider did not finish. No score was assumed; the system will retry or require review."
+        ),
+        ProjectScreeningRun.Status.FAILED_TO_COMPLETE: (
+            "Project screening could not complete", "A required provider result is unavailable. No score was assumed."
+        ),
+        ProjectScreeningRun.Status.PROVIDER_ERROR: (
+            "Project screening is paused", "External screening needs institutional authorization or provider configuration."
+        ),
+        ProjectScreeningRun.Status.APPROVED: (
+            "Project screening cleared after review", "An authorized academic reviewer cleared this screening hold."
+        ),
+    }
+    notification = messages_by_status.get(run.status)
+    if not notification:
+        return
+
+    enrollment = run.submission.enrollment
+    recipients = {enrollment.student_id: (enrollment.student, "/project/student/")}
+    assignment = ProjectAssignment.all_objects.filter(
+        institution_id=run.institution_id,
+        enrollment=enrollment,
+        is_active=True,
+    ).select_related("supervisor").first()
+    if assignment:
+        recipients[assignment.supervisor_id] = (
+            assignment.supervisor, f"/project/supervisor/students/{enrollment.pk}/"
+        )
+
+    review_required = run.status in {
+        ProjectScreeningRun.Status.FAILED,
+        ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT,
+        ProjectScreeningRun.Status.PARTIALLY_COMPLETED,
+        ProjectScreeningRun.Status.FAILED_TO_COMPLETE,
+        ProjectScreeningRun.Status.PROVIDER_ERROR,
+    }
+    if review_required:
+        department = Department.all_objects.filter(pk=enrollment.department_id).first()
+        hod_ids = set(RoleAssignment.all_objects.filter(
+            institution_id=run.institution_id,
+            department_id=enrollment.department_id,
+            role=User.Role.HOD,
+            is_active=True,
+        ).values_list("user_id", flat=True))
+        if department and department.head_of_department_id:
+            hod_ids.add(department.head_of_department_id)
+        hod_ids.update(User.all_objects.filter(
+            institution_id=run.institution_id,
+            department_id=enrollment.department_id,
+            role=User.Role.HOD,
+            is_active=True,
+        ).values_list("pk", flat=True))
+        for hod in User.all_objects.filter(institution_id=run.institution_id, pk__in=hod_ids):
+            recipients[hod.pk] = (hod, f"/project/hod/students/{enrollment.pk}/")
+
+    title, body = notification
+    for recipient_id, (recipient, target) in recipients.items():
+        create_alert(
+            recipient,
+            "project",
+            title,
+            body,
+            target,
+            f"project-screening:{run.pk}:{run.status}:{recipient_id}",
+            deliver_browser_push=True,
+        )
 
 
 class ProviderFailure(Exception):
@@ -602,6 +692,7 @@ def process_project_screening_run(run_id):
         run.save(update_fields=["status", "started_at", "attempts", "lease_until", "last_error", "updated_at"])
 
     run = ProjectScreeningRun.all_objects.select_related("submission").get(pk=run_id)
+    _notify_screening_status(run)
     policy = _policy_for_run(run)
     snapshot = run.policy_snapshot or {
         "plagiarism_enabled": policy.plagiarism_enabled,

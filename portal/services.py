@@ -910,7 +910,7 @@ def send_notification_browser_pushes(notification):
 
 
 def create_alert(recipient, alert_type, title, body, target_url, dedupe_key, deliver_browser_push=True):
-    if not recipient or not recipient.has_role(User.Role.STUDENT, User.Role.LECTURER):
+    if not recipient or not recipient.has_role(User.Role.STUDENT, User.Role.LECTURER, User.Role.HOD):
         return None
     alert, created = UserAlert.objects.get_or_create(
         recipient=recipient,
@@ -921,11 +921,89 @@ def create_alert(recipient, alert_type, title, body, target_url, dedupe_key, del
             "title": title,
             "body": body,
             "target_url": target_url,
+            "email_queued_at": (
+                timezone.now()
+                if alert_type == UserAlert.AlertType.PROJECT and (recipient.email or "").strip()
+                else None
+            ),
         },
     )
     if created and deliver_browser_push:
         send_browser_push_alert(alert)
     return alert
+
+
+def deliver_pending_project_alert_emails(limit=20):
+    """Deliver queued project alert email with bounded, recoverable retries."""
+    now = timezone.now()
+    stale_claim_before = now - timedelta(minutes=10)
+    with transaction.atomic():
+        alerts = list(
+            UserAlert.objects.filter(
+                alert_type=UserAlert.AlertType.PROJECT,
+                email_queued_at__isnull=False,
+                email_sent_at__isnull=True,
+                email_attempts__lt=5,
+                recipient__email__gt="",
+            ).filter(
+                Q(email_next_attempt_at__isnull=True) | Q(email_next_attempt_at__lte=now),
+            ).filter(
+                Q(email_claimed_at__isnull=True) | Q(email_claimed_at__lte=stale_claim_before),
+            ).select_related("recipient").order_by("email_queued_at", "pk").select_for_update(skip_locked=True)[:max(1, min(int(limit), 100))]
+        )
+        for alert in alerts:
+            alert.email_claimed_at = now
+            alert.email_attempts += 1
+            alert.save(update_fields=["email_claimed_at", "email_attempts", "updated_at"])
+
+    sent_count = 0
+    failed_count = 0
+    for alert in alerts:
+        recipient_email = (alert.recipient.email or "").strip()
+        connection = None
+        try:
+            connection = get_connection(fail_silently=False)
+            connection.open()
+            message = EmailMessage(
+                subject=f"EduConnect project update: {alert.title}"[:180],
+                body=f"{alert.body}\n\nSign in to EduConnect to review this notification.",
+                from_email=settings.DEFAULT_FROM_EMAIL,
+                to=[recipient_email],
+                connection=connection,
+            )
+            if connection.send_messages([message]) != 1:
+                raise RuntimeError("The email provider did not accept the project alert.")
+            alert.email_sent_at = timezone.now()
+            alert.email_next_attempt_at = None
+            alert.email_claimed_at = None
+            alert.email_last_error = ""
+            alert.save(update_fields=[
+                "email_sent_at", "email_next_attempt_at", "email_claimed_at",
+                "email_last_error", "updated_at",
+            ])
+            sent_count += 1
+        except Exception as exc:
+            alert.email_claimed_at = None
+            alert.email_last_error = exc.__class__.__name__[:80]
+            alert.email_next_attempt_at = (
+                timezone.now() + timedelta(minutes=min(60, 5 * (2 ** (alert.email_attempts - 1))))
+                if alert.email_attempts < 5 else None
+            )
+            alert.save(update_fields=[
+                "email_claimed_at", "email_last_error", "email_next_attempt_at", "updated_at",
+            ])
+            logger.error(
+                "Project alert email delivery failed. alert_id=%s recipient_id=%s error_type=%s",
+                alert.pk, alert.recipient_id, exc.__class__.__name__,
+            )
+            failed_count += 1
+        finally:
+            if connection:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+    return {"sent": sent_count, "failed": failed_count}
 
 
 def _course_timezone(course):

@@ -5,13 +5,17 @@
 {% block dashboard_content %}
 <section class="card-grid metrics">
     <article class="metric-card"><span>Assigned students</span><strong>{{ assigned_count }}</strong></article>
-    <article class="metric-card"><span>Active supervision</span><strong>Current department assignments</strong></article>
+    <article class="metric-card"><span>Screening passed</span><strong>{{ screening_passed_count }}</strong></article>
+    <article class="metric-card"><span>Screening held</span><strong>{{ screening_held_count }}</strong></article>
+    <article class="metric-card"><span>Screening incomplete</span><strong>{{ screening_incomplete_count }}</strong></article>
+    <article class="metric-card"><span>Defence requirements met</span><strong>{{ defence_eligible_count }}</strong></article>
+    <article class="metric-card"><span>Defence cleared</span><strong>{{ defence_cleared_count }}</strong></article>
 </section>
 <section class="panel-card">
     <div class="panel-head"><h2>My supervised students</h2><span class="status-pill">Assigned projects only</span></div>
     <div class="table-wrap">
         <table>
-            <thead><tr><th>Student</th><th>Programme</th><th>Session</th><th>Project topic</th><th>Latest final submission</th><th>Screening</th><th></th></tr></thead>
+            <thead><tr><th>Student</th><th>Programme</th><th>Session</th><th>Project topic</th><th>Latest final submission</th><th>Screening</th><th>Defence status</th><th></th></tr></thead>
             <tbody>
             {% for row in project_rows %}
                 <tr>
@@ -21,9 +25,10 @@
                     <td>{{ row.assignment.enrollment.topic|default:"Topic pending" }}</td>
                     <td>{% if row.final_submission %}{{ row.final_submission.submitted_at|date:"M j, Y" }}{% else %}None{% endif %}</td>
                     <td>{% if row.screening_run %}{{ row.screening_run.get_status_display }}{% else %}Not submitted{% endif %}</td>
+                    <td>{% if row.defence_cleared %}Cleared{% elif row.clearance_eligible %}Requirements met · awaiting HOD{% else %}Pending{% endif %}</td>
                     <td><a class="ghost-btn small" href="{% url 'portal:project-supervisor-detail' row.assignment.enrollment_id %}">Open project</a></td>
                 </tr>
-            {% empty %}<tr><td colspan="7">You do not have active project assignments yet.</td></tr>{% endfor %}
+            {% empty %}<tr><td colspan="8">You do not have active project assignments yet.</td></tr>{% endfor %}
             </tbody>
         </table>
     </div>
