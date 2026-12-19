@@ -80,6 +80,7 @@ urlpatterns = [
     path("project/hod/students/<int:enrollment_id>/", project_views.project_hod_student_detail, name="project-hod-student-detail"),
     path("project/settings/", project_views.project_settings, name="project-settings"),
     path("project/submissions/<int:submission_id>/download/", project_views.project_submission_download, name="project-submission-download"),
+    path("project/guidelines/<int:guideline_id>/view/", project_views.project_guideline_view, name="project-guideline-view"),
     path("project/guidelines/<int:guideline_id>/download/", project_views.project_guideline_download, name="project-guideline-download"),
     path("project/webhooks/copyleaks/<str:status>/<str:scan_id>/<str:token>/", project_views.copyleaks_webhook, name="project-copyleaks-webhook"),
     path("project/webhooks/copyleaks/export/<str:scan_id>/<str:export_id>/<str:artifact>/<int:index>/<str:token>/", project_views.copyleaks_export_webhook, name="project-copyleaks-export-webhook"),

@@ -24,13 +24,16 @@
     <div class="panel-head"><h2>Project guidelines</h2></div>
     <div class="table-wrap">
         <table>
-            <thead><tr><th>Guideline</th><th>Session</th><th></th></tr></thead>
+            <thead><tr><th>Guideline</th><th>Session</th><th>Actions</th></tr></thead>
             <tbody>
             {% for guideline in project_guidelines %}
                 <tr>
                     <td>{{ guideline.title }}</td>
                     <td>{{ guideline.session.name|default:"All sessions" }}</td>
-                    <td><a class="ghost-btn small" href="{% url 'portal:project-guideline-download' guideline.id %}">Download</a></td>
+                    <td>
+                        <a class="ghost-btn small" href="{% url 'portal:project-guideline-view' guideline.id %}" target="_blank" rel="noopener">View</a>
+                        <a class="ghost-btn small" href="{% url 'portal:project-guideline-download' guideline.id %}">Download</a>
+                    </td>
                 </tr>
             {% endfor %}
             </tbody>

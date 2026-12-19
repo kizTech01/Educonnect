@@ -1215,9 +1215,9 @@ def project_submission_download(request, submission_id):
     return response
 
 
-def project_guideline_download(request, guideline_id):
+def _authorized_project_guideline(request, guideline_id):
     if not request.user.is_authenticated or request.user.institution_id is None:
-        return HttpResponseForbidden("Sign in to access project guidelines.")
+        return None, HttpResponseForbidden("Sign in to access project guidelines.")
     guideline = get_object_or_404(
         ProjectGuideline.all_objects,
         pk=guideline_id,
@@ -1226,7 +1226,7 @@ def project_guideline_download(request, guideline_id):
     )
     if request.user.role == User.Role.STUDENT:
         if request.user.department_id != guideline.department_id or not request.user.is_project_eligible:
-            return HttpResponseForbidden("You are not authorized to download this guideline.")
+            return None, HttpResponseForbidden("You are not authorized to access this guideline.")
     elif request.user.has_role(User.Role.ADMIN):
         pass
     elif request.user.has_role(User.Role.LECTURER) and ProjectAssignment.all_objects.filter(
@@ -1237,22 +1237,37 @@ def project_guideline_download(request, guideline_id):
     ).exists():
         pass
     elif guideline.department_id not in departments_for_hod(request.user):
-        return HttpResponseForbidden("You are not authorized to download this guideline.")
+        return None, HttpResponseForbidden("You are not authorized to access this guideline.")
+    return guideline, None
+
+
+def _serve_project_guideline(request, guideline_id, *, as_attachment):
+    guideline, error = _authorized_project_guideline(request, guideline_id)
+    if error:
+        return error
     try:
         document = guideline.file.open("rb")
     except Exception:
         return HttpResponse("The project guideline is unavailable.", status=404)
-    if request.user.role == User.Role.STUDENT:
+    if as_attachment and request.user.role == User.Role.STUDENT:
         ProjectGuidelineDownload.all_objects.create(
             institution_id=request.user.institution_id,
             guideline=guideline,
             student=request.user,
         )
     filename = os.path.basename(guideline.file.name)
-    response = FileResponse(document, as_attachment=True, filename=filename)
+    response = FileResponse(document, as_attachment=as_attachment, filename=filename)
     response["X-Content-Type-Options"] = "nosniff"
     response["Cache-Control"] = "private, no-store"
     return response
+
+
+def project_guideline_view(request, guideline_id):
+    return _serve_project_guideline(request, guideline_id, as_attachment=False)
+
+
+def project_guideline_download(request, guideline_id):
+    return _serve_project_guideline(request, guideline_id, as_attachment=True)
 
 
 @csrf_exempt
