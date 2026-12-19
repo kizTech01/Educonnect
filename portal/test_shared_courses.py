@@ -122,14 +122,20 @@ class SharedCourseCurriculumTests(TestCase):
 
         self.client.force_login(student)
         response = self.client.get(reverse("portal:student-courses"), {
+            "faculty": self.department.faculty_id,
             "department": self.department.pk,
             "programme": self.cyber_security.pk,
+            "level": "300",
         })
 
         self.assertEqual(response.status_code, 200)
         self.assertCountEqual(
             response.context["filter_form"].fields["programme"].queryset,
             [self.computer_science, self.cyber_security],
+        )
+        self.assertCountEqual(
+            response.context["filter_form"].fields["department"].queryset,
+            [self.department],
         )
         self.assertContains(response, course.code)
         self.assertNotContains(response, "CSC201")
@@ -144,8 +150,14 @@ class SharedCourseCurriculumTests(TestCase):
 
     def test_student_course_filters_show_shared_courses_from_another_department(self):
         self._upload(self.cyber_security, b"CYB301 Network Security 300 3 units")
+        other_faculty = Faculty.objects.create(
+            institution=self.department.institution,
+            name="Arts and Social Sciences",
+            code="ARTS",
+        )
         other_department = Department.objects.create(
             institution=self.department.institution,
+            faculty=other_faculty,
             name="Information Systems",
             code="IFS",
         )
@@ -177,6 +189,23 @@ class SharedCourseCurriculumTests(TestCase):
 
         initial_page = self.client.get(reverse("portal:student-courses"))
         self.assertIsNone(initial_page.context["filter_form"]["department"].value())
+        self.assertFalse(initial_page.context["programme_filter_visible"])
+
+        department_page = self.client.get(
+            reverse("portal:student-courses"),
+            {"faculty": other_faculty.pk, "department": other_department.pk},
+        )
+        self.assertEqual(department_page.status_code, 200)
+        self.assertContains(department_page, shared_course.code)
+        self.assertCountEqual(
+            department_page.context["filter_form"].fields["department"].queryset,
+            [other_department],
+        )
+        self.assertFalse(department_page.context["programme_filter_visible"])
+        self.assertCountEqual(
+            department_page.context["course_filter_option_ids"]["departments"],
+            [self.department.pk, other_department.pk],
+        )
 
         filtered_page = self.client.get(
             reverse("portal:student-courses"),
@@ -226,11 +255,18 @@ class SharedCourseCurriculumTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.context["filter_form"].is_valid())
         self.assertFalse(response.context["filter_form"].fields["programme"].queryset.exists())
+        self.assertFalse(response.context["programme_filter_visible"])
         self.assertContains(response, shared_course.code)
 
     def test_lecturer_can_combine_course_department_and_shared_programme_filters(self):
+        other_faculty = Faculty.objects.create(
+            institution=self.department.institution,
+            name="Arts and Social Sciences",
+            code="ARTS",
+        )
         other_department = Department.objects.create(
             institution=self.department.institution,
+            faculty=other_faculty,
             name="Information Systems",
             code="IFS",
         )
@@ -257,11 +293,46 @@ class SharedCourseCurriculumTests(TestCase):
 
         response = self.client.get(
             reverse("portal:lecturer-courses"),
-            {"department": self.department.pk, "programme": other_programme.pk},
+            {
+                "faculty": other_faculty.pk,
+                "department": other_department.pk,
+                "programme": other_programme.pk,
+                "level": "400",
+            },
         )
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, shared_course.code)
+        self.assertCountEqual(
+            response.context["filter_form"].fields["programme"].queryset,
+            [other_programme],
+        )
+        self.assertCountEqual(
+            response.context["course_filter_option_ids"]["departments"],
+            [self.department.pk, other_department.pk],
+        )
+        registration_response = self.client.post(reverse("portal:lecturer-courses"), {
+            "action": "register-course", "course_id": shared_course.pk,
+        })
+        self.assertEqual(registration_response.status_code, 302)
+        self.assertTrue(LecturerCourseRegistration.objects.filter(
+            lecturer=lecturer, course=shared_course, is_active=True,
+        ).exists())
+
+        no_programme_department = Department.objects.create(
+            institution=self.department.institution,
+            faculty=other_faculty,
+            name="General Studies",
+            code="GST",
+        )
+        no_programme_response = self.client.get(reverse("portal:lecturer-courses"), {
+            "faculty": other_faculty.pk,
+            "department": no_programme_department.pk,
+        })
+        self.assertFalse(no_programme_response.context["programme_filter_visible"])
+        self.assertFalse(
+            no_programme_response.context["filter_form"].fields["programme"].queryset.exists()
+        )
 
     def test_course_codes_are_isolated_by_institution(self):
         other = Institution.objects.create(

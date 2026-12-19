@@ -139,4 +139,5 @@
 </main>
 {{ programme_options|json_script:"institution-programme-options" }}
 {{ department_options|json_script:"institution-department-options" }}
+{% if course_filter_option_ids %}{{ course_filter_option_ids|json_script:"course-filter-option-ids" }}{% endif %}
 {% endblock %}

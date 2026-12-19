@@ -4178,19 +4178,22 @@ def student_courses(request):
     catalog_is_filtered = False
     if filter_form.is_bound:
         if filter_form.is_valid():
+            faculty = filter_form.cleaned_data.get("faculty")
             department = filter_form.cleaned_data.get("department")
             programme = filter_form.cleaned_data.get("programme")
             level = filter_form.cleaned_data.get("level")
             search = filter_form.cleaned_data.get("search")
-            if any((department, programme, level, search)):
+            if any((faculty, department, programme, level, search)):
                 catalog_is_filtered = True
                 available_courses = _student_course_catalog_queryset(request.user)
-                if department:
-                    available_courses = available_courses.filter(department=department)
                 if programme and programme.pk != request.user.programme_id:
                     available_courses = available_courses.filter(
                         _course_programme_filter(programme, request.user.institution_id)
                     )
+                elif department:
+                    available_courses = available_courses.filter(department=department)
+                elif faculty:
+                    available_courses = available_courses.filter(department__faculty=faculty)
                 if level:
                     available_courses = available_courses.filter(curriculum_level=level)
                 available_courses = _search_filter(available_courses, search, "code", "title", "department__name", "lecturer__username")
@@ -4367,6 +4370,14 @@ def student_courses(request):
         request,
         "Course Registration",
         filter_form=filter_form,
+        course_filter_option_ids={
+            "departments": filter_form.allowed_department_ids,
+            "programmes": filter_form.allowed_programme_ids,
+        },
+        programme_filter_visible=bool(
+            filter_form["department"].value()
+            and filter_form.fields["programme"].queryset.exists()
+        ),
         registration_rows=registration_rows,
         registered_course_ids=registered_course_ids,
         available_courses=available_courses,
@@ -4785,17 +4796,20 @@ def lecturer_courses(request):
     paid_courses_only = request.GET.get("fee_type") == "paid"
     catalog_is_filtered = False
     if filter_form.is_valid():
+        faculty = filter_form.cleaned_data.get("faculty")
         department = filter_form.cleaned_data.get("department")
         programme = filter_form.cleaned_data.get("programme")
         level = filter_form.cleaned_data.get("level")
         search = filter_form.cleaned_data.get("search")
-        catalog_is_filtered = bool(department or programme or level or search)
-        if department:
-            available_courses = available_courses.filter(department=department)
+        catalog_is_filtered = bool(faculty or department or programme or level or search)
         if programme:
             available_courses = available_courses.filter(
                 _course_programme_filter(programme, request.user.institution_id)
             )
+        elif department:
+            available_courses = available_courses.filter(department=department)
+        elif faculty:
+            available_courses = available_courses.filter(department__faculty=faculty)
         if level:
             available_courses = available_courses.filter(level=level)
         available_courses = _search_filter(available_courses, search, "code", "title", "department__name")
@@ -4869,6 +4883,14 @@ def lecturer_courses(request):
         request,
         section_title,
         filter_form=filter_form,
+        course_filter_option_ids={
+            "departments": filter_form.allowed_department_ids,
+            "programmes": filter_form.allowed_programme_ids,
+        },
+        programme_filter_visible=bool(
+            filter_form["department"].value()
+            and filter_form.fields["programme"].queryset.exists()
+        ),
         available_courses=available_courses,
         catalog_is_filtered=catalog_is_filtered,
         registered_courses=registered_courses,

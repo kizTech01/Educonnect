@@ -181,9 +181,13 @@ document.addEventListener("click", (event) => {
 // intentionally have no programme control, so they are naturally excluded.
 const programmeOptionsNode = document.getElementById("institution-programme-options");
 const departmentOptionsNode = document.getElementById("institution-department-options");
+const courseFilterOptionIdsNode = document.getElementById("course-filter-option-ids");
 if (programmeOptionsNode && departmentOptionsNode) {
     const programmeOptions = JSON.parse(programmeOptionsNode.textContent);
     const departmentOptions = JSON.parse(departmentOptionsNode.textContent);
+    const courseFilterOptionIds = courseFilterOptionIdsNode
+        ? JSON.parse(courseFilterOptionIdsNode.textContent)
+        : null;
     const fieldPrefix = (name) => name.includes("-") ? name.slice(0, name.lastIndexOf("-")) : "";
 
     document.querySelectorAll("form").forEach((form) => {
@@ -193,17 +197,24 @@ if (programmeOptionsNode && departmentOptionsNode) {
         const programme = selects.find((item) => item.name.endsWith("programme"));
         if (!department) return;
         const programmeField = programme?.closest("[data-programme-filter-field]");
-        const allowedProgrammeIds = new Set(
-            Array.from(programme?.options || []).map((item) => item.value).filter(Boolean),
+        const useCourseFilterOptions = Boolean(
+            courseFilterOptionIds && form.hasAttribute("data-course-registration-filter"),
         );
+        const allowedDepartmentIds = new Set(useCourseFilterOptions
+            ? courseFilterOptionIds.departments.map(String)
+            : Array.from(department.options).map((item) => item.value).filter(Boolean));
+        const allowedProgrammeIds = new Set(useCourseFilterOptions
+            ? courseFilterOptionIds.programmes.map(String)
+            : Array.from(programme?.options || []).map((item) => item.value).filter(Boolean));
 
         const updateDepartments = () => {
             if (!faculty) return;
             const selected = new Set(Array.from(department.selectedOptions).map((item) => item.value));
             const facultyId = faculty.value;
-            const options = facultyId
-                ? departmentOptions.filter((item) => String(item.faculty_id) === facultyId)
-                : departmentOptions;
+            const options = departmentOptions.filter((item) => (
+                allowedDepartmentIds.has(String(item.id))
+                && (!facultyId || String(item.faculty_id) === facultyId)
+            ));
             department.replaceChildren(new Option("All departments", ""));
             options.forEach((item) => department.add(new Option(
                 `${item.name} (${item.code})`, item.id, selected.has(String(item.id)), selected.has(String(item.id)),
@@ -234,7 +245,7 @@ if (programmeOptionsNode && departmentOptionsNode) {
                 (!departmentId && !independentProgrammeFilter && !showProgrammesWithoutDepartment)
                 || !options.length
             );
-            if (programmeField) programmeField.hidden = Boolean(departmentId && !options.length);
+            if (programmeField) programmeField.hidden = !departmentId || !options.length;
         };
         faculty?.addEventListener("change", () => {
             updateDepartments();

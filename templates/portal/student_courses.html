@@ -9,9 +9,10 @@
             <h2>Search Courses</h2>
         </div>
         <p class="muted-note">Courses in your programme curriculum are shown. You may register courses from any level; use the level filter to narrow the list. Paid courses register automatically once Paystack confirms payment.</p>
-        <form method="get" class="stack-form">
+        <form method="get" class="stack-form" data-course-registration-filter>
+            <label>Faculty {{ filter_form.faculty }} {{ filter_form.faculty.errors }}</label>
             <label>Department {{ filter_form.department }} {{ filter_form.department.errors }}</label>
-            <label data-programme-filter-field>Programme {{ filter_form.programme }} {{ filter_form.programme.errors }}</label>
+            <label data-programme-filter-field{% if not programme_filter_visible %} hidden{% endif %}>Programme {{ filter_form.programme }} {{ filter_form.programme.errors }}</label>
             <label>Level {{ filter_form.level }} {{ filter_form.level.errors }}</label>
             <label>Search {{ filter_form.search }} {{ filter_form.search.errors }}</label>
         <button type="submit" class="primary-btn small">Filter Courses</button>

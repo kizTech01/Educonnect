@@ -673,6 +673,7 @@ class HODCoursePricingForm(CoursePricingMixin, StyledModelForm):
 
 
 class StudentCourseFilterForm(forms.Form):
+    faculty = forms.ModelChoiceField(queryset=Faculty.objects.none(), required=False)
     department = forms.ModelChoiceField(queryset=Department.objects.all(), required=False)
     programme = forms.ModelChoiceField(queryset=Programme.objects.none(), required=False)
     level = forms.ChoiceField(choices=LEVEL_FILTER_CHOICES, required=False)
@@ -680,7 +681,9 @@ class StudentCourseFilterForm(forms.Form):
 
     def __init__(self, *args, student=None, curriculum=None, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields["department"].queryset = Department.objects.all()
+        self.allowed_department_ids = []
+        self.allowed_programme_ids = []
+        department_queryset = Department.objects.none()
         if student is not None:
             if curriculum:
                 curriculum_courses = Course.objects.filter(
@@ -690,25 +693,38 @@ class StudentCourseFilterForm(forms.Form):
                     | Q(curricula=curriculum)
                     | Q(curriculum=curriculum)
                 )
-                self.fields["department"].queryset = Department.objects.filter(
+                department_queryset = Department.objects.filter(
                     institution_id=student.institution_id,
                     pk__in=curriculum_courses.values("department_id"),
                 ).distinct()
             else:
-                self.fields["department"].queryset = (
+                department_queryset = (
                     Department.objects.filter(pk=student.department_id)
                     if student.department_id
                     else Department.objects.none()
                 )
+            self.allowed_department_ids = list(department_queryset.values_list("pk", flat=True))
+            self.fields["faculty"].queryset = Faculty.objects.filter(
+                institution_id=student.institution_id,
+                departments__in=department_queryset,
+            ).distinct()
+            faculty_value = self.data.get(self.add_prefix("faculty")) if self.is_bound else None
+            if faculty_value:
+                if self.fields["faculty"].queryset.filter(pk=faculty_value).exists():
+                    department_queryset = department_queryset.filter(faculty_id=faculty_value)
+                else:
+                    department_queryset = Department.objects.none()
+            self.fields["department"].queryset = department_queryset
             programme_queryset = Programme.objects.filter(
                 institution_id=student.institution_id,
                 is_active=True,
             )
-            # Programme choices follow the selected course-owning department.
-            # With no department selected, keep the tenant's active programmes
-            # available so students can still use programme as a standalone
-            # filter. The resulting catalogue remains limited to the student's
-            # assigned curriculum below.
+            self.allowed_programme_ids = list(programme_queryset.values_list("pk", flat=True))
+            # Programme choices are scoped to the selected department when one
+            # is provided. Keeping the broader tenant queryset when it is blank
+            # preserves direct programme searches for shared curriculum courses;
+            # the registration page only enables programme selection after a
+            # department has been chosen.
             department_value = self.data.get(self.add_prefix("department")) if self.is_bound else None
             if department_value:
                 if self.fields["department"].queryset.filter(pk=department_value).exists():
@@ -716,14 +732,12 @@ class StudentCourseFilterForm(forms.Form):
                 else:
                     programme_queryset = Programme.objects.none()
             self.fields["programme"].queryset = programme_queryset
-            if student.programme_id:
-                self.initial.setdefault("programme", student.programme_id)
         # A programme curriculum can include shared courses owned by another
         # department. Do not preselect the student's department, which would
         # silently hide those rows from the initial filter.
+        self.fields["faculty"].empty_label = "All faculties"
         self.fields["department"].empty_label = "All departments"
         self.fields["programme"].empty_label = "All programmes"
-        self.fields["programme"].widget.attrs["data-programme-filter-department"] = "true"
         self.fields["search"].widget.attrs["placeholder"] = "Course code, title, or lecturer"
         for field in self.fields.values():
             if not isinstance(field.widget, forms.HiddenInput):
@@ -835,6 +849,7 @@ class TimetableFilterForm(forms.Form):
 
 
 class LecturerCourseFilterForm(forms.Form):
+    faculty = forms.ModelChoiceField(queryset=Faculty.objects.all(), required=False)
     department = forms.ModelChoiceField(queryset=Department.objects.all(), required=False)
     programme = forms.ModelChoiceField(queryset=Programme.objects.none(), required=False)
     level = forms.ChoiceField(choices=LEVEL_FILTER_CHOICES, required=False)
@@ -842,16 +857,39 @@ class LecturerCourseFilterForm(forms.Form):
 
     def __init__(self, *args, institution=None, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields["department"].queryset = (
+        self.allowed_department_ids = []
+        self.allowed_programme_ids = []
+        self.fields["faculty"].queryset = (
+            Faculty.objects.filter(institution=institution) if institution else Faculty.objects.none()
+        )
+        department_queryset = (
             Department.objects.filter(institution=institution) if institution else Department.objects.none()
         )
-        self.fields["programme"].queryset = (
+        self.allowed_department_ids = list(department_queryset.values_list("pk", flat=True))
+        faculty_value = self.data.get(self.add_prefix("faculty")) if self.is_bound else None
+        if faculty_value:
+            if self.fields["faculty"].queryset.filter(pk=faculty_value).exists():
+                department_queryset = department_queryset.filter(faculty_id=faculty_value)
+            else:
+                department_queryset = Department.objects.none()
+        self.fields["department"].queryset = department_queryset
+        programme_queryset = (
             Programme.objects.filter(institution=institution, is_active=True)
             if institution else Programme.objects.none()
         )
+        self.allowed_programme_ids = list(programme_queryset.values_list("pk", flat=True))
+        self.fields["programme"].queryset = programme_queryset
+        department_value = self.data.get(self.add_prefix("department")) if self.is_bound else None
+        if department_value:
+            if department_queryset.filter(pk=department_value).exists():
+                self.fields["programme"].queryset = self.fields["programme"].queryset.filter(
+                    department_id=department_value,
+                )
+            else:
+                self.fields["programme"].queryset = Programme.objects.none()
+        self.fields["faculty"].empty_label = "All faculties"
         self.fields["department"].empty_label = "All departments"
         self.fields["programme"].empty_label = "All programmes"
-        self.fields["programme"].widget.attrs["data-independent-programme-filter"] = "true"
         for field in self.fields.values():
             field.widget.attrs["class"] = "input-field"
 
