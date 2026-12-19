@@ -30,6 +30,7 @@ from .models import (
     AIAutomationJob,
     AccountActivation,
     Course,
+    Curriculum,
     CurriculumCourse,
     CourseAllocationUpload,
     CoursePayment,
@@ -1580,12 +1581,7 @@ class DashboardAndCourseFlowTests(TestCase):
             list(course_response.context["filter_form"].fields["programme"].queryset),
             [assigned_programme, other_programme],
         )
-        self.assertEqual(
-            course_response.context["filter_form"].fields["programme"].widget.attrs[
-                "data-programme-filter-department"
-            ],
-            "true",
-        )
+        self.assertFalse(course_response.context["programme_filter_visible"])
 
     def test_student_course_filter_combines_search_and_level(self):
         self.client.force_login(self.student)
@@ -1782,6 +1778,60 @@ class DashboardAndCourseFlowTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, shared_course.code)
         self.assertNotContains(response, unrelated_course.code)
+
+    def test_admin_and_hod_programme_pages_list_assigned_and_department_courses(self):
+        programme = Programme.objects.create(
+            institution=self.department.institution,
+            department=self.department,
+            name="Computer Science",
+            code="BSC-CS",
+        )
+        assigned_course = Course.objects.create(
+            department=self.department,
+            code="CSC905",
+            title="Programme Mapped Course",
+            level="300",
+            is_free=True,
+        )
+        assigned_course.programmes.add(programme)
+        curriculum = Curriculum.objects.create(
+            institution=self.department.institution,
+            department=self.department,
+            programme=programme,
+            effective_session=self.session,
+        )
+        curriculum_course = Course.objects.create(
+            department=self.department,
+            code="CSC906",
+            title="Curriculum Assigned Course",
+            level="300",
+            is_free=True,
+        )
+        CurriculumCourse.objects.create(
+            curriculum=curriculum,
+            course=curriculum_course,
+            level="300",
+            credit_units=3,
+        )
+
+        self.client.force_login(self.admin)
+        admin_response = self.client.get(reverse("portal:admin-programmes"))
+        self.assertContains(admin_response, assigned_course.code)
+        self.assertContains(admin_response, curriculum_course.code)
+        self.assertContains(admin_response, self.free_course.code)
+
+        self.department.head_of_department = self.lecturer
+        self.department.save(update_fields=["head_of_department"])
+        self.client.force_login(self.lecturer)
+        hod_list_response = self.client.get(reverse("portal:hod-programmes"))
+        hod_detail_response = self.client.get(
+            reverse("portal:hod-programme-detail", args=[programme.pk]),
+        )
+        self.assertContains(hod_list_response, assigned_course.code)
+        self.assertContains(hod_list_response, curriculum_course.code)
+        self.assertContains(hod_detail_response, assigned_course.code)
+        self.assertContains(hod_detail_response, curriculum_course.code)
+        self.assertContains(hod_detail_response, self.free_course.code)
 
     def test_lecturer_can_amend_paid_course_amount(self):
         self.client.force_login(self.lecturer)

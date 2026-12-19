@@ -685,18 +685,29 @@ class StudentCourseFilterForm(forms.Form):
         self.allowed_programme_ids = []
         department_queryset = Department.objects.none()
         if student is not None:
+            eligible_course_filter = Q(pk__in=[])
             if curriculum:
-                curriculum_courses = Course.objects.filter(
-                    institution_id=student.institution_id,
-                ).filter(
+                eligible_course_filter |= (
                     Q(curriculum_entries__curriculum=curriculum)
                     | Q(curricula=curriculum)
                     | Q(curriculum=curriculum)
                 )
+            if student.programme_id:
+                eligible_course_filter |= Q(programmes=student.programme_id)
+            if curriculum or student.programme_id:
+                allowed_departments = Q(
+                    pk__in=Course.objects.filter(
+                        institution_id=student.institution_id,
+                    ).filter(eligible_course_filter).values("department_id")
+                )
+                if student.programme_id:
+                    # A shared course may be owned by another department. Keep
+                    # the student's own programme department selectable so its
+                    # programme can still be chosen in the dependent filter.
+                    allowed_departments |= Q(pk=student.programme.department_id)
                 department_queryset = Department.objects.filter(
                     institution_id=student.institution_id,
-                    pk__in=curriculum_courses.values("department_id"),
-                ).distinct()
+                ).filter(allowed_departments).distinct()
             else:
                 department_queryset = (
                     Department.objects.filter(pk=student.department_id)

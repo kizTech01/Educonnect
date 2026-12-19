@@ -148,6 +148,63 @@ class SharedCourseCurriculumTests(TestCase):
             student=student, course=course, session=self.session, is_active=True,
         ).exists())
 
+    def test_student_can_filter_and_register_a_directly_mapped_programme_course(self):
+        programme = Programme.objects.create(
+            institution=self.department.institution,
+            department=self.department,
+            name="Direct Mapping Programme",
+            code="BDMP",
+        )
+        course_faculty = Faculty.objects.create(
+            institution=self.department.institution,
+            name="Engineering",
+            code="ENG",
+        )
+        course_department = Department.objects.create(
+            institution=self.department.institution,
+            faculty=course_faculty,
+            name="Electrical Engineering",
+            code="EEE",
+        )
+        course = Course.objects.create(
+            department=course_department,
+            academic_session=self.session,
+            code="DMP301",
+            title="Directly Mapped Programme Course",
+            level="300",
+            is_free=True,
+        )
+        course.programmes.add(programme)
+        student = User.objects.create_user(
+            username="direct-programme-student", password="pass1234", role=User.Role.STUDENT,
+            department=self.department, programme=programme, level="300",
+            id_number="DMP-1", email="direct-programme@example.com",
+        )
+
+        self.client.force_login(student)
+        response = self.client.get(reverse("portal:student-courses"), {
+            "faculty": self.department.faculty_id,
+            "department": self.department.pk,
+            "programme": programme.pk,
+            "level": "300",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["filter_form"].is_valid())
+        self.assertContains(response, course.code)
+        self.assertCountEqual(
+            response.context["course_filter_option_ids"]["departments"],
+            [self.department.pk, course_department.pk],
+        )
+        self.assertFalse(CurriculumCourse.objects.filter(course=course).exists())
+        registration_response = self.client.post(reverse("portal:student-courses"), {
+            "action": "register-course", "course_id": course.pk,
+        })
+        self.assertEqual(registration_response.status_code, 302)
+        self.assertTrue(StudentCourseRegistration.objects.filter(
+            student=student, course=course, session=self.session, is_active=True,
+        ).exists())
+
     def test_student_course_filters_show_shared_courses_from_another_department(self):
         self._upload(self.cyber_security, b"CYB301 Network Security 300 3 units")
         other_faculty = Faculty.objects.create(
@@ -206,6 +263,13 @@ class SharedCourseCurriculumTests(TestCase):
             department_page.context["course_filter_option_ids"]["departments"],
             [self.department.pk, other_department.pk],
         )
+
+        programme_page = self.client.get(reverse("portal:student-courses"), {
+            "faculty": self.department.faculty_id,
+            "department": self.department.pk,
+            "programme": self.cyber_security.pk,
+        })
+        self.assertContains(programme_page, shared_course.code)
 
         filtered_page = self.client.get(
             reverse("portal:student-courses"),

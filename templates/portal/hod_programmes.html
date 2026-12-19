@@ -15,7 +15,18 @@
                     <td><strong>{{ programme.name }}</strong><br><span class="table-cell-subtext">{{ programme.code }} · {{ programme.duration_years }} year{{ programme.duration_years|pluralize }}</span></td>
                     <td>{{ programme.award|default:"—" }}</td>
                     <td>{{ programme.student_total }}</td>
-                    <td>{{ programme.course_total }}</td>
+                    <td>
+                        <details>
+                            <summary>{{ programme.course_total }} course{{ programme.course_total|pluralize }}</summary>
+                            <ul class="message-list">
+                                {% for course in programme.programme_courses %}
+                                    <li><strong>{{ course.code }}</strong> — {{ course.title }}</li>
+                                {% empty %}
+                                    <li>No courses are assigned to this programme yet.</li>
+                                {% endfor %}
+                            </ul>
+                        </details>
+                    </td>
                     <td>{{ programme.handbook_total }}</td>
                     <td><a class="ghost-btn small" href="{% url 'portal:hod-programme-detail' programme.id %}">Open</a></td>
                 </tr>

@@ -2102,6 +2102,64 @@ def _course_programme_filter(programme, institution_id):
     )
 
 
+def _programme_course_map(programmes):
+    """Return each programme's explicitly linked and department-wide courses."""
+    programmes = list(programmes)
+    programme_ids = {programme.pk for programme in programmes}
+    courses_by_programme = {programme.pk: [] for programme in programmes}
+    if not programmes:
+        return courses_by_programme
+
+    institution_id = programmes[0].institution_id
+    department_ids = {programme.department_id for programme in programmes}
+    mapped_course_ids = Course.objects.filter(institution_id=institution_id).filter(
+        Q(programmes__isnull=False)
+        | Q(curriculum_entries__curriculum__programme__isnull=False)
+        | Q(curricula__programme__isnull=False)
+        | Q(curriculum__programme__isnull=False)
+    ).values("pk")
+    courses = Course.objects.filter(institution_id=institution_id).filter(
+        Q(programmes__in=programme_ids)
+        | Q(curriculum_entries__curriculum__programme_id__in=programme_ids)
+        | Q(curricula__programme_id__in=programme_ids)
+        | Q(curriculum__programme_id__in=programme_ids)
+        | (Q(department_id__in=department_ids) & ~Q(pk__in=mapped_course_ids))
+    ).select_related("department", "curriculum").prefetch_related(
+        "programmes",
+        "curriculum_entries__curriculum",
+        "curricula",
+    ).distinct().order_by("code")
+
+    programme_departments = {}
+    for programme in programmes:
+        programme_departments.setdefault(programme.department_id, set()).add(programme.pk)
+
+    for course in courses:
+        linked_programme_ids = {
+            programme.pk for programme in course.programmes.all()
+        }
+        linked_programme_ids.update(
+            entry.curriculum.programme_id
+            for entry in course.curriculum_entries.all()
+            if entry.curriculum.programme_id
+        )
+        linked_programme_ids.update(
+            curriculum.programme_id
+            for curriculum in course.curricula.all()
+            if curriculum.programme_id
+        )
+        if course.curriculum_id and course.curriculum.programme_id:
+            linked_programme_ids.add(course.curriculum.programme_id)
+
+        matching_programme_ids = linked_programme_ids & programme_ids
+        if not linked_programme_ids:
+            matching_programme_ids = programme_departments.get(course.department_id, set())
+        for programme_id in matching_programme_ids:
+            courses_by_programme[programme_id].append(course)
+
+    return courses_by_programme
+
+
 def _student_curriculum(user):
     """Get the curriculum fixed to a student's entry cohort.
 
@@ -2132,33 +2190,41 @@ def _student_curriculum(user):
 
 def _student_course_catalog_queryset(student):
     curriculum = _student_curriculum(student)
-    if not curriculum:
+    if not curriculum and not student.programme_id:
         return Course.objects.none()
-    # Curriculum membership, rather than the course's owner department or a
-    # programme-specific copy, decides eligibility.  This permits a programme
-    # to use a course owned by another department in the same institution while
-    # retaining the tenant and cohort boundary.
-    entries = CurriculumCourse.objects.filter(curriculum=curriculum).select_related("curriculum")
+    # Curriculum membership or an explicit mapping to the student's own
+    # programme decides eligibility. This permits a programme to use a course
+    # owned by another department while keeping the tenant and cohort boundary.
+    entries = (
+        CurriculumCourse.objects.filter(curriculum=curriculum).select_related("curriculum")
+        if curriculum else CurriculumCourse.objects.none()
+    )
     # Expose the programme curriculum's values alongside the shared catalogue
     # course.  ``Course.level`` remains a legacy/default value and must not
     # make a programme that places the same course at another level display
     # the wrong information.
-    current_entry = CurriculumCourse.objects.filter(
-        curriculum=curriculum,
-        course_id=OuterRef("pk"),
+    current_entry = (
+        CurriculumCourse.objects.filter(curriculum=curriculum, course_id=OuterRef("pk"))
+        if curriculum else CurriculumCourse.objects.none()
     )
+    eligible_courses = Q(pk__in=[])
+    if curriculum:
+        eligible_courses |= (
+            Q(curriculum_entries__curriculum=curriculum)
+            | Q(curricula=curriculum)
+            | Q(curriculum=curriculum)
+        )
+    if student.programme_id:
+        # Admin-assigned programme courses remain available even when a
+        # programme does not yet have a current handbook curriculum.
+        eligible_courses |= Q(programmes=student.programme_id)
     queryset = Course.objects.select_related("department", "lecturer", "curriculum").prefetch_related(
         Prefetch("curriculum_entries", queryset=entries, to_attr="current_curriculum_entries")
     ).annotate(
         curriculum_level=Coalesce(Subquery(current_entry.values("level")[:1]), F("level")),
         curriculum_semester=Coalesce(Subquery(current_entry.values("semester")[:1]), F("semester")),
         curriculum_credit_units=Coalesce(Subquery(current_entry.values("credit_units")[:1]), F("credit_units")),
-    ).filter(
-        Q(curriculum_entries__curriculum=curriculum)
-        # Compatibility for pre-through-model curriculum records.
-        | Q(curricula=curriculum)
-        | Q(curricula__isnull=True, curriculum=curriculum)
-    )
+    ).filter(institution_id=student.institution_id).filter(eligible_courses)
     return queryset.distinct()
 
 
@@ -4186,10 +4252,11 @@ def student_courses(request):
             if any((faculty, department, programme, level, search)):
                 catalog_is_filtered = True
                 available_courses = _student_course_catalog_queryset(request.user)
-                if programme and programme.pk != request.user.programme_id:
-                    available_courses = available_courses.filter(
-                        _course_programme_filter(programme, request.user.institution_id)
-                    )
+                if programme:
+                    if programme.pk != request.user.programme_id:
+                        available_courses = available_courses.filter(
+                            _course_programme_filter(programme, request.user.institution_id)
+                        )
                 elif department:
                     available_courses = available_courses.filter(department=department)
                 elif faculty:
@@ -5622,11 +5689,14 @@ def hod_practical_manual(request):
 def hod_programmes(request):
     """Show only the programmes owned by the signed-in HOD's department."""
     department = hod_department_for(request)
-    programmes = Programme.objects.filter(department=department).annotate(
+    programmes = list(Programme.objects.filter(department=department).annotate(
         student_total=Count("students", distinct=True),
-        course_total=Count("courses", distinct=True),
         handbook_total=Count("handbooks", distinct=True),
-    ).order_by("name")
+    ).order_by("name"))
+    programme_courses = _programme_course_map(programmes)
+    for programme in programmes:
+        programme.programme_courses = programme_courses[programme.pk]
+        programme.course_total = len(programme.programme_courses)
     return render(request, "portal/hod_programmes.html", dashboard_context(
         request, "Programmes", department=department, programmes=programmes,
     ))
@@ -5673,6 +5743,7 @@ def hod_programme_detail(request, programme_id):
     student_search = request.GET.get("student_search", "").strip()
     students = _search_filter(students, student_search, "first_name", "last_name", "username", "id_number")
     handbooks = Handbook.objects.filter(programme=programme).order_by("-created_at")
+    programme_courses = _programme_course_map([programme])[programme.pk]
     return render(request, "portal/hod_programme_detail.html", dashboard_context(
         request,
         programme.name,
@@ -5682,6 +5753,7 @@ def hod_programme_detail(request, programme_id):
         students=students,
         student_search=student_search,
         handbooks=handbooks,
+        programme_courses=programme_courses,
         handbook_form=handbook_form,
     ))
 
@@ -6435,6 +6507,11 @@ def admin_programmes(request):
         programme_search,
         "name", "code", "award", "department__name", "department__code",
     )
+    programmes = list(programmes)
+    programme_courses = _programme_course_map(programmes)
+    for programme in programmes:
+        programme.programme_courses = programme_courses[programme.pk]
+        programme.course_total = len(programme.programme_courses)
     return render(request, "portal/admin_programmes.html", dashboard_context(
         request,
         "Programmes",

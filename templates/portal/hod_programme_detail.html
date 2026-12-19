@@ -21,8 +21,18 @@
         </form>
     </div>
     <div class="panel-card">
-        <div class="panel-head"><h2>Course registration</h2></div>
-        <p class="muted-note">Courses are assigned to programmes from the course catalogue. Students and lecturers can find departmental courses with the programme filter when registering.</p>
+        <div class="panel-head"><h2>Programme courses ({{ programme_courses|length }})</h2></div>
+        <p class="muted-note">These courses are assigned to this programme or are department-wide courses. Students and lecturers can find eligible courses from their Register Courses filters.</p>
+        <ul class="message-list">
+            {% for course in programme_courses %}
+                <li>
+                    <strong>{{ course.code }} — {{ course.title }}</strong><br>
+                    <span class="table-cell-subtext">Level {{ course.level }} · {{ course.department.name }}{% if not course.is_available %} · Unavailable{% endif %}</span>
+                </li>
+            {% empty %}
+                <li>No courses are assigned to this programme yet.</li>
+            {% endfor %}
+        </ul>
     </div>
 </section>
 
