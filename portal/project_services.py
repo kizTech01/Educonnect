@@ -900,6 +900,15 @@ def create_project_review(*, user, enrollment, kind, outcome, explanation, submi
         raise ValidationError("Choose a valid project review type and outcome.")
     if kind == ProjectReview.Kind.HUMAN_SCREENING_REVIEW:
         require_hod_department(user, enrollment.department_id)
+    elif kind == ProjectReview.Kind.OPENAI_PROJECT_REVIEW:
+        if user.has_role(User.Role.HOD):
+            require_hod_department(user, enrollment.department_id)
+        elif not user.has_role(User.Role.LECTURER) or not ProjectCoordinatorAssignment.all_objects.filter(
+            institution_id=user.institution_id,
+            department_id=enrollment.department_id,
+            lecturer=user,
+        ).exists():
+            raise PermissionDenied("Only this department's HOD or project coordinator may request an OpenAI project review.")
     elif kind in {ProjectReview.Kind.SUPERVISOR_FEEDBACK, ProjectReview.Kind.CORRECTIONS}:
         if not ProjectAssignment.all_objects.filter(
             institution_id=user.institution_id, enrollment=enrollment, supervisor=user, is_active=True

@@ -25,8 +25,9 @@
     {% if final_submission.screening_run.status == "screening_passed" or final_submission.screening_run.status == "approved" %}
     <form method="post" class="inline-form">
         {% csrf_token %}<input type="hidden" name="action" value="ai-coordinator-approval"><input type="hidden" name="submission_id" value="{{ final_submission.id }}"><input type="hidden" name="approved" value="yes">
-        <button class="ghost-btn small" type="submit">Approve using passed AI and plagiarism screening</button>
+        <button class="ghost-btn small" type="submit">Review with OpenAI and record its coordinator decision</button>
     </form>
+    <p class="muted-note">OpenAI reviews document completeness only. Copyleaks handles AI-authorship and plagiarism screening. OpenAI recommendations are recorded in the review history.</p>
     {% endif %}
 </section>
 {% endif %}

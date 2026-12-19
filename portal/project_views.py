@@ -50,6 +50,7 @@ from .project_screening import (
     receive_copyleaks_export_webhook,
     receive_copyleaks_webhook,
 )
+from .project_ai import review_final_project_with_openai
 from .project_services import (
     create_project_allocation_batch,
     create_project_review,
@@ -1039,16 +1040,42 @@ def project_hod_student_detail(request, enrollment_id):
                 if action == "ai-coordinator-approval" and approved:
                     run = latest_screening_run(submission)
                     if not run or run.status not in {ProjectScreeningRun.Status.PASSED, ProjectScreeningRun.Status.APPROVED}:
-                        raise ValidationError("AI-assisted approval is available only after screening passes.")
-                    reason = reason or (
-                        "Approved by the coordinator using the completed AI and plagiarism screening results. "
-                        "Screening passed under the active institution policy."
+                        raise ValidationError("OpenAI project review is available only after required screening passes.")
+                    ai_review = review_final_project_with_openai(submission)
+                    outcome_map = {
+                        "approve": ProjectReview.Outcome.APPROVED,
+                        "corrections": ProjectReview.Outcome.CORRECTIONS,
+                        "human_review": ProjectReview.Outcome.INCONCLUSIVE,
+                    }
+                    with transaction.atomic():
+                        create_project_review(
+                            user=request.user,
+                            enrollment=enrollment,
+                            submission=submission,
+                            kind=ProjectReview.Kind.OPENAI_PROJECT_REVIEW,
+                            outcome=outcome_map[ai_review["recommendation"]],
+                            explanation=ai_review["explanation"],
+                        )
+                        if ai_review["recommendation"] == "human_review":
+                            messages.warning(request, "OpenAI recommends human review. No coordinator approval was applied.")
+                            detail_route = "portal:project-hod-student-detail" if is_hod else "portal:project-coordinator-student-detail"
+                            return redirect(detail_route, enrollment_id=enrollment.pk)
+                        approved = ai_review["recommendation"] == "approve"
+                        reason = f"OpenAI completeness review: {ai_review['explanation']}"
+                        record_project_approval(
+                            user=request.user, enrollment=enrollment, submission=submission,
+                            kind=ProjectApproval.Kind.COORDINATOR, approved=approved, reason=reason,
+                        )
+                else:
+                    record_project_approval(
+                        user=request.user, enrollment=enrollment, submission=submission,
+                        kind=ProjectApproval.Kind.COORDINATOR, approved=approved, reason=reason,
                     )
-                record_project_approval(
-                    user=request.user, enrollment=enrollment, submission=submission,
-                    kind=ProjectApproval.Kind.COORDINATOR, approved=approved, reason=reason,
+                messages.success(
+                    request,
+                    "OpenAI recommendation and coordinator decision recorded."
+                    if action == "ai-coordinator-approval" else "Project coordinator decision recorded.",
                 )
-                messages.success(request, "Project coordinator decision recorded.")
             else:
                 raise ValidationError("Choose a valid project review action.")
         except (ValidationError, PermissionDenied) as exc:

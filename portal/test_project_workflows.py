@@ -1038,6 +1038,83 @@ class ProjectWorkflowTests(TestCase):
             kind__in=[ProjectApproval.Kind.DEPARTMENT, ProjectApproval.Kind.DEFENCE],
         ).exists())
 
+    def test_openai_review_records_its_project_decision_after_screening_and_supervisor_approval(self):
+        self.make_approved_topic_and_assignment()
+        submission = self.make_submission()
+        self.make_passed_screening(submission)
+        record_project_approval(
+            user=self.supervisor,
+            enrollment=self.enrollment,
+            submission=submission,
+            kind=ProjectApproval.Kind.SUPERVISOR,
+            approved=True,
+            reason="Supervisor reviewed the final version.",
+        )
+        self.client.force_login(self.hod)
+
+        with patch("portal.project_views.review_final_project_with_openai", return_value={
+            "recommendation": "approve",
+            "explanation": "The required sections and conclusion are present.",
+        }) as review:
+            response = self.client.post(reverse("portal:project-hod-student-detail", args=[self.enrollment.pk]), {
+                "action": "ai-coordinator-approval",
+                "submission_id": submission.pk,
+                "approved": "yes",
+            })
+
+        self.assertEqual(response.status_code, 302)
+        review.assert_called_once_with(submission)
+        coordinator_approval = ProjectApproval.all_objects.get(
+            enrollment=self.enrollment,
+            submission=submission,
+            kind=ProjectApproval.Kind.COORDINATOR,
+        )
+        self.assertTrue(coordinator_approval.approved)
+        self.assertIn("OpenAI completeness review", coordinator_approval.reason)
+        ai_review = ProjectReview.all_objects.get(
+            enrollment=self.enrollment,
+            submission=submission,
+            kind=ProjectReview.Kind.OPENAI_PROJECT_REVIEW,
+        )
+        self.assertEqual(ai_review.outcome, ProjectReview.Outcome.APPROVED)
+
+    def test_openai_uncertain_recommendation_does_not_approve_project(self):
+        self.make_approved_topic_and_assignment()
+        submission = self.make_submission()
+        self.make_passed_screening(submission)
+        record_project_approval(
+            user=self.supervisor,
+            enrollment=self.enrollment,
+            submission=submission,
+            kind=ProjectApproval.Kind.SUPERVISOR,
+            approved=True,
+            reason="Supervisor reviewed the final version.",
+        )
+        self.client.force_login(self.hod)
+
+        with patch("portal.project_views.review_final_project_with_openai", return_value={
+            "recommendation": "human_review",
+            "explanation": "The available text is not sufficient for a complete assessment.",
+        }):
+            response = self.client.post(reverse("portal:project-hod-student-detail", args=[self.enrollment.pk]), {
+                "action": "ai-coordinator-approval",
+                "submission_id": submission.pk,
+                "approved": "yes",
+            })
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(ProjectApproval.all_objects.filter(
+            enrollment=self.enrollment,
+            submission=submission,
+            kind=ProjectApproval.Kind.COORDINATOR,
+        ).exists())
+        ai_review = ProjectReview.all_objects.get(
+            enrollment=self.enrollment,
+            submission=submission,
+            kind=ProjectReview.Kind.OPENAI_PROJECT_REVIEW,
+        )
+        self.assertEqual(ai_review.outcome, ProjectReview.Outcome.INCONCLUSIVE)
+
     def test_copyleaks_export_positions_become_safe_passage_excerpts(self):
         document_text = "A" * 30 + "😀" + "same passage" + "B" * 30
         exported = {

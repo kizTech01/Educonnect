@@ -3182,6 +3182,7 @@ class ProjectReview(TimeStampedModel):
         SUPERVISOR_FEEDBACK = "supervisor_feedback", "Supervisor feedback"
         CORRECTIONS = "corrections", "Corrections required"
         HUMAN_SCREENING_REVIEW = "human_screening_review", "Academic screening review"
+        OPENAI_PROJECT_REVIEW = "openai_project_review", "OpenAI project completeness review"
         STUDENT_APPEAL = "student_appeal", "Student appeal"
         DEPARTMENTAL_DECISION = "departmental_decision", "Departmental validation"
 
