@@ -4808,18 +4808,35 @@ def lecturer_courses(request):
     if request.method == "POST":
         action = request.POST.get("action")
         if action == "register-course":
-            course = get_object_or_404(
-                _course_catalog_queryset(request.user).filter(
-                    institution_id=request.user.institution_id,
-                    lecturer__isnull=True,
-                    is_available=True,
-                ),
-                pk=request.POST.get("course_id"),
-            )
-            course.lecturer = request.user
-            course.save(update_fields=["lecturer", "updated_at"])
-            registration, created = LecturerCourseRegistration.objects.get_or_create(lecturer=request.user, course=course)
-            if created:
+            with transaction.atomic():
+                # Lock and re-check the catalogue row so two lecturers cannot
+                # both claim an unassigned course from a stale catalogue page.
+                course = get_object_or_404(
+                    _course_catalog_queryset().filter(
+                        institution_id=request.user.institution_id,
+                        is_available=True,
+                    ).select_for_update(),
+                    pk=request.POST.get("course_id"),
+                )
+                if course.lecturer_id and course.lecturer_id != request.user.id:
+                    messages.error(request, f"{course.code} has already been assigned to another lecturer.")
+                    return redirect(_redirect_with_query(request, "portal:lecturer-courses"))
+
+                if course.lecturer_id != request.user.id:
+                    course.lecturer = request.user
+                    course.save(update_fields=["lecturer", "updated_at"])
+
+                registration, created = LecturerCourseRegistration.objects.get_or_create(
+                    lecturer=request.user,
+                    course=course,
+                )
+                reactivated = not registration.is_active
+                if reactivated:
+                    registration.is_active = True
+                    registration.deactivated_at = None
+                    registration.save(update_fields=["is_active", "deactivated_at", "updated_at"])
+
+            if created or reactivated:
                 messages.success(request, "Course registered for your lecturer workspace.")
             else:
                 messages.info(request, "That course is already in your workspace.")

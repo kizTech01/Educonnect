@@ -1963,6 +1963,29 @@ class DashboardAndCourseFlowTests(TestCase):
         self.assertEqual(self.paid_course.lecturer, self.lecturer)
         self.assertTrue(LecturerCourseRegistration.objects.filter(lecturer=self.lecturer, course=self.paid_course).exists())
 
+    def test_lecturer_registration_reactivates_a_previously_deactivated_allocation(self):
+        self.paid_course.lecturer = None
+        self.paid_course.save(update_fields=["lecturer", "updated_at"])
+        registration = LecturerCourseRegistration.objects.create(
+            lecturer=self.lecturer,
+            course=self.paid_course,
+            is_active=False,
+            deactivated_at=timezone.now(),
+        )
+        self.client.force_login(self.lecturer)
+
+        response = self.client.post(
+            reverse("portal:lecturer-courses"),
+            {"action": "register-course", "course_id": self.paid_course.id},
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.paid_course.refresh_from_db()
+        registration.refresh_from_db()
+        self.assertEqual(self.paid_course.lecturer, self.lecturer)
+        self.assertTrue(registration.is_active)
+        self.assertIsNone(registration.deactivated_at)
+
     def test_blank_course_gateway_stays_unconfigured_until_admin_saves_keys(self):
         CoursePaymentGateway.objects.all().delete()
 
