@@ -1,6 +1,6 @@
 {% extends 'portal/dashboard_base.html' %}
 
-{% block title %}View Departmental Fees | Educonnect{% endblock %}
+{% block title %}View Departmental Associations | Educonnect{% endblock %}
 
 {% block dashboard_content %}
 <section class="split-layout">
@@ -19,7 +19,7 @@
         </div>
     </div>
     <div class="panel-card">
-        <div class="panel-head"><h2>{% if selected_department %}{{ selected_department.name }} Student Fees{% else %}Select a Department{% endif %}</h2></div>
+        <div class="panel-head"><h2>{% if selected_department %}{{ selected_department.name }} Student Associations{% else %}Select a Department{% endif %}</h2></div>
         {% if selected_department %}
             <p class="muted-note">Only the assigned HOD can change these fees.</p>
             <div class="message-list">

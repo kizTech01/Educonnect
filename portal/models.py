@@ -1789,6 +1789,7 @@ class NotificationRecipient(TimeStampedModel):
 
 
 class CoursePaymentGateway(TimeStampedModel):
+    """Legacy course gateway keys retained for old transaction callbacks only."""
     slug = models.CharField(max_length=30, default="courses")
     payment_url = models.URLField(blank=True)
     paystack_public_key = models.CharField(max_length=255, blank=True)
@@ -1829,7 +1830,7 @@ class DepartmentPaymentGateway(TimeStampedModel):
 
 
 class DepartmentCoursePaymentGateway(TimeStampedModel):
-    """Paystack credentials for paid courses belonging to one department."""
+    """Legacy paid-course keys retained for old transaction callbacks only."""
 
     department = models.OneToOneField(
         Department,

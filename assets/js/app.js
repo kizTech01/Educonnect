@@ -336,8 +336,10 @@ if (departmentalFeesScript && departmentalForm) {
     const formatCurrency = (value) => Number.parseFloat(value || 0).toFixed(2);
 
     const recalculateTotal = () => {
-        let total = Number.parseFloat(feeMap.departmental_fee || 0);
-        const checkedInputs = departmentalForm.querySelectorAll('input[type="radio"]:checked, input[type="checkbox"]:checked');
+        let total = Object.entries(feeMap).reduce((sum, [code, amount]) => {
+            return code === "acf" || code === "mssn" ? sum : sum + Number.parseFloat(amount || 0);
+        }, 0);
+        const checkedInputs = departmentalForm.querySelectorAll('input[type="radio"]:checked');
         checkedInputs.forEach((input) => {
             total += Number.parseFloat(feeMap[input.value] || 0);
         });

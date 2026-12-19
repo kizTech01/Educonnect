@@ -11,13 +11,11 @@ from .models import (
     CoursePayment,
     CourseStudentGroup,
     CourseStudentGroupMembership,
-    CoursePaymentGateway,
     CourseMaterial,
     Department,
     DepartmentLecturerUpload,
     CourseAllocationUpload,
     DepartmentPaymentGateway,
-    DepartmentCoursePaymentGateway,
     DepartmentalAssociation,
     DepartmentalFee,
     DepartmentalPayment,
@@ -67,12 +65,6 @@ class DepartmentAdmin(admin.ModelAdmin):
     list_display = ("name", "code", "faculty", "created_at")
     list_filter = ("faculty",)
     search_fields = ("name", "code", "faculty__name")
-
-
-@admin.register(DepartmentCoursePaymentGateway)
-class DepartmentCoursePaymentGatewayAdmin(admin.ModelAdmin):
-    list_display = ("department", "paystack_public_key", "updated_at")
-    search_fields = ("department__name", "department__code")
 
 
 @admin.register(Faculty)
@@ -163,12 +155,6 @@ class CourseStudentGroupAdmin(admin.ModelAdmin):
 class CourseStudentGroupMembershipAdmin(admin.ModelAdmin):
     list_display = ("group", "student", "created_at")
     search_fields = ("group__course__code", "group__name", "student__username", "student__id_number")
-
-
-@admin.register(CoursePaymentGateway)
-class CoursePaymentGatewayAdmin(admin.ModelAdmin):
-    list_display = ("slug", "is_configured", "updated_at")
-    search_fields = ("slug",)
 
 
 @admin.register(Timetable)

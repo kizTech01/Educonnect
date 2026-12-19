@@ -17,14 +17,12 @@ from .models import (
     Course,
     CurriculumCourse,
     CourseResult,
-    CoursePaymentGateway,
     CourseMaterial,
     Department,
     DepartmentLecturerUpload,
     CourseAllocationUpload,
     AcademicSession,
     DepartmentPaymentGateway,
-    DepartmentCoursePaymentGateway,
     DepartmentalAssociation,
     DepartmentalFee,
     DepartmentalPaymentDocument,
@@ -1592,30 +1590,6 @@ class DepartmentPaymentGatewayForm(StyledModelForm):
         return self.cleaned_data["paystack_secret_key"] or self.instance.paystack_secret_key
 
 
-class DepartmentCoursePaymentGatewayForm(StyledModelForm):
-    class Meta:
-        model = DepartmentCoursePaymentGateway
-        fields = ["paystack_public_key", "paystack_secret_key"]
-        widgets = {
-            "paystack_secret_key": forms.PasswordInput(),
-        }
-
-    def clean_paystack_secret_key(self):
-        return self.cleaned_data["paystack_secret_key"] or self.instance.paystack_secret_key
-
-
-class CoursePaymentGatewayForm(StyledModelForm):
-    class Meta:
-        model = CoursePaymentGateway
-        fields = ["paystack_public_key", "paystack_secret_key"]
-        widgets = {
-            "paystack_secret_key": forms.PasswordInput(),
-        }
-
-    def clean_paystack_secret_key(self):
-        return self.cleaned_data["paystack_secret_key"] or self.instance.paystack_secret_key
-
-
 class AcademicSessionForm(StyledModelForm):
     class Meta:
         model = AcademicSession
@@ -1895,6 +1869,12 @@ class DepartmentalAssociationForm(StyledModelForm):
         name = self.cleaned_data["name"]
         if self.department and DepartmentalAssociation.objects.filter(department=self.department, name__iexact=name).exists():
             raise forms.ValidationError("This department already has an association with that name.")
+        if self.department and DepartmentalAssociation.objects.filter(
+            department__isnull=True,
+            is_constant=True,
+            code=slugify(name),
+        ).exists():
+            raise forms.ValidationError("That name is reserved for a built-in association.")
         return name
 
 
@@ -1909,11 +1889,6 @@ class DepartmentalStudentPaymentForm(forms.Form):
     association_choice = forms.ChoiceField(
         choices=(),
         widget=forms.RadioSelect,
-    )
-    additional_associations = forms.MultipleChoiceField(
-        required=False,
-        choices=(),
-        widget=forms.CheckboxSelectMultiple,
     )
 
     def __init__(self, *args, session=None, fee_map=None, **kwargs):
@@ -1933,12 +1908,6 @@ class DepartmentalStudentPaymentForm(forms.Form):
             if self.is_bound and not self.data.get(self.add_prefix("association_choice")):
                 self.data = self.data.copy()
                 self.data[self.add_prefix("association_choice")] = default_association
-        optional_choices = [
-            (code, f"{fee.association.name} ({fee.amount})")
-            for code, fee in self.fee_map.items()
-            if code not in {"departmental_fee", "acf", "mssn"}
-        ]
-        self.fields["additional_associations"].choices = optional_choices
         for name, field in self.fields.items():
             widget = field.widget
             if isinstance(widget, (forms.RadioSelect, forms.CheckboxSelectMultiple)):

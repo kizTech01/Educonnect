@@ -143,7 +143,6 @@ from .forms import (
     ProgrammeForm,
     ProgrammeImportForm,
     DepartmentPaymentGatewayForm,
-    DepartmentCoursePaymentGatewayForm,
     DepartmentalAdditionalDocumentForm,
     DepartmentalDocumentReplacementForm,
     ExamCardAIConfigurationForm,
@@ -934,18 +933,9 @@ def department_payment_gateway_for_payment(department):
 
 
 def course_payment_gateway():
-    # Course checkout must use the credentials the admin saved for the current site.
-    # Do not silently seed fallback keys here, or the UI can look configured while
-    # payments still route through the wrong Paystack account.
+    """Return legacy global keys for verifying callbacks from older checkouts."""
     gateway, _ = CoursePaymentGateway.objects.get_or_create(slug="courses")
     return gateway
-
-
-def course_payment_gateway_for_department(department):
-    """Return the HOD-managed API for paid courses in one department."""
-    if not department:
-        return None
-    return DepartmentCoursePaymentGateway.objects.filter(department=department).first()
 
 
 ROLE_MODULES = {
@@ -1735,7 +1725,7 @@ def _sync_course_material_access_for_paid_course(student, course):
 
 
 DEPARTMENTAL_CONSTANTS = [
-    ("departmental_fee", "Departmental Fee"),
+    ("departmental_fee", "Departmental Association"),
     ("acf", "ACF"),
     ("mssn", "MSSN"),
 ]
@@ -1782,7 +1772,15 @@ def current_departmental_semester_label(reference_time=None):
 def fee_map_for_session(session, department):
     ensure_departmental_defaults()
     fee_map = {}
-    associations = departmental_associations_for_department(department)
+    associations = sorted(
+        departmental_associations_for_department(department),
+        key=lambda association: (
+            association.department_id is not None,
+            association.created_at,
+            association.name.casefold(),
+            association.pk,
+        ),
+    )
     for association in associations:
         fee, _ = DepartmentalFee.objects.get_or_create(
             session=session,
@@ -1790,7 +1788,12 @@ def fee_map_for_session(session, department):
             association=association,
             defaults={"amount": Decimal("0.00")},
         )
-        fee_map[association.code] = fee
+        key = association.code
+        if key in fee_map:
+            key = f"association_{association.pk}"
+        while key in fee_map:
+            key = f"{key}_required"
+        fee_map[key] = fee
     return fee_map
 
 
@@ -4095,11 +4098,23 @@ def student_departmental(request):
         elif existing_payment and existing_payment.is_paid:
             messages.info(request, "You have already completed departmental payment for the current session.")
         elif form.is_valid():
-            selected_codes = ["departmental_fee", form.cleaned_data["association_choice"], *form.cleaned_data["additional_associations"]]
+            selected_codes = [
+                code for code in fee_map
+                if code not in {"acf", "mssn"}
+            ]
+            selected_codes.append(form.cleaned_data["association_choice"])
             selected_fees = [fee_map[code] for code in selected_codes if code in fee_map]
+            unpriced_fees = [fee for fee in selected_fees if fee.amount <= 0]
+            if unpriced_fees:
+                names = ", ".join(fee.association.name for fee in unpriced_fees)
+                messages.error(
+                    request,
+                    f"Payment cannot start until the department sets a positive amount for: {names}.",
+                )
+                return redirect("portal:student-departmental")
             total_amount = sum((fee.amount for fee in selected_fees), Decimal("0.00"))
             if total_amount <= 0:
-                messages.error(request, "Departmental fees for your selection must be greater than zero before payment can start.")
+                messages.error(request, "Departmental association charges must be greater than zero before payment can start.")
                 return redirect("portal:student-departmental")
             summary = ", ".join(fee.association.name for fee in selected_fees)
             white_form = form.cleaned_data.get("white_form")
@@ -4184,7 +4199,7 @@ def student_departmental(request):
                     return _render_paystack_browser_checkout(
                         request,
                         title="Departmental Payment",
-                        checkout_heading="Pay Departmental Fees",
+                        checkout_heading="Pay Departmental Associations",
                         payment=payment,
                         checkout_label="Session",
                         checkout_value=session.name,
@@ -4310,14 +4325,14 @@ def student_courses(request):
             if course.is_free:
                 messages.info(request, "This course does not require payment.")
             else:
-                gateway = course_payment_gateway_for_department(course.department)
+                gateway = department_payment_gateway_for_payment(course.department)
                 if not gateway or not gateway.is_configured:
                     logger.warning(
                         "paystack_checkout_not_started workflow=course failure_kind=gateway_not_configured department_id=%s course_id=%s",
                         course.department_id,
                         course.pk,
                     )
-                    messages.error(request, f"The HOD has not configured a paid-course API for {course.department.name} yet.")
+                    messages.error(request, f"The departmental Paystack gateway for {course.department.name} has not been configured yet.")
                     return redirect(_redirect_with_query(request, "portal:student-courses"))
                 payment = _active_course_payment(request.user, course, current_session)
                 if payment is None:
@@ -6079,8 +6094,6 @@ def hod_departmental_apis(request):
     department = hod_department_for(request)
     gateway = ensure_department_gateway_credentials(department)
     form = DepartmentPaymentGatewayForm(instance=gateway)
-    course_gateway, _ = DepartmentCoursePaymentGateway.objects.get_or_create(department=department)
-    course_gateway_form = DepartmentCoursePaymentGatewayForm(instance=course_gateway)
     allocation_form = CourseAllocationUploadForm(department=department)
     handbook_form = HandbookForm(initial={"department": department})
     if request.method == "POST" and request.POST.get("action") == "upload-allocations":
@@ -6120,27 +6133,22 @@ def hod_departmental_apis(request):
                 messages.success(request, summary)
             return redirect("portal:hod-api-and-document")
             messages.error(request, f"Choose a valid handbook file. {' '.join(handbook_form.errors.get('file', []))}")
-    elif request.method == "POST" and request.POST.get("action") == "save-course-gateway":
-        course_gateway_form = DepartmentCoursePaymentGatewayForm(request.POST, instance=course_gateway)
-        if course_gateway_form.is_valid():
-            course_gateway_form.save()
-            messages.success(request, f"Paid-course Paystack settings updated for {department.name}.")
-            return redirect("portal:hod-api-and-document")
-        messages.error(request, "Please correct the paid-course gateway details and try again.")
-    elif request.method == "POST":
+    elif request.method == "POST" and request.POST.get("action", "") in {"", "save-department-gateway"}:
         form = DepartmentPaymentGatewayForm(request.POST, instance=gateway)
         if form.is_valid():
             form.save()
             messages.success(request, f"Departmental Paystack settings updated for {department.name}.")
             return redirect("portal:hod-api-and-document")
         messages.error(request, "Please correct the departmental gateway details and try again.")
+    elif request.method == "POST":
+        messages.error(request, "Choose a valid departmental payment action.")
+        return redirect("portal:hod-api-and-document")
 
     return render(request, "portal/hod_departmental_apis.html", dashboard_context(
         request,
         "Payment Link and Document",
         department=department,
         gateway_form=form,
-        course_gateway_form=course_gateway_form,
         allocation_form=allocation_form,
         handbook_form=handbook_form,
     ))
@@ -6148,7 +6156,7 @@ def hod_departmental_apis(request):
 
 @role_required(User.Role.ADMIN)
 def admin_course_api(request):
-    messages.info(request, "Paid-course APIs are configured by each department's HOD.")
+    messages.info(request, "Paid courses use their department's departmental Paystack gateway.")
     return redirect("portal:admin-dashboard")
 
 
@@ -6178,7 +6186,7 @@ def admin_departmental_fees(request):
 
     context = dashboard_context(
         request,
-        "View Departmental Fees",
+        "View Departmental Associations",
         departments=departments,
         selected_department=selected_department,
         session_fee_rows=session_fee_rows,
@@ -6211,6 +6219,16 @@ def hod_departmental_fees(request):
     elif request.method == "POST" and request.POST.get("action") == "create-association":
         association_form = DepartmentalAssociationForm(request.POST, department=department)
         if association_form.is_valid():
+            if DepartmentalPayment.objects.filter(
+                department=department,
+                session=session,
+                status__in=(DepartmentalPayment.Status.PENDING, DepartmentalPayment.Status.PAID),
+            ).exists():
+                messages.error(
+                    request,
+                    "Required associations must be set before students start paying for the current session.",
+                )
+                return redirect("portal:hod-departmental-fees")
             association = association_form.save(commit=False)
             association.department = department
             association.is_constant = False
@@ -6222,7 +6240,10 @@ def hod_departmental_fees(request):
                     association=association,
                     defaults={"amount": Decimal("0")},
                 )
-            messages.success(request, f"{association.name} is ready to price for {department.name}.")
+            messages.success(
+                request,
+                f"{association.name} is now required for {department.name} students. Set a positive amount before payment can continue.",
+            )
             return redirect("portal:hod-departmental-fees")
     elif request.method == "POST":
         fees_by_association_id = {fee.association_id: fee for fee in fee_map.values()}
@@ -6247,7 +6268,7 @@ def hod_departmental_fees(request):
 
     return render(request, "portal/hod_departmental_fees.html", dashboard_context(
         request,
-        "Set Departmental Fees",
+        "Set Departmental Associations",
         department=department,
         current_academic_session=session,
         fee_map=fee_map,

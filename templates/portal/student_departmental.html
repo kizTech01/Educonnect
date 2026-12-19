@@ -78,13 +78,18 @@
                 <div class="detail-card">
                     <h3>Fee Breakdown</h3>
                     <div class="message-list">
-                        <div class="message-item shell">
-                            <div>
-                                <strong>{{ fee_map.departmental_fee.association.name }}</strong>
-                                <span>Required</span>
-                            </div>
-                            <span class="status-pill success">{{ fee_map.departmental_fee.amount }}</span>
-                        </div>
+                        <strong>Required Associations</strong>
+                        {% for code, fee in fee_map.items %}
+                            {% if code != "acf" and code != "mssn" %}
+                                <div class="message-item shell">
+                                    <div>
+                                        <strong>{{ fee.association.name }}</strong>
+                                        <span>Required</span>
+                                    </div>
+                                    <span class="status-pill success">{{ fee.amount }}</span>
+                                </div>
+                            {% endif %}
+                        {% endfor %}
                         <div class="radio-group">
                             <strong>Select one association</strong>
                             {{ departmental_form.association_choice.errors }}
@@ -95,18 +100,6 @@
                                 </label>
                             {% endfor %}
                         </div>
-                        {% if departmental_form.additional_associations %}
-                            <div class="checkbox-group">
-                                <strong>Additional Associations</strong>
-                                {{ departmental_form.additional_associations.errors }}
-                                {% for option in departmental_form.additional_associations %}
-                                    <label class="option-row" data-fee-option>
-                                        {{ option.tag }}
-                                        <span>{{ option.choice_label }}</span>
-                                    </label>
-                                {% endfor %}
-                            </div>
-                        {% endif %}
                     </div>
                     <p class="departmental-total">
                         Total Amount Payable:

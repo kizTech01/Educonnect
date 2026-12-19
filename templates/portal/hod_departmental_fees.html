@@ -1,17 +1,17 @@
 {% extends 'portal/dashboard_base.html' %}
 
-{% block title %}Set Departmental Fees | Educonnect{% endblock %}
+{% block title %}Set Departmental Associations | Educonnect{% endblock %}
 
 {% block dashboard_content %}
 <section class="panel-card">
     <div class="panel-head">
-        <h2>{{ department.name }} Fee Setup</h2>
+        <h2>{{ department.name }} Association Setup</h2>
         <span class="status-pill success">{{ current_academic_session.name }}</span>
     </div>
     <form method="post" class="stack-form">
         {% csrf_token %}
         <input type="hidden" name="action" value="create-association">
-        <p class="muted-note">Create an association that only students in {{ department.name }} will pay.</p>
+        <p class="muted-note">New associations are required for {{ department.name }} students. Create them before current-session payments begin, then set a positive fee for each session.</p>
         <label>{{ association_form.name.label }} {{ association_form.name }} {{ association_form.name.errors }}</label>
         <button type="submit" class="ghost-btn">Create New Association</button>
     </form>

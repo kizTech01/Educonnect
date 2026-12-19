@@ -766,11 +766,6 @@ class DashboardAndCourseFlowTests(TestCase):
             paystack_public_key="pk_test_course",
             paystack_secret_key="sk_test_course",
         )
-        DepartmentCoursePaymentGateway.objects.create(
-            department=self.department,
-            paystack_public_key="pk_test_course",
-            paystack_secret_key="sk_test_course",
-        )
         DepartmentPaymentGateway.objects.create(
             department=self.department,
             paystack_public_key="pk_test_department",
@@ -781,7 +776,7 @@ class DashboardAndCourseFlowTests(TestCase):
             self.session.is_current = True
             self.session.save(update_fields=["is_current", "updated_at"])
         for code, name, amount in [
-            ("departmental_fee", "Departmental Fee", Decimal("3000.00")),
+            ("departmental_fee", "Departmental Association", Decimal("3000.00")),
             ("acf", "ACF", Decimal("1000.00")),
             ("mssn", "MSSN", Decimal("1000.00")),
         ]:
@@ -2302,9 +2297,11 @@ class DashboardAndCourseFlowTests(TestCase):
             },
         )
         self.assertRedirects(course_api_response, reverse("portal:hod-api-and-document"))
-        course_gateway = DepartmentCoursePaymentGateway.objects.get(department=self.department)
-        self.assertEqual(course_gateway.paystack_public_key, "pk_course_hod")
-        self.assertEqual(course_gateway.paystack_secret_key, "sk_course_hod")
+        self.assertFalse(DepartmentCoursePaymentGateway.objects.filter(department=self.department).exists())
+        gateway.refresh_from_db()
+        self.assertEqual(gateway.paystack_public_key, "pk_hod")
+        self.assertEqual(gateway.paystack_secret_key, "sk_hod")
+        self.assertNotContains(self.client.get(reverse("portal:hod-api-and-document")), "Paid Course API")
 
         public_key_only_response = self.client.post(
             reverse("portal:hod-api-and-document"),
@@ -2850,13 +2847,13 @@ class DashboardAndCourseFlowTests(TestCase):
         self.assertContains(materials_response, 'data-payment-submit')
 
     @patch("portal.views.initialize_paystack_transaction")
-    def test_paid_course_payment_prefers_its_department_course_api(self, initialize_paystack_transaction):
-        initialize_paystack_transaction.return_value = {"authorization_url": "https://checkout.paystack.com/department-course"}
-        DepartmentCoursePaymentGateway.objects.update_or_create(
+    def test_paid_course_payment_uses_departmental_api(self, initialize_paystack_transaction):
+        initialize_paystack_transaction.return_value = {"authorization_url": "https://checkout.paystack.com/department"}
+        DepartmentPaymentGateway.objects.update_or_create(
             department=self.department,
             defaults={
-                "paystack_public_key": "pk_department_course",
-                "paystack_secret_key": "sk_department_course",
+                "paystack_public_key": "pk_department",
+                "paystack_secret_key": "sk_department",
             },
         )
         self.client.force_login(self.student)
@@ -2867,11 +2864,11 @@ class DashboardAndCourseFlowTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(response.url, "https://checkout.paystack.com/department-course")
-        self.assertEqual(initialize_paystack_transaction.call_args.kwargs["secret_key"], "sk_department_course")
+        self.assertEqual(response.url, "https://checkout.paystack.com/department")
+        self.assertEqual(initialize_paystack_transaction.call_args.kwargs["secret_key"], "sk_department")
 
-    def test_paid_course_payment_requires_its_department_hod_api(self):
-        DepartmentCoursePaymentGateway.objects.filter(department=self.department).delete()
+    def test_paid_course_payment_requires_its_departmental_gateway(self):
+        DepartmentPaymentGateway.objects.filter(department=self.department).delete()
         self.client.force_login(self.student)
 
         with self.assertLogs("portal.views", level="WARNING") as captured_logs:
@@ -2881,7 +2878,7 @@ class DashboardAndCourseFlowTests(TestCase):
                 follow=True,
             )
 
-        self.assertContains(response, "The HOD has not configured a paid-course API")
+        self.assertContains(response, "The departmental Paystack gateway")
         self.assertIn("failure_kind=gateway_not_configured", " ".join(captured_logs.output))
 
     @patch("portal.views.initialize_paystack_transaction")
@@ -3021,7 +3018,7 @@ class DashboardAndCourseFlowTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Open Paystack")
-        self.assertContains(response, "Pay Departmental Fees")
+        self.assertContains(response, "Pay Departmental Associations")
         self.assertContains(response, "Paystack could not be reached from the server")
 
     @patch("portal.views.initialize_paystack_transaction")

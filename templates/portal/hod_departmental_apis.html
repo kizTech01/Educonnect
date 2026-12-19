@@ -8,21 +8,11 @@
     <div class="panel-head"><h2>{{ department.name }} Gateway Setup</h2></div>
     <form method="post" class="stack-form">
         {% csrf_token %}
-        <p class="muted-note">These Paystack keys are used only for departmental payments made by {{ department.name }} students.</p>
+        <input type="hidden" name="action" value="save-department-gateway">
+        <p class="muted-note">These Paystack keys process departmental association fees and every non-free course payment for {{ department.name }}.</p>
         <label>Public key {{ gateway_form.paystack_public_key }} {{ gateway_form.paystack_public_key.errors }}</label>
         <label>Secret key {{ gateway_form.paystack_secret_key }} {{ gateway_form.paystack_secret_key.errors }}</label>
         <button type="submit" class="primary-btn">Save Department Gateway</button>
-    </form>
-</section>
-<section class="panel-card">
-    <div class="panel-head"><h2>Paid Course API</h2></div>
-    <form method="post" class="stack-form">
-        {% csrf_token %}
-        <input type="hidden" name="action" value="save-course-gateway">
-        <p class="muted-note">These Paystack keys apply to every paid course in {{ department.name }}. Free courses never use this API.</p>
-        <label>Public key {{ course_gateway_form.paystack_public_key }} {{ course_gateway_form.paystack_public_key.errors }}</label>
-        <label>Secret key {{ course_gateway_form.paystack_secret_key }} {{ course_gateway_form.paystack_secret_key.errors }}</label>
-        <button type="submit" class="primary-btn">Save Paid Course API</button>
     </form>
 </section>
 <section class="panel-card">
