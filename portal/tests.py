@@ -1554,7 +1554,7 @@ class DashboardAndCourseFlowTests(TestCase):
         self.assertTrue(filtered_response.context["catalog_is_filtered"])
         self.assertContains(filtered_response, 'name="action" value="pay-course"', html=False)
 
-    def test_student_profile_and_course_filter_show_only_their_programme(self):
+    def test_profile_stays_assigned_programme_scoped_and_course_filter_lists_programmes(self):
         assigned_programme = Programme.objects.create(
             department=self.department,
             name="Computer Science",
@@ -1576,11 +1576,16 @@ class DashboardAndCourseFlowTests(TestCase):
             list(profile_response.context["form"].fields["programme"].queryset),
             [assigned_programme],
         )
-        self.assertEqual(
+        self.assertCountEqual(
             list(course_response.context["filter_form"].fields["programme"].queryset),
-            [assigned_programme],
+            [assigned_programme, other_programme],
         )
-        self.assertNotIn(other_programme, course_response.context["filter_form"].fields["programme"].queryset)
+        self.assertEqual(
+            course_response.context["filter_form"].fields["programme"].widget.attrs[
+                "data-programme-filter-department"
+            ],
+            "true",
+        )
 
     def test_student_course_filter_combines_search_and_level(self):
         self.client.force_login(self.student)

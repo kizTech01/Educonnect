@@ -192,6 +192,7 @@ if (programmeOptionsNode && departmentOptionsNode) {
         const department = selects.find((item) => item.name.endsWith("department"));
         const programme = selects.find((item) => item.name.endsWith("programme"));
         if (!department) return;
+        const programmeField = programme?.closest("[data-programme-filter-field]");
         const allowedProgrammeIds = new Set(
             Array.from(programme?.options || []).map((item) => item.value).filter(Boolean),
         );
@@ -213,17 +214,27 @@ if (programmeOptionsNode && departmentOptionsNode) {
             const selected = new Set(Array.from(programme.selectedOptions).map((item) => item.value));
             const departmentId = department.value;
             const independentProgrammeFilter = programme.dataset.independentProgrammeFilter === "true";
+            const showProgrammesWithoutDepartment = programme.dataset.programmeFilterDepartment === "true";
             const options = independentProgrammeFilter
                 ? programmeOptions.filter((item) => allowedProgrammeIds.has(String(item.id)))
                 : (departmentId
-                    ? programmeOptions.filter((item) => String(item.department_id) === departmentId)
-                    : []);
+                    ? programmeOptions.filter((item) => (
+                        String(item.department_id) === departmentId
+                        && allowedProgrammeIds.has(String(item.id))
+                    ))
+                    : (showProgrammesWithoutDepartment
+                        ? programmeOptions.filter((item) => allowedProgrammeIds.has(String(item.id)))
+                        : []));
             programme.replaceChildren();
             if (!programme.multiple) programme.add(new Option("All programmes", ""));
             options.forEach((item) => programme.add(new Option(
                 `${item.name} (${item.code})`, item.id, selected.has(String(item.id)), selected.has(String(item.id)),
             )));
-            programme.disabled = (!departmentId && !independentProgrammeFilter) || !options.length;
+            programme.disabled = (
+                (!departmentId && !independentProgrammeFilter && !showProgrammesWithoutDepartment)
+                || !options.length
+            );
+            if (programmeField) programmeField.hidden = Boolean(departmentId && !options.length);
         };
         faculty?.addEventListener("change", () => {
             updateDepartments();

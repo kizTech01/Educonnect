@@ -11,7 +11,7 @@
         <p class="muted-note">Courses in your programme curriculum are shown. You may register courses from any level; use the level filter to narrow the list. Paid courses register automatically once Paystack confirms payment.</p>
         <form method="get" class="stack-form">
             <label>Department {{ filter_form.department }} {{ filter_form.department.errors }}</label>
-            <label>Programme {{ filter_form.programme }} {{ filter_form.programme.errors }}</label>
+            <label data-programme-filter-field>Programme {{ filter_form.programme }} {{ filter_form.programme.errors }}</label>
             <label>Level {{ filter_form.level }} {{ filter_form.level.errors }}</label>
             <label>Search {{ filter_form.search }} {{ filter_form.search.errors }}</label>
         <button type="submit" class="primary-btn small">Filter Courses</button>

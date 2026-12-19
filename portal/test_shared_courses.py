@@ -121,9 +121,16 @@ class SharedCourseCurriculumTests(TestCase):
         )
 
         self.client.force_login(student)
-        response = self.client.get(reverse("portal:student-courses"), {"programme": self.cyber_security.pk})
+        response = self.client.get(reverse("portal:student-courses"), {
+            "department": self.department.pk,
+            "programme": self.cyber_security.pk,
+        })
 
         self.assertEqual(response.status_code, 200)
+        self.assertCountEqual(
+            response.context["filter_form"].fields["programme"].queryset,
+            [self.computer_science, self.cyber_security],
+        )
         self.assertContains(response, course.code)
         self.assertNotContains(response, "CSC201")
         registration_response = self.client.post(reverse("portal:student-courses"), {
@@ -178,6 +185,48 @@ class SharedCourseCurriculumTests(TestCase):
 
         self.assertEqual(filtered_page.status_code, 200)
         self.assertContains(filtered_page, shared_course.code)
+
+    def test_department_without_programmes_keeps_programme_filter_empty(self):
+        self._upload(self.cyber_security, b"CYB301 Network Security 300 3 units")
+        no_programme_department = Department.objects.create(
+            institution=self.department.institution,
+            name="General Studies",
+            code="GST",
+        )
+        shared_course = Course.objects.create(
+            department=no_programme_department,
+            academic_session=self.session,
+            code="GST101",
+            title="Study Skills",
+            level="100",
+            is_free=True,
+        )
+        curriculum = Curriculum.objects.get(
+            department=self.department,
+            programme=self.cyber_security,
+            effective_session=self.session,
+        )
+        CurriculumCourse.objects.create(
+            curriculum=curriculum,
+            course=shared_course,
+            level="100",
+            credit_units=2,
+        )
+        student = User.objects.create_user(
+            username="no-programme-department-student", password="pass1234", role=User.Role.STUDENT,
+            department=self.department, programme=self.cyber_security, level="300",
+            id_number="CYB-NOPROG-1", email="no-programme@example.com",
+        )
+
+        self.client.force_login(student)
+        response = self.client.get(reverse("portal:student-courses"), {
+            "department": no_programme_department.pk,
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["filter_form"].is_valid())
+        self.assertFalse(response.context["filter_form"].fields["programme"].queryset.exists())
+        self.assertContains(response, shared_course.code)
 
     def test_lecturer_can_combine_course_department_and_shared_programme_filters(self):
         other_department = Department.objects.create(

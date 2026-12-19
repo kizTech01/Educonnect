@@ -700,25 +700,30 @@ class StudentCourseFilterForm(forms.Form):
                     if student.department_id
                     else Department.objects.none()
                 )
-            self.fields["programme"].queryset = Programme.objects.filter(
-                department_id=student.department_id,
+            programme_queryset = Programme.objects.filter(
+                institution_id=student.institution_id,
                 is_active=True,
-            ) if student.department_id else Programme.objects.none()
-            # The course catalogue is already constrained to the student's
-            # curriculum.  Keeping this selector on the assigned programme
-            # makes that boundary clear and prevents a misleading filter for
-            # another programme in the same department.
+            )
+            # Programme choices follow the selected course-owning department.
+            # With no department selected, keep the tenant's active programmes
+            # available so students can still use programme as a standalone
+            # filter. The resulting catalogue remains limited to the student's
+            # assigned curriculum below.
+            department_value = self.data.get(self.add_prefix("department")) if self.is_bound else None
+            if department_value:
+                if self.fields["department"].queryset.filter(pk=department_value).exists():
+                    programme_queryset = programme_queryset.filter(department_id=department_value)
+                else:
+                    programme_queryset = Programme.objects.none()
+            self.fields["programme"].queryset = programme_queryset
             if student.programme_id:
-                self.fields["programme"].queryset = self.fields["programme"].queryset.filter(
-                    pk=student.programme_id
-                )
                 self.initial.setdefault("programme", student.programme_id)
         # A programme curriculum can include shared courses owned by another
         # department. Do not preselect the student's department, which would
         # silently hide those rows from the initial filter.
         self.fields["department"].empty_label = "All departments"
         self.fields["programme"].empty_label = "All programmes"
-        self.fields["programme"].widget.attrs["data-independent-programme-filter"] = "true"
+        self.fields["programme"].widget.attrs["data-programme-filter-department"] = "true"
         self.fields["search"].widget.attrs["placeholder"] = "Course code, title, or lecturer"
         for field in self.fields.values():
             if not isinstance(field.widget, forms.HiddenInput):
