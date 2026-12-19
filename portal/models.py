@@ -2888,17 +2888,32 @@ class ProjectCoordinatorAssignment(TimeStampedModel):
 
 
 class ProjectSubmissionDeadline(TimeStampedModel):
-    """Submission cutoff selected by the HOD for one project course/session."""
+    """Submission cutoff selected by the HOD for a department/session."""
 
     department = models.ForeignKey(Department, on_delete=models.CASCADE, related_name="project_submission_deadlines")
-    course = models.ForeignKey(Course, on_delete=models.CASCADE, related_name="project_submission_deadlines")
+    course = models.ForeignKey(
+        Course,
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        related_name="project_submission_deadlines",
+    )
     session = models.ForeignKey(AcademicSession, on_delete=models.CASCADE, related_name="project_submission_deadlines")
     deadline = models.DateTimeField()
     set_by = models.ForeignKey("User", on_delete=models.PROTECT, related_name="project_submission_deadlines_set")
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(fields=["institution", "course", "session"], name="uniq_proj_deadline_scope"),
+            models.UniqueConstraint(
+                fields=["institution", "course", "session"],
+                condition=models.Q(course__isnull=False),
+                name="uniq_proj_deadline_course_scope",
+            ),
+            models.UniqueConstraint(
+                fields=["institution", "department", "session"],
+                condition=models.Q(course__isnull=True),
+                name="uniq_proj_deadline_dept_scope",
+            ),
         ]
         indexes = [models.Index(fields=["institution", "department", "session", "deadline"], name="proj_deadline_idx")]
 

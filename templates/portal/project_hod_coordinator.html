@@ -58,16 +58,15 @@
 </section>
 
 <section class="panel-card">
-    <div class="panel-head"><div><h2>Project submission deadlines</h2><p class="muted-note">A due deadline closes new project uploads for the selected course and academic session.</p></div></div>
+    <div class="panel-head"><div><h2>Project submission deadlines</h2><p class="muted-note">This department and session deadline applies to project submissions from students registered in eligible final-year project courses here.</p></div></div>
     <form method="post" class="inline-form">
         {% csrf_token %}<input type="hidden" name="action" value="set-deadline"><input type="hidden" name="department_id" value="{{ project_department.id }}">
-        <label for="deadline-course">Project course</label><select id="deadline-course" name="course_id" required><option value="">Select a course</option>{% for course in project_courses %}<option value="{{ course.id }}">{{ course.code }} · {{ course.title }}</option>{% endfor %}</select>
         <label for="deadline-session">Academic session</label><select id="deadline-session" name="session_id" required>{% for session in project_sessions %}<option value="{{ session.id }}" {% if project_session.id == session.id %}selected{% endif %}>{{ session.name }}</option>{% endfor %}</select>
         <label for="project-submission-deadline">Submission deadline</label><input id="project-submission-deadline" type="datetime-local" name="deadline">
-        <button class="primary-btn small" type="submit">Save deadline</button><span class="muted-note">Leave the date blank to clear the deadline.</span>
+        <button class="primary-btn small" type="submit">Save deadline</button><span class="muted-note">Leave the date blank to clear the department deadline. Older course-specific deadlines remain in effect if no department deadline is set.</span>
     </form>
-    <div class="table-wrap"><table><thead><tr><th>Course</th><th>Session</th><th>Deadline</th><th>Set by</th></tr></thead><tbody>
-        {% for item in project_deadlines %}<tr><td>{{ item.course.code }} · {{ item.course.title }}</td><td>{{ item.session.name }}</td><td>{{ item.deadline|date:"M j, Y H:i" }}</td><td>{{ item.set_by.full_name }}</td>{% empty %}<tr><td colspan="4">No project submission deadlines have been set.</td></tr>{% endfor %}
+    <div class="table-wrap"><table><thead><tr><th>Applies to</th><th>Session</th><th>Deadline</th><th>Set by</th></tr></thead><tbody>
+        {% for item in project_deadlines %}<tr><td>{% if item.course %}{{ item.course.code }} · {{ item.course.title }}{% else %}All eligible project courses in this department{% endif %}</td><td>{{ item.session.name }}</td><td>{{ item.deadline|date:"M j, Y H:i" }}</td><td>{{ item.set_by.full_name }}</td>{% empty %}<tr><td colspan="4">No project submission deadlines have been set.</td></tr>{% endfor %}
     </tbody></table></div>
 </section>
 

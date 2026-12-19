@@ -11,6 +11,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
+from pypdf import PdfWriter
 
 from .models import (
     AcademicSession,
@@ -23,6 +24,7 @@ from .models import (
     ProjectCoordinatorAssignment,
     ProjectEnrollment,
     ProjectGuideline,
+    ProjectGuidelineDownload,
     ProjectPolicy,
     ProjectProposedAssignment,
     ProjectProviderResult,
@@ -1276,25 +1278,103 @@ class ProjectWorkflowTests(TestCase):
     def test_hod_deadline_closes_student_project_uploads_after_due_time(self):
         due_at = timezone.now() - timedelta(minutes=1)
         self.client.force_login(self.hod)
+        page = self.client.get(reverse("portal:project-hod-coordinator"))
+        self.assertEqual(page.status_code, 200)
+        self.assertNotContains(page, "deadline-course")
         response = self.client.post(reverse("portal:project-hod-coordinator"), {
             "action": "set-deadline",
-            "course_id": self.course.pk,
             "session_id": self.session.pk,
             "deadline": timezone.localtime(due_at).strftime("%Y-%m-%dT%H:%M"),
         })
 
         self.assertEqual(response.status_code, 302)
-        self.assertTrue(ProjectSubmissionDeadline.all_objects.filter(
-            institution=self.institution, course=self.course, session=self.session,
-        ).exists())
+        deadline = ProjectSubmissionDeadline.all_objects.get(
+            institution=self.institution, department=self.department,
+            course__isnull=True, session=self.session,
+        )
+        self.assertEqual(deadline.deadline.replace(second=0, microsecond=0), due_at.replace(second=0, microsecond=0))
+
+        other_project_course = Course.objects.create(
+            department=self.department,
+            academic_session=self.session,
+            code="PRJ501",
+            title="Department Project Studio",
+            level="500",
+        )
+        StudentCourseRegistration.objects.create(
+            institution=self.institution,
+            student=self.student,
+            course=other_project_course,
+            session=self.session,
+            registered_by=self.student,
+        )
+        other_enrollment = enrollment_for_registered_student(self.student, other_project_course, self.session)
 
         self.client.force_login(self.student)
-        response = self.client.post(reverse("portal:student-project-home"), {
+        payload = {
             "action": "upload-document",
             "enrollment_id": self.enrollment.pk,
             "kind": ProjectSubmission.Kind.FINAL,
             "document": SimpleUploadedFile("project.pdf", b"too late", content_type="application/pdf"),
-        })
+        }
+        response = self.client.post(reverse("portal:student-project-home"), payload)
 
         self.assertEqual(response.status_code, 302)
         self.assertFalse(ProjectSubmission.all_objects.filter(enrollment=self.enrollment).exists())
+        payload["enrollment_id"] = other_enrollment.pk
+        payload["document"] = SimpleUploadedFile("project.pdf", b"too late", content_type="application/pdf")
+        response = self.client.post(reverse("portal:student-project-home"), payload)
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(ProjectSubmission.all_objects.filter(enrollment=other_enrollment).exists())
+
+    def test_final_year_student_can_download_hod_guideline_from_project_menu(self):
+        ProjectPolicy.all_objects.update_or_create(
+            institution=self.institution,
+            defaults={"enabled": False},
+        )
+        pdf = BytesIO()
+        writer = PdfWriter()
+        writer.add_blank_page(width=72, height=72)
+        writer.write(pdf)
+
+        self.client.force_login(self.hod)
+        upload_response = self.client.post(reverse("portal:project-hod-coordinator"), {
+            "action": "upload-guideline",
+            "department_id": self.department.pk,
+            "session_id": self.session.pk,
+            "title": "Final year project guide",
+            "guideline": SimpleUploadedFile("project-guide.pdf", pdf.getvalue(), content_type="application/pdf"),
+        })
+        self.assertEqual(upload_response.status_code, 302)
+        guideline = ProjectGuideline.all_objects.get(
+            institution=self.institution,
+            department=self.department,
+            session=self.session,
+            is_active=True,
+        )
+
+        try:
+            self.client.force_login(self.student)
+            project_page = self.client.get(reverse("portal:student-project-home"))
+            self.assertEqual(project_page.status_code, 200)
+            self.assertContains(project_page, guideline.title)
+            self.assertContains(
+                project_page,
+                reverse("portal:project-guideline-download", args=[guideline.pk]),
+            )
+            download = self.client.get(reverse("portal:project-guideline-download", args=[guideline.pk]))
+            self.assertEqual(download.status_code, 200)
+            self.assertTrue(b"".join(download.streaming_content).startswith(b"%PDF-"))
+            self.assertTrue(ProjectGuidelineDownload.all_objects.filter(
+                guideline=guideline, student=self.student,
+            ).exists())
+
+            non_final_year_student = self.make_student("project-non-final-year", level="400")
+            self.client.force_login(non_final_year_student)
+            self.assertEqual(self.client.get(reverse("portal:student-project-home")).status_code, 403)
+            self.assertEqual(
+                self.client.get(reverse("portal:project-guideline-download", args=[guideline.pk])).status_code,
+                403,
+            )
+        finally:
+            guideline.file.delete(save=False)

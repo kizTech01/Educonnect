@@ -233,13 +233,25 @@ def _submit_topic(request, enrollment):
                 target=f"/project/supervisor/{enrollment.pk}/", dedupe_key=f"project-topic:{topic.pk}:supervisor")
 
 
+def _project_submission_deadline(enrollment, *, lock=False):
+    deadlines = ProjectSubmissionDeadline.all_objects.filter(
+        institution_id=enrollment.institution_id,
+        department_id=enrollment.department_id,
+        session_id=enrollment.session_id,
+    )
+    if lock:
+        deadlines = deadlines.select_for_update()
+    # Department deadlines are authoritative; retain support for historical
+    # course-scoped deadlines when no department-wide deadline has been set.
+    return (
+        deadlines.filter(course__isnull=True).first()
+        or deadlines.filter(course_id=enrollment.project_course_id).first()
+    )
+
+
 def _submit_project_document(request, enrollment):
     policy = project_policy(enrollment.institution_id) or ProjectPolicy(institution_id=enrollment.institution_id)
-    deadline = ProjectSubmissionDeadline.all_objects.filter(
-        institution_id=enrollment.institution_id,
-        course_id=enrollment.project_course_id,
-        session_id=enrollment.session_id,
-    ).first()
+    deadline = _project_submission_deadline(enrollment)
     if deadline and timezone.now() >= deadline.deadline:
         raise ValidationError("The submission deadline for this project course has passed. New uploads are closed.")
     assignment = _current_assignment(enrollment)
@@ -259,11 +271,7 @@ def _submit_project_document(request, enrollment):
     digest = hashlib.sha256(content).hexdigest()
     with transaction.atomic():
         current = ProjectEnrollment.all_objects.select_for_update().get(pk=enrollment.pk)
-        locked_deadline = ProjectSubmissionDeadline.all_objects.select_for_update().filter(
-            institution_id=current.institution_id,
-            course_id=current.project_course_id,
-            session_id=current.session_id,
-        ).first()
+        locked_deadline = _project_submission_deadline(current, lock=True)
         if locked_deadline and timezone.now() >= locked_deadline.deadline:
             raise ValidationError("The submission deadline for this project course has passed. New uploads are closed.")
         version_query = ProjectSubmission.all_objects.filter(
@@ -326,8 +334,24 @@ def student_project_home(request):
         return HttpResponseForbidden("Project access is available only to students at the final-year level of their programme.")
     policy = project_policy(user.institution_id) or ProjectPolicy(institution_id=user.institution_id)
     session = project_session(user.institution_id, policy)
+    guidelines = ProjectGuideline.all_objects.filter(
+        institution_id=user.institution_id,
+        department_id=user.department_id,
+        is_active=True,
+    )
+    guidelines = guidelines.filter(
+        Q(session=session) | Q(session__isnull=True)
+    ) if session else guidelines.filter(session__isnull=True)
     if not policy.enabled:
-        context = _make_context(request, "Project", policy=policy, session=session, project_disabled=True)
+        context = _make_context(
+            request,
+            "Project",
+            policy=policy,
+            academic_session=session,
+            project_guidelines=guidelines,
+            project_eligible=True,
+            project_disabled=True,
+        )
         return render(request, "portal/project_student.html", context)
     registrations = StudentCourseRegistration.all_objects.filter(
         institution_id=user.institution_id,
@@ -340,11 +364,6 @@ def student_project_home(request):
     for course in project_courses:
         enrollment = enrollment_for_registered_student(user, course, session)
         enrollments.append(_enrollment_view_data(enrollment))
-    guidelines = ProjectGuideline.all_objects.filter(
-        institution_id=user.institution_id,
-        department_id=user.department_id,
-        is_active=True,
-    ).filter(Q(session=session) | Q(session__isnull=True)) if session else ProjectGuideline.all_objects.none()
     if request.method == "POST":
         enrollment_id = request.POST.get("enrollment_id")
         enrollment = get_object_or_404(
@@ -664,21 +683,20 @@ def project_hod_coordinator(request):
                 messages.success(request, f"{assignment.supervisor.full_name} was assigned to {enrollment.student.full_name}.")
                 return redirect(f"{reverse('portal:project-hod-coordinator')}?department={department.pk}&session={enrollment.session_id}")
             if action == "set-deadline":
-                course = get_object_or_404(
-                    Course.all_objects, pk=request.POST.get("course_id"),
-                    institution_id=request.user.institution_id, department=department,
-                )
                 deadline_session = get_object_or_404(
                     AcademicSession.all_objects, pk=request.POST.get("session_id"),
                     institution_id=request.user.institution_id,
                 )
                 raw_deadline = (request.POST.get("deadline") or "").strip()
                 deadline_scope = ProjectSubmissionDeadline.all_objects.filter(
-                    institution_id=request.user.institution_id, course=course, session=deadline_session,
+                    institution_id=request.user.institution_id,
+                    department=department,
+                    session=deadline_session,
+                    course__isnull=True,
                 )
                 if not raw_deadline:
                     deadline_scope.delete()
-                    messages.success(request, f"Submission deadline cleared for {course.code} · {deadline_session.name}.")
+                    messages.success(request, f"Department project submission deadline cleared for {deadline_session.name}.")
                 else:
                     deadline_value = parse_datetime(raw_deadline)
                     if deadline_value is None:
@@ -686,10 +704,13 @@ def project_hod_coordinator(request):
                     if timezone.is_naive(deadline_value):
                         deadline_value = timezone.make_aware(deadline_value, timezone.get_current_timezone())
                     ProjectSubmissionDeadline.all_objects.update_or_create(
-                        institution_id=request.user.institution_id, course=course, session=deadline_session,
-                        defaults={"department": department, "deadline": deadline_value, "set_by": request.user},
+                        institution_id=request.user.institution_id,
+                        department=department,
+                        session=deadline_session,
+                        course=None,
+                        defaults={"deadline": deadline_value, "set_by": request.user},
                     )
-                    messages.success(request, f"Submission deadline saved for {course.code} · {deadline_session.name}.")
+                    messages.success(request, f"Department project submission deadline saved for {deadline_session.name}.")
                 return redirect(f"{reverse('portal:project-hod-coordinator')}?department={department.pk}&session={deadline_session.pk}")
             if action == "generate":
                 course = get_object_or_404(Course.all_objects, pk=request.POST.get("course_id"), institution_id=request.user.institution_id, department=department)
