@@ -2,14 +2,8 @@
 
 {% block dashboard_content %}
 <section class="panel-card">
-  <p class="muted-note">You are using the <strong>{{ ai_role_label }}</strong> assistant scope for {{ request.institution.name }}. It can access only information authorised for this selected role and institution. It does not perform administrative actions; approved bulk operations use the separate review workflow.</p>
+  <p class="muted-note">EduConnect AI uses your <strong>{{ ai_role_label }}</strong> role scope for {{ request.institution.name }}. It can access only information authorised for your current role and institution. It does not perform administrative actions; approved bulk operations use the separate review workflow.</p>
   <form method="post">{% csrf_token %}
-    {% if ai_roles|length > 1 %}
-    <label for="assistant-role">Assistant role</label>
-    <select class="input-field" id="assistant-role" name="assistant_role">
-      {% for role_value, role_label in ai_roles %}<option value="{{ role_value }}"{% if role_value == selected_ai_role %} selected{% endif %}>{{ role_label }}</option>{% endfor %}
-    </select>
-    {% else %}<input type="hidden" name="assistant_role" value="{{ selected_ai_role }}">{% endif %}
     {% if ai_departments|length > 1 %}
     <label for="assistant-department">Department appointment</label>
     <select class="input-field" id="assistant-department" name="department_id" required>

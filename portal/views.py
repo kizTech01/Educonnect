@@ -44,7 +44,6 @@ from .ai_assistant import (
     AI_ROLE_EXAMPLES,
     ai_answer as _ai_answer,
     assistant_departments,
-    assistant_roles,
     resolve_assistant_role,
 )
 
@@ -3217,16 +3216,12 @@ def ai_assistant(request):
 
     presentation_role = active_role(request)
     requested_role = request.POST.get("assistant_role") if request.method == "POST" else request.GET.get("assistant_role")
+    if requested_role and requested_role != presentation_role:
+        raise PermissionDenied("EduConnect AI uses your active role and does not allow role switching.")
     selected_role = resolve_assistant_role(
-        request.user, institution, requested_role=requested_role, presentation_role=presentation_role,
+        request.user, institution, presentation_role=presentation_role,
     )
-    available_roles = assistant_roles(request.user, institution)
-    role_options = [(role, User.Role(role).label) for role in User.Role.values if role in available_roles]
-    department_option_map = {}
-    for role in available_roles:
-        for item in assistant_departments(request.user, institution, role):
-            department_option_map[item["id"]] = item
-    department_options = sorted(department_option_map.values(), key=lambda item: (item["name"].casefold(), item["id"]))
+    department_options = assistant_departments(request.user, institution, selected_role)
     department_id = request.POST.get("department_id") if request.method == "POST" else request.GET.get("department_id")
 
     answer = None
@@ -3249,7 +3244,6 @@ def ai_assistant(request):
         request, "EduConnect AI", answer=answer, question=question,
         ai_role_label=User.Role(selected_role).label,
         ai_examples=AI_ROLE_EXAMPLES.get(selected_role, ()),
-        ai_roles=role_options, selected_ai_role=selected_role,
         ai_departments=department_options, selected_ai_department=department_id or "",
     ))
 
