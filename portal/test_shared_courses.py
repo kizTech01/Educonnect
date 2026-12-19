@@ -110,6 +110,31 @@ class SharedCourseCurriculumTests(TestCase):
         self.assertContains(response, "CSC201 - Data Structures")
         self.assertContains(response, ">300<", html=False)
 
+    def test_student_can_filter_by_programme_and_register_that_programmes_course(self):
+        self._upload(self.computer_science, b"CSC201 Data Structures 200 3 units")
+        self._upload(self.cyber_security, b"CYB301 Network Security 300 3 units")
+        course = Course.objects.get(department=self.department, code="CYB301")
+        student = User.objects.create_user(
+            username="filtered-cyber-student", password="pass1234", role=User.Role.STUDENT,
+            department=self.department, programme=self.cyber_security, level="300",
+            id_number="CYB-FILTER-1", email="cyber-filter@example.com",
+        )
+
+        self.client.force_login(student)
+        response = self.client.get(reverse("portal:student-courses"), {"programme": self.cyber_security.pk})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, course.code)
+        self.assertNotContains(response, "CSC201")
+        registration_response = self.client.post(reverse("portal:student-courses"), {
+            "action": "register-course", "course_id": course.pk,
+        })
+
+        self.assertEqual(registration_response.status_code, 302)
+        self.assertTrue(StudentCourseRegistration.objects.filter(
+            student=student, course=course, session=self.session, is_active=True,
+        ).exists())
+
     def test_course_codes_are_isolated_by_institution(self):
         other = Institution.objects.create(
             name="Other University", institution_code="OTHER", email="other@example.com", subdomain="other",

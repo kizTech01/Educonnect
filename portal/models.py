@@ -1,6 +1,7 @@
 from contextvars import ContextVar
 from datetime import timedelta
 from decimal import Decimal
+import logging
 import mimetypes
 from uuid import uuid4
 
@@ -16,6 +17,9 @@ import secrets
 
 from .fields import EncryptedTextField
 from .project_storage import project_private_storage
+
+
+logger = logging.getLogger(__name__)
 
 
 LEVEL_CHOICES = [
@@ -1902,6 +1906,7 @@ class AcademicSession(TimeStampedModel):
             if self.is_current and (not was_current or previous_semester != self.semester):
                 reset_course_registrations_for_session_rollover(self.institution_id)
                 reset_student_messages_for_academic_rollover(self.institution_id)
+                reset_project_workflow_for_academic_rollover(self.institution_id)
 
     def __str__(self):
         return self.name
@@ -3253,3 +3258,69 @@ class ProjectTopicVersion(TimeStampedModel):
         constraints = [
             models.UniqueConstraint(fields=["enrollment", "version"], name="unique_project_topic_version"),
         ]
+
+
+def _delete_project_files_after_rollover(files):
+    for storage, name in files:
+        try:
+            storage.delete(name)
+        except Exception:
+            logger.exception("Could not remove project document after academic rollover.")
+
+
+def reset_project_workflow_for_academic_rollover(institution_id):
+    """Clear project setup and student project records for a new academic period.
+
+    Project files are removed only after the database transaction commits. The
+    audit record remains so an institution can see when its project workspace
+    was reset, while screening, review and submission records from the prior
+    period do not leak into the new one.
+    """
+    if not institution_id:
+        return {}
+
+    file_records = []
+    for model in (ProjectSubmission, ProjectGuideline):
+        for record in model.all_objects.filter(institution_id=institution_id).only("file").iterator():
+            if record.file and record.file.name:
+                file_records.append((record.file.storage, record.file.name))
+
+    def scoped(model):
+        return model.all_objects.filter(institution_id=institution_id)
+
+    models_to_clear = (
+        ("provider_results", ProjectProviderResult),
+        ("reviews", ProjectReview),
+        ("approvals", ProjectApproval),
+        ("topic_versions", ProjectTopicVersion),
+        ("assignments", ProjectAssignment),
+        ("proposed_assignments", ProjectProposedAssignment),
+        ("screening_runs", ProjectScreeningRun),
+        ("submissions", ProjectSubmission),
+        ("guideline_downloads", ProjectGuidelineDownload),
+        ("guidelines", ProjectGuideline),
+        ("submission_deadlines", ProjectSubmissionDeadline),
+        ("coordinator_assignments", ProjectCoordinatorAssignment),
+        ("allocation_batches", ProjectAllocationBatch),
+        ("enrollments", ProjectEnrollment),
+    )
+    counts = {name: scoped(model).count() for name, model in models_to_clear}
+
+    # Respect protected relationships by removing dependent records first.
+    for _name, model in models_to_clear:
+        scoped(model).delete()
+
+    if file_records:
+        transaction.on_commit(
+            lambda files=tuple(file_records): _delete_project_files_after_rollover(files)
+        )
+
+    AuditLog.objects.create(
+        institution_id=institution_id,
+        action="project_workflow_reset_academic_rollover",
+        description="Cleared project supervision setup and records for a new academic period.",
+        object_type="ProjectWorkflow",
+        old_value=counts,
+        new_value={"reset": True},
+    )
+    return counts

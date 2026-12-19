@@ -20,7 +20,9 @@ from .models import (
     Department,
     ProjectApproval,
     ProjectAssignment,
+    ProjectCoordinatorAssignment,
     ProjectEnrollment,
+    ProjectGuideline,
     ProjectPolicy,
     ProjectProposedAssignment,
     ProjectProviderResult,
@@ -1086,6 +1088,25 @@ class ProjectWorkflowTests(TestCase):
         ]:
             response = self.client.get(reverse(name, args=args))
             self.assertEqual(response.status_code, 200, name)
+        hod_dashboard = self.client.get(reverse("portal:lecturer-dashboard"))
+        project_link = next(
+            item for item in hod_dashboard.context["sidebar_links"] if item["label"] == "Project"
+        )
+        self.assertTrue(
+            {"Project Supervisors", "Student", "Project coordinator"}.issubset(
+                {item["label"] for item in project_link["children"]}
+            )
+        )
+
+        unassigned_lecturer = User.objects.create_user(
+            username="project-unassigned-lecturer", password="pass1234",
+            role=User.Role.LECTURER, department=self.department, is_approved=True,
+        )
+        self.client.force_login(unassigned_lecturer)
+        lecturer_dashboard = self.client.get(reverse("portal:lecturer-dashboard"))
+        self.assertNotIn(
+            "Project", {item["label"] for item in lecturer_dashboard.context["sidebar_links"]}
+        )
 
         administrator = User.objects.create_user(
             username="project-admin", password="pass1234", role=User.Role.ADMIN, is_approved=True,
@@ -1093,6 +1114,87 @@ class ProjectWorkflowTests(TestCase):
         self.client.force_login(administrator)
         response = self.client.get(reverse("portal:project-settings"))
         self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "Screening provider status")
+
+    def test_academic_period_rollover_clears_project_records_and_coordinator_setup(self):
+        self.make_approved_topic_and_assignment()
+        submission = self.make_submission()
+        run = ProjectScreeningRun.all_objects.create(
+            institution=self.institution,
+            submission=submission,
+            status=ProjectScreeningRun.Status.FAILED,
+        )
+        ProjectProviderResult.all_objects.create(
+            institution=self.institution,
+            run=run,
+            provider=ProjectProviderResult.Provider.COPYLEAKS_AI,
+        )
+        ProjectCoordinatorAssignment.all_objects.create(
+            institution=self.institution,
+            department=self.department,
+            lecturer=self.supervisor,
+            assigned_by=self.hod,
+        )
+        ProjectSubmissionDeadline.all_objects.create(
+            institution=self.institution,
+            department=self.department,
+            course=self.course,
+            session=self.session,
+            deadline=timezone.now() + timedelta(days=1),
+            set_by=self.hod,
+        )
+        ProjectGuideline.all_objects.create(
+            institution=self.institution,
+            department=self.department,
+            session=self.session,
+            uploaded_by=self.hod,
+            title="Project guide",
+            file="project-guidelines/fixture.pdf",
+        )
+
+        self.session.semester = AcademicSession.Semester.SECOND
+        with patch("portal.models._delete_project_files_after_rollover") as delete_files:
+            with self.captureOnCommitCallbacks(execute=True) as callbacks:
+                self.session.save(update_fields=["semester", "updated_at"])
+        self.assertEqual(len(callbacks), 1)
+        delete_files.assert_called_once()
+
+        for model in (
+            ProjectEnrollment,
+            ProjectAssignment,
+            ProjectTopicVersion,
+            ProjectSubmission,
+            ProjectScreeningRun,
+            ProjectProviderResult,
+            ProjectCoordinatorAssignment,
+            ProjectSubmissionDeadline,
+            ProjectGuideline,
+        ):
+            self.assertFalse(model.all_objects.filter(institution=self.institution).exists(), model.__name__)
+        self.assertTrue(AuditLog.objects.filter(
+            institution=self.institution,
+            action="project_workflow_reset_academic_rollover",
+        ).exists())
+
+    def test_new_current_academic_session_clears_supervisor_and_coordinator_setup(self):
+        self.make_approved_topic_and_assignment()
+        ProjectCoordinatorAssignment.all_objects.create(
+            institution=self.institution,
+            department=self.department,
+            lecturer=self.supervisor,
+            assigned_by=self.hod,
+        )
+
+        new_session = AcademicSession.all_objects.create(
+            institution=self.institution,
+            name="2036/2037",
+            is_current=True,
+        )
+
+        self.assertTrue(new_session.is_current)
+        self.assertFalse(ProjectEnrollment.all_objects.filter(institution=self.institution).exists())
+        self.assertFalse(ProjectAssignment.all_objects.filter(institution=self.institution).exists())
+        self.assertFalse(ProjectCoordinatorAssignment.all_objects.filter(institution=self.institution).exists())
 
     def test_hod_deadline_closes_student_project_uploads_after_due_time(self):
         due_at = timezone.now() - timedelta(minutes=1)

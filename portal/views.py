@@ -1143,6 +1143,12 @@ def sidebar_links(request):
             supervisor_seen_at__isnull=True,
         ).distinct().count()
         project_children = []
+        if request.user.has_role(User.Role.HOD):
+            project_children.extend([
+                {"label": "Project Supervisors", "url_name": "portal:project-hod-coordinator"},
+                {"label": "Student", "url_name": "portal:project-hod-students"},
+                {"label": "Project coordinator", "url_name": "portal:project-hod-coordinator-selection"},
+            ])
         if ProjectAssignment.all_objects.filter(
             institution_id=request.user.institution_id, supervisor=request.user, is_active=True,
         ).exists():
@@ -1150,7 +1156,7 @@ def sidebar_links(request):
                 "label": "My supervised students", "url_name": "portal:project-supervisor-home",
                 "badge_count": supervised_unread_count, "badge_label": "new project submission",
             })
-        if ProjectCoordinatorAssignment.all_objects.filter(
+        if not request.user.has_role(User.Role.HOD) and ProjectCoordinatorAssignment.all_objects.filter(
             institution_id=request.user.institution_id, lecturer=request.user,
         ).exists():
             project_children.append({"label": "Students", "url_name": "portal:project-coordinator-students"})
@@ -6476,7 +6482,7 @@ def admin_about(request):
                         request,
                         f"{current_session.get_semester_display()} is now the institution semester. "
                         + (
-                            "Live course registrations and student messages were cleared."
+                            "Live course registrations, student messages, project records, supervisor assignments, and coordinator assignments were cleared."
                             if changed else "No reset was needed because this semester was already selected."
                         ),
                     )
@@ -6505,7 +6511,7 @@ def admin_about(request):
                     request,
                     f"Academic session {session.name} created"
                     + (
-                        " and set as current. Live lecturer and student course registrations and student messages were cleared. "
+                        " and set as current. Live lecturer and student course registrations, student messages, project records, supervisor assignments, and coordinator assignments were cleared. "
                         "Every student must make a new departmental payment for this session."
                         if session.is_current else "."
                     ),

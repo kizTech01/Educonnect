@@ -1741,6 +1741,18 @@ class DashboardAndCourseFlowTests(TestCase):
         self.assertContains(response, target_course.code)
         self.assertNotContains(response, other_course.code)
 
+        registration_response = self.client.post(reverse("portal:lecturer-courses"), {
+            "action": "register-course", "course_id": target_course.pk,
+        })
+        self.assertEqual(registration_response.status_code, 302)
+        target_course.refresh_from_db()
+        other_course.refresh_from_db()
+        self.assertEqual(target_course.lecturer_id, self.lecturer.pk)
+        self.assertIsNone(other_course.lecturer_id)
+        self.assertTrue(LecturerCourseRegistration.objects.filter(
+            lecturer=self.lecturer, course=target_course, is_active=True,
+        ).exists())
+
     def test_admin_programme_filter_finds_shared_courses(self):
         other_department = Department.objects.create(name="Information Systems", code="IFS")
         programme = Programme.objects.create(

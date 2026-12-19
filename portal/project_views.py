@@ -1123,20 +1123,10 @@ def project_settings(request):
             detail = "; ".join(exc.messages) if isinstance(exc, ValidationError) else str(exc)
             messages.error(request, detail)
         return redirect("portal:project-settings")
-    provider_configuration = project_provider_configuration_status()
-    credentials = {
-        "copyleaks": provider_configuration["copyleaks_configured"],
-        "copyleaks_sandbox": provider_configuration["copyleaks_sandbox"],
-        "copyleaks_enabled": provider_configuration["copyleaks_enabled"],
-        "screening_enabled": provider_configuration["screening_enabled"],
-        "webhook": provider_configuration["webhook_configured"],
-        "callback_secret": provider_configuration["callback_secret_configured"],
-    }
     return render(request, "portal/project_settings.html", _make_context(
         request,
         "Project validation settings",
         project_policy=policy,
-        project_credentials=credentials,
     ))
 
 

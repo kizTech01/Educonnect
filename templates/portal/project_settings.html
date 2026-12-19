@@ -30,13 +30,4 @@
     </form>
 </section>
 
-<section class="panel-card">
-    <div class="panel-head"><div><h2>Screening provider status</h2><p class="muted-note">Provider keys stay on the server and are never shown here.</p></div></div>
-    <div class="project-provider-grid">
-        <article class="metric-card"><span>Copyleaks credentials</span><strong>{% if project_credentials.copyleaks %}Configured{% else %}Missing{% endif %}</strong><p class="muted-note">{% if project_credentials.copyleaks_sandbox %}Sandbox results{% else %}Live mode{% endif %} · deployment switch {% if project_credentials.copyleaks_enabled %}enabled{% else %}disabled{% endif %}</p></article>
-        <article class="metric-card"><span>Project screening switch</span><strong>{% if project_credentials.screening_enabled %}Enabled{% else %}Disabled{% endif %}</strong></article>
-        <article class="metric-card"><span>HTTPS callback URL</span><strong>{% if project_credentials.webhook %}Configured{% else %}Missing or invalid{% endif %}</strong><p class="muted-note">Callback signing secret: {% if project_credentials.callback_secret %}configured{% else %}not configured{% endif %}</p></article>
-    </div>
-    <p class="muted-note">Configure screening provider credentials and callback settings in the server environment.</p>
-</section>
 {% endblock %}
