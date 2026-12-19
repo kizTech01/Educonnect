@@ -4,18 +4,21 @@
 
 {% block dashboard_content %}
 <section class="panel-card">
-    <div class="panel-head"><div><h2>Project students · {{ project_department.name }}</h2><p class="muted-note">The list contains students registered in eligible final-year project courses for this session.</p></div><span class="status-pill">{{ project_session.name|default:"No session" }}</span></div>
+    <div class="panel-head"><div><h2>{% if project_coordinator_view %}Supervisor-approved projects · {{ project_department.name }}{% else %}Project students · {{ project_department.name }}{% endif %}</h2><p class="muted-note">{% if project_coordinator_view %}Only final versions approved by the project supervisor appear for coordinator approval.{% else %}Review submissions, approval status, and screening results for this session.{% endif %}</p></div><span class="status-pill">{{ project_session.name|default:"No session" }}</span></div>
     <form method="get" class="inline-form">
         <label for="project-session">Academic session</label>
-        <select id="project-session" name="session" onchange="this.form.submit()">{% for session in project_sessions %}<option value="{{ session.id }}" {% if project_session.id == session.id %}selected{% endif %}>{{ session.name }}</option>{% endfor %}</select>
+        <select id="project-session" name="session">{% for session in project_sessions %}<option value="{{ session.id }}" {% if project_session.id == session.id %}selected{% endif %}>{{ session.name }}</option>{% endfor %}</select>
+        <label for="project-approval-filter">Approval</label><select id="project-approval-filter" name="approval"><option value="">All approval states</option>{% if not project_coordinator_view %}<option value="awaiting_supervisor" {% if project_approval_filter == "awaiting_supervisor" %}selected{% endif %}>Awaiting supervisor</option>{% endif %}<option value="awaiting_coordinator" {% if project_approval_filter == "awaiting_coordinator" %}selected{% endif %}>Awaiting coordinator</option><option value="approved" {% if project_approval_filter == "approved" %}selected{% endif %}>Approved</option><option value="rejected" {% if project_approval_filter == "rejected" %}selected{% endif %}>Returned for changes</option>{% if not project_coordinator_view %}<option value="no_submission" {% if project_approval_filter == "no_submission" %}selected{% endif %}>No final submission</option>{% endif %}</select>
+        <label for="project-screening-filter">Screening</label><select id="project-screening-filter" name="screening"><option value="">All screening results</option><option value="failed" {% if project_screening_filter == "failed" %}selected{% endif %}>Failed or held</option><option value="passed" {% if project_screening_filter == "passed" %}selected{% endif %}>Passed</option></select>
         <input type="hidden" name="department" value="{{ project_department.id }}">
+        <button class="ghost-btn small" type="submit">Apply filters</button>
     </form>
     <div class="card-grid metrics">
         <article class="metric-card"><span>Students</span><strong>{{ project_enrollment_rows|length }}</strong></article>
         <article class="metric-card"><span>Screening failed or held</span><strong>{{ screening_held_count }}</strong></article>
     </div>
     <div class="table-wrap"><table>
-        <thead><tr><th>Student</th><th>Programme / course</th><th>Supervisor</th><th>Topic</th><th>Latest screening</th><th>Similarity</th><th>Defence</th><th></th></tr></thead>
+        <thead><tr><th>Student</th><th>Programme / course</th><th>Supervisor</th><th>Topic</th><th>Screening</th><th>Similarity</th><th>Final approval</th><th>Defence</th><th></th></tr></thead>
         <tbody>{% for row in project_enrollment_rows %}
             <tr>
                 <td><strong>{{ row.enrollment.student.full_name }}</strong><span class="table-cell-subtext">{{ row.enrollment.student.id_number|default:row.enrollment.student.username }}</span></td>
@@ -24,10 +27,11 @@
                 <td>{{ row.enrollment.get_topic_status_display }}</td>
                 <td>{% if row.screening_run %}{{ row.screening_run.get_status_display }}{% else %}Not submitted{% endif %}</td>
                 <td>{% if row.screening_run.plagiarism_percent != None %}{{ row.screening_run.plagiarism_percent }}%{% else %}—{% endif %}</td>
-                <td>{% if row.defence_cleared %}<span class="status-pill success">Cleared</span>{% elif row.clearance_eligible %}<span class="status-pill success">Ready for clearance</span>{% else %}<span class="status-pill warning">Pending</span>{% endif %}</td>
-                <td><a class="ghost-btn small" href="{% url 'portal:project-hod-student-detail' row.enrollment.id %}">Review record</a></td>
+                <td>{% if row.approval_state == "approved" %}<span class="status-pill success">Approved</span>{% elif row.approval_state == "rejected" %}<span class="status-pill warning">Returned</span>{% elif row.approval_state == "awaiting_coordinator" %}<span class="status-pill warning">Awaiting coordinator</span>{% elif row.approval_state == "awaiting_supervisor" %}<span class="status-pill warning">Awaiting supervisor</span>{% else %}<span class="muted-note">No final submission</span>{% endif %}</td>
+                <td>{% if row.defence_cleared %}<span class="status-pill success">Verified</span>{% else %}<span class="status-pill warning">Pending</span>{% endif %}</td>
+                <td>{% if project_coordinator_view %}<a class="ghost-btn small" href="{% url 'portal:project-coordinator-student-detail' row.enrollment.id %}">Review and approve</a>{% else %}<a class="ghost-btn small" href="{% url 'portal:project-hod-student-detail' row.enrollment.id %}">Review record</a>{% endif %}</td>
             </tr>
-        {% empty %}<tr><td colspan="8">No eligible final-year project-course registrations were found.</td></tr>{% endfor %}</tbody>
+        {% empty %}<tr><td colspan="9">No projects match this session and filter.</td></tr>{% endfor %}</tbody>
     </table></div>
 </section>
 {% endblock %}

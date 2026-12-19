@@ -1,27 +1,38 @@
 {% extends 'portal/dashboard_base.html' %}
 
-{% block title %}Department project review | EduConnect{% endblock %}
+{% block title %}Project review | EduConnect{% endblock %}
 
 {% block dashboard_content %}
 <section class="panel-card">
     <div class="panel-head"><div><h2>{{ enrollment.student.full_name }}</h2><p class="muted-note">{{ enrollment.student.id_number|default:enrollment.student.username }} · {{ enrollment.department.name }} · {{ enrollment.programme.name|default:"Programme not set" }} · {{ enrollment.session.name }}</p></div><span class="status-pill">{{ enrollment.project_course.code }}</span></div>
+    <p><a class="ghost-btn small" href="{% url project_student_list_url %}?department={{ enrollment.department_id }}&session={{ enrollment.session_id }}">Back to project students</a></p>
     <p><strong>Topic:</strong> {{ enrollment.topic|default:"Not submitted" }} · {{ enrollment.get_topic_status_display }}</p>
     <p><strong>Current supervisor:</strong> {{ assignment.supervisor.full_name|default:"Unassigned" }}</p>
-    {% if defence_cleared %}<div class="notice-card success"><strong>Defence clearance granted for the latest final version.</strong></div>{% elif clearance_eligible %}<div class="notice-card success"><strong>Requirements are satisfied. The latest version is ready for defence clearance.</strong></div>{% else %}<div class="notice-card"><strong>Defence clearance is blocked.</strong><ul>{% for reason in clearance_reasons %}<li>{{ reason }}</li>{% endfor %}</ul></div>{% endif %}
+    {% if clearance_eligible %}<div class="notice-card success"><strong>The latest final project passed screening and has both required approvals. It is verified for defence.</strong></div>{% else %}<div class="notice-card"><strong>Defence verification is pending.</strong><ul>{% for reason in clearance_reasons %}<li>{{ reason }}</li>{% endfor %}</ul></div>{% endif %}
+    {% if project_supervisor_approval and project_supervisor_approval.approved %}<p><strong>Supervisor approval:</strong> Approved by {{ project_supervisor_approval.approved_by.full_name }} on {{ project_supervisor_approval.approved_at|date:"M j, Y H:i" }}.</p>{% else %}<p><strong>Supervisor approval:</strong> Pending. Coordinator approval is available after the supervisor approves the final version.</p>{% endif %}
+    {% if project_coordinator_approval %}<p><strong>Coordinator decision:</strong> {% if project_coordinator_approval.approved %}Approved{% else %}Not approved{% endif %} by {{ project_coordinator_approval.approved_by.full_name }} · {{ project_coordinator_approval.reason }}</p>{% endif %}
 </section>
 
-{% if clearance_eligible and final_submission and not defence_cleared %}
-<form method="post" class="panel-card form-stack">
-    {% csrf_token %}<input type="hidden" name="action" value="defence-approval"><input type="hidden" name="submission_id" value="{{ final_submission.id }}"><input type="hidden" name="department_id" value="{{ project_department.id }}">
-    <h2>Grant defence clearance</h2>
-    <p class="muted-note">This decision applies only to the latest completed-project version and requires every configured review to pass.</p>
-    <label for="defence-reason">Clearance reason</label><textarea id="defence-reason" name="reason" minlength="8" required></textarea>
-    <button class="primary-btn small" type="submit" name="approved" value="yes">Clear for defence</button>
-</form>
+{% if final_submission and project_supervisor_approval and project_supervisor_approval.approved and not project_coordinator_approval.approved %}
+<section class="panel-card">
+    <h2>Final project coordinator approval</h2>
+    <p class="muted-note">Supervisor approval is recorded. The department HOD may decide on behalf of the selected project coordinator.</p>
+    <form method="post" class="form-stack">
+        {% csrf_token %}<input type="hidden" name="action" value="coordinator-approval"><input type="hidden" name="submission_id" value="{{ final_submission.id }}">
+        <label for="coordinator-reason">Decision reason</label><textarea id="coordinator-reason" name="reason" minlength="8" required></textarea>
+        <div class="button-row"><button class="primary-btn small" type="submit" name="approved" value="yes">Approve final version</button><button class="ghost-btn small" type="submit" name="approved" value="no">Return for changes</button></div>
+    </form>
+    {% if final_submission.screening_run.status == "screening_passed" or final_submission.screening_run.status == "approved" %}
+    <form method="post" class="inline-form">
+        {% csrf_token %}<input type="hidden" name="action" value="ai-coordinator-approval"><input type="hidden" name="submission_id" value="{{ final_submission.id }}"><input type="hidden" name="approved" value="yes">
+        <button class="ghost-btn small" type="submit">Approve using passed AI and plagiarism screening</button>
+    </form>
+    {% endif %}
+</section>
 {% endif %}
 
 <section class="split-layout">
-    <form method="post" class="panel-card form-stack">
+    {% if project_is_hod %}<form method="post" class="panel-card form-stack">
         {% csrf_token %}<input type="hidden" name="action" value="reassign"><input type="hidden" name="department_id" value="{{ project_department.id }}">
         <h2>Reassign supervisor</h2>
         <label for="new-supervisor">Eligible supervisor</label>
@@ -33,7 +44,7 @@
     <section class="panel-card">
         <div class="panel-head"><h2>Assignment history</h2></div>
         {% for old_assignment in enrollment.assignments.all %}<p>{{ old_assignment.supervisor.full_name }} · {{ old_assignment.assigned_at|date:"M j, Y" }}{% if old_assignment.is_active %} · Active{% else %} · Ended {{ old_assignment.ended_at|date:"M j, Y" }}, {{ old_assignment.reassignment_reason }}{% endif %}</p>{% empty %}<p class="empty-text">No supervisor assignments have been published.</p>{% endfor %}
-    </section>
+    </section>{% endif %}
 </section>
 
 <section class="panel-card">
@@ -82,7 +93,7 @@
                 <span class="muted-note">Creates a new run and preserves these results. Use only when a new scan is academically necessary.</span>
             </form>
             {% endif %}
-            <form method="post" class="form-stack">
+            {% if project_is_hod %}<form method="post" class="form-stack">
                 {% csrf_token %}<input type="hidden" name="action" value="human-review"><input type="hidden" name="submission_id" value="{{ submission.id }}"><input type="hidden" name="department_id" value="{{ project_department.id }}">
                 <label for="review-outcome-{{ submission.id }}">Academic review outcome</label>
                 <select id="review-outcome-{{ submission.id }}" name="outcome" required>
@@ -90,7 +101,7 @@
                 </select>
                 <label for="review-explanation-{{ submission.id }}">Reason and evidence</label><textarea id="review-explanation-{{ submission.id }}" name="explanation" minlength="8" required></textarea>
                 <button class="primary-btn small" type="submit">Record academic review</button>
-            </form>
+            </form>{% endif %}
         </article>
         {% endif %}
     {% empty %}<p class="empty-text">No screening reports are available yet.</p>{% endfor %}
@@ -103,13 +114,6 @@
             <h3>{{ submission.get_kind_display }}{% if submission.chapter_name %} · {{ submission.chapter_name }}{% endif %} · version {{ submission.version }}</h3>
             <p>{{ submission.original_filename }} · {{ submission.submitted_at|date:"M j, Y H:i" }} · <a href="{% url 'portal:project-submission-download' submission.id %}">Download</a></p>
             {% for review in submission.reviews.all %}<p><strong>{{ review.get_kind_display }} · {{ review.reviewer.full_name }}:</strong> {{ review.explanation }}</p>{% endfor %}
-            {% if submission.kind == "final" %}
-            <form method="post" class="form-stack">
-                {% csrf_token %}<input type="hidden" name="action" value="department-approval"><input type="hidden" name="submission_id" value="{{ submission.id }}"><input type="hidden" name="department_id" value="{{ project_department.id }}">
-                <label for="department-reason-{{ submission.id }}">Departmental approval decision</label><textarea id="department-reason-{{ submission.id }}" name="reason" minlength="8" required></textarea>
-                <div class="button-row"><button class="primary-btn small" type="submit" name="approved" value="yes">Approve for department</button><button class="ghost-btn small" type="submit" name="approved" value="no">Do not approve</button></div>
-            </form>
-            {% endif %}
         </article>
     {% empty %}<p class="empty-text">No project submissions have been received.</p>{% endfor %}
 </section>

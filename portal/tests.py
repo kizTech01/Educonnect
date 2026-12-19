@@ -1716,6 +1716,53 @@ class DashboardAndCourseFlowTests(TestCase):
         self.assertContains(response, "Select a valid choice")
         self.assertNotContains(response, other_course.code)
 
+    def test_lecturer_programme_filter_finds_only_courses_linked_to_that_programme(self):
+        target_programme = Programme.objects.create(
+            department=self.department, name="Computer Science", code="BSC-CS",
+        )
+        other_programme = Programme.objects.create(
+            department=self.department, name="Software Engineering", code="BSC-SE",
+        )
+        target_course = Course.objects.create(
+            department=self.department, code="CSC901", title="Shared catalogue course",
+            level="300", is_free=True,
+        )
+        target_course.programmes.add(target_programme)
+        other_course = Course.objects.create(
+            department=self.department, code="CSC902", title="Different programme course",
+            level="300", is_free=True,
+        )
+        other_course.programmes.add(other_programme)
+
+        self.client.force_login(self.lecturer)
+        response = self.client.get(reverse("portal:lecturer-courses"), {"programme": target_programme.pk})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, target_course.code)
+        self.assertNotContains(response, other_course.code)
+
+    def test_admin_programme_filter_finds_shared_courses(self):
+        other_department = Department.objects.create(name="Information Systems", code="IFS")
+        programme = Programme.objects.create(
+            department=other_department, name="Information Systems", code="BIS",
+        )
+        shared_course = Course.objects.create(
+            department=self.department, code="CSC903", title="Shared information systems course",
+            level="300", is_free=True,
+        )
+        shared_course.programmes.add(programme)
+        unrelated_course = Course.objects.create(
+            department=self.department, code="CSC904", title="Unrelated catalogue course",
+            level="300", is_free=True,
+        )
+
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse("portal:admin-courses"), {"programme": programme.pk})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, shared_course.code)
+        self.assertNotContains(response, unrelated_course.code)
+
     def test_lecturer_can_amend_paid_course_amount(self):
         self.client.force_login(self.lecturer)
         response = self.client.post(
@@ -2596,6 +2643,24 @@ class DashboardAndCourseFlowTests(TestCase):
         )
         self.assertEqual(pdf_response.status_code, 200)
         self.assertEqual(pdf_response["Content-Type"], "application/pdf")
+
+    def test_lecturer_can_group_free_course_students_and_download_roster(self):
+        StudentCourseRegistration.objects.create(
+            student=self.student, course=self.free_course, registered_by=self.student,
+        )
+
+        self.client.force_login(self.lecturer)
+        response = self.client.post(
+            reverse("portal:lecturer-course-groups", args=[self.free_course.pk]),
+            {"enable_grouping": "on", "grouping_method": "department"},
+        )
+
+        self.assertEqual(response.status_code, 302)
+        group = CourseStudentGroup.objects.get(course=self.free_course, session=self.session)
+        self.assertTrue(CourseStudentGroupMembership.objects.filter(group=group, student=self.student).exists())
+        roster = self.client.get(reverse("portal:lecturer-paid-course-students-pdf", args=[self.free_course.pk]))
+        self.assertEqual(roster.status_code, 200)
+        self.assertEqual(roster["Content-Type"], "application/pdf")
 
     def test_lecturer_can_leave_grouping_off_and_still_download_paid_student_ids(self):
         StudentCourseRegistration.objects.create(student=self.student, course=self.paid_course, registered_by=self.student)

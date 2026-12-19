@@ -58,18 +58,16 @@
 
         {% if assignment %}
         <div class="split-layout project-forms">
-            {% if project_policy.require_topic_approval %}
             <form method="post" class="panel-card form-stack">
                 {% csrf_token %}
                 <input type="hidden" name="action" value="submit-topic">
                 <input type="hidden" name="enrollment_id" value="{{ enrollment.id }}">
-                <h3>Submit an approved project topic for review</h3>
+                <h3>Submit a proposed project topic</h3>
                 <label for="topic-{{ enrollment.id }}">Proposed topic</label>
                 <input id="topic-{{ enrollment.id }}" name="topic" maxlength="255" minlength="10" required value="{{ enrollment.topic }}">
                 <button class="primary-btn small" type="submit">Send topic to supervisor</button>
                 {% if enrollment.topic_feedback %}<p class="muted-note">Latest feedback: {{ enrollment.topic_feedback }}</p>{% endif %}
             </form>
-            {% endif %}
             <form method="post" enctype="multipart/form-data" class="panel-card form-stack">
                 {% csrf_token %}
                 <input type="hidden" name="action" value="upload-document">

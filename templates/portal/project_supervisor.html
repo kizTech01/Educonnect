@@ -15,7 +15,7 @@
     <div class="panel-head"><h2>My supervised students</h2><span class="status-pill">Assigned projects only</span></div>
     <div class="table-wrap">
         <table>
-            <thead><tr><th>Student</th><th>Programme</th><th>Session</th><th>Project topic</th><th>Latest final submission</th><th>Screening</th><th>Defence status</th><th></th></tr></thead>
+            <thead><tr><th>Student</th><th>Programme</th><th>Session</th><th>Project topic</th><th>Latest final submission</th><th>New submissions</th><th>Screening</th><th>Defence status</th><th></th></tr></thead>
             <tbody>
             {% for row in project_rows %}
                 <tr>
@@ -24,11 +24,12 @@
                     <td>{{ row.assignment.enrollment.session.name }}</td>
                     <td>{{ row.assignment.enrollment.topic|default:"Topic pending" }}</td>
                     <td>{% if row.final_submission %}{{ row.final_submission.submitted_at|date:"M j, Y" }}{% else %}None{% endif %}</td>
+                    <td>{% if row.unread_submission_count %}<span class="status-pill warning">{{ row.unread_submission_count }} new</span>{% else %}<span class="muted-note">None</span>{% endif %}</td>
                     <td>{% if row.screening_run %}{{ row.screening_run.get_status_display }}{% else %}Not submitted{% endif %}</td>
-                    <td>{% if row.defence_cleared %}Cleared{% elif row.clearance_eligible %}Requirements met · awaiting HOD{% else %}Pending{% endif %}</td>
+                    <td>{% if row.defence_cleared %}Cleared{% elif row.clearance_eligible %}Awaiting coordinator approval{% else %}Pending{% endif %}</td>
                     <td><a class="ghost-btn small" href="{% url 'portal:project-supervisor-detail' row.assignment.enrollment_id %}">Open project</a></td>
                 </tr>
-            {% empty %}<tr><td colspan="8">You do not have active project assignments yet.</td></tr>{% endfor %}
+            {% empty %}<tr><td colspan="9">You do not have active project assignments yet.</td></tr>{% endfor %}
             </tbody>
         </table>
     </div>

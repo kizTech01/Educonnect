@@ -23,7 +23,6 @@
     <article class="resource-card"><span class="muted-note">Project screening switch</span><strong>{% if screening_configuration.screening_enabled %}Enabled{% else %}Disabled{% endif %}</strong></article>
     <article class="resource-card"><span class="muted-note">Copyleaks callback base URL</span><strong>{% if screening_configuration.webhook_configured %}HTTPS origin configured{% else %}Missing or invalid{% endif %}</strong></article>
     <article class="resource-card"><span class="muted-note">Webhook signing secret</span><strong>{% if screening_configuration.callback_secret_configured %}Configured{% else %}Per-run random tokens{% endif %}</strong></article>
-    <article class="resource-card"><span class="muted-note">Active institution project egress approvals</span><strong>{{ active_project_egress_approvals }}</strong></article>
   </div>
   <p class="muted-note">Turnitin and GPTZero remain historical records only. No provider credential values are displayed on this page.</p>
 </section>

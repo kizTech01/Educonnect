@@ -4,7 +4,7 @@
 
 {% block dashboard_content %}
 <section class="panel-card">
-    <div class="panel-head"><div><h2>Final-year project policy</h2><p class="muted-note">These settings apply only to your institution. Past reports keep their original scores and are not recalculated when thresholds change.</p></div></div>
+    <div class="panel-head"><div><h2>Final-year project screening</h2><p class="muted-note">These screening thresholds apply to new submissions. Supervisor and project coordinator approvals are part of the fixed final-version workflow.</p></div></div>
     <form method="post" class="form-stack">
         {% csrf_token %}<input type="hidden" name="action" value="save-policy">
         <div class="split-layout">
@@ -14,62 +14,29 @@
                 <label class="checkbox-row"><input type="checkbox" name="plagiarism_enabled" {% if project_policy.plagiarism_enabled %}checked{% endif %}> Require plagiarism and similarity screening</label>
                 <label class="checkbox-row"><input type="checkbox" name="ai_screening_enabled" {% if project_policy.ai_screening_enabled %}checked{% endif %}> Require AI screening</label>
                 <label class="checkbox-row"><input type="checkbox" name="copyleaks_ai_required" {% if project_policy.copyleaks_ai_required %}checked{% endif %}> Require Copyleaks AI detection</label>
-                <p class="muted-note">Copyleaks plagiarism and AI detection are tracked independently. An AI score flags work for human review and is not a misconduct finding.</p>
-                <label for="project-session-settings">Academic session</label>
-                <select id="project-session-settings" name="academic_session"><option value="">Use current session</option>{% for session in project_sessions %}<option value="{{ session.id }}" {% if project_policy.academic_session_id == session.id %}selected{% endif %}>{{ session.name }}</option>{% endfor %}</select>
-                <label for="project-deadline">Submission deadline</label>
-                <input id="project-deadline" name="submission_deadline" type="datetime-local" value="{{ project_policy.submission_deadline|date:'Y-m-d\TH:i' }}">
+                <p class="muted-note">AI scores guide academic review and are not proof of misconduct.</p>
             </div>
             <div class="form-stack">
                 <label for="plagiarism-threshold">Plagiarism threshold (%)</label><input id="plagiarism-threshold" type="number" name="plagiarism_threshold" min="0" max="20" step="0.01" value="{{ project_policy.plagiarism_threshold|default:'20.00' }}" required>
                 <label for="ai-threshold">AI detection threshold (%) per provider</label><input id="ai-threshold" type="number" name="ai_threshold" min="0" max="20" step="0.01" value="{{ project_policy.ai_threshold|default:'20.00' }}" required>
-                <p class="muted-note">Both thresholds are capped at 20%. A score of 20% passes; scores above the limit are held for academic review.</p>
-                <label for="upload-size">Maximum project document size (MB)</label><input id="upload-size" type="number" name="max_upload_size_mb" min="1" max="25" value="{{ project_policy.max_upload_size_mb|default:25 }}" required>
-                <label for="resubmissions">Maximum completed-project resubmissions</label><input id="resubmissions" type="number" name="max_resubmissions" min="0" max="20" value="{{ project_policy.max_resubmissions|default:5 }}" required>
+                <p class="muted-note">Both thresholds are capped at 20%. A score above the threshold is held for academic review.</p>
                 <fieldset><legend>Permitted upload formats</legend>
                     <label class="checkbox-row"><input type="checkbox" name="allowed_file_types" value="pdf" {% if not project_policy.allowed_file_types or 'pdf' in project_policy.allowed_file_types %}checked{% endif %}> PDF</label>
                     <label class="checkbox-row"><input type="checkbox" name="allowed_file_types" value="docx" {% if not project_policy.allowed_file_types or 'docx' in project_policy.allowed_file_types %}checked{% endif %}> DOCX</label>
                 </fieldset>
             </div>
         </div>
-        <fieldset><legend>Approval requirements</legend>
-            <label class="checkbox-row"><input type="checkbox" name="require_topic_approval" {% if project_policy.require_topic_approval %}checked{% endif %}> Supervisor must approve the topic</label>
-            <label class="checkbox-row"><input type="checkbox" name="require_supervisor_approval" {% if project_policy.require_supervisor_approval %}checked{% endif %}> Supervisor must approve the final version</label>
-            <label class="checkbox-row"><input type="checkbox" name="require_hod_approval" {% if project_policy.require_hod_approval %}checked{% endif %}> HOD must approve the final version</label>
-        </fieldset>
-        <button class="primary-btn small" type="submit">Save project policy</button>
+        <button class="primary-btn small" type="submit">Save screening settings</button>
     </form>
 </section>
 
 <section class="panel-card">
-    <div class="panel-head"><div><h2>External screening data authorization</h2><p class="muted-note">Project documents remain in private storage. Approval permits the screening worker to send enabled project documents to Copyleaks for plagiarism and AI detection. Copyleaks is an external processor; review your institution's provider retention and privacy settings before approving egress.</p></div>
-        {% if project_egress_authorized %}<span class="status-pill success">Authorized until {{ project_egress_approval.expires_at|date:"M j, Y" }}</span>{% else %}<span class="status-pill warning">Not authorized</span>{% endif %}
-    </div>
-    {% if project_egress_approval %}<p>Approval history: {% if project_egress_approval.revoked_at %}revoked {{ project_egress_approval.revoked_at|date:"M j, Y H:i" }}{% elif project_egress_approval.expires_at %}expires {{ project_egress_approval.expires_at|date:"M j, Y H:i" }}{% else %}inactive{% endif %}{% if project_egress_approval.approved_by %} · granted by {{ project_egress_approval.approved_by.full_name }}{% endif %}</p>{% endif %}
+    <div class="panel-head"><div><h2>Screening provider status</h2><p class="muted-note">Provider keys stay on the server and are never shown here.</p></div></div>
     <div class="project-provider-grid">
-        <article class="metric-card"><span>Copyleaks credentials</span><strong>{% if project_credentials.copyleaks %}Configured{% else %}Missing{% endif %}</strong><p class="muted-note">Mode: {% if project_credentials.copyleaks_sandbox %}Sandbox mock results{% else %}Live{% endif %} · deployment switch: {% if project_credentials.copyleaks_enabled %}enabled{% else %}disabled{% endif %}</p></article>
+        <article class="metric-card"><span>Copyleaks credentials</span><strong>{% if project_credentials.copyleaks %}Configured{% else %}Missing{% endif %}</strong><p class="muted-note">{% if project_credentials.copyleaks_sandbox %}Sandbox results{% else %}Live mode{% endif %} · deployment switch {% if project_credentials.copyleaks_enabled %}enabled{% else %}disabled{% endif %}</p></article>
         <article class="metric-card"><span>Project screening switch</span><strong>{% if project_credentials.screening_enabled %}Enabled{% else %}Disabled{% endif %}</strong></article>
-        <article class="metric-card"><span>Public HTTPS callback URL</span><strong>{% if project_credentials.webhook %}Configured{% else %}Missing or invalid{% endif %}</strong><p class="muted-note">Callback signing secret: {% if project_credentials.callback_secret %}configured{% else %}per-run random token only{% endif %}</p></article>
+        <article class="metric-card"><span>HTTPS callback URL</span><strong>{% if project_credentials.webhook %}Configured{% else %}Missing or invalid{% endif %}</strong><p class="muted-note">Callback signing secret: {% if project_credentials.callback_secret %}configured{% else %}not configured{% endif %}</p></article>
     </div>
-    <p class="muted-note">Provider keys are read from server environment variables and are never shown here. Institutional egress approval is still required before Copyleaks receives a document.</p>
-    <form method="post" class="inline-form">
-        {% csrf_token %}<input type="hidden" name="action" value="grant-egress">
-        <label for="egress-days">Approval duration (days)</label><input id="egress-days" type="number" name="expires_days" min="1" max="365" value="90" required>
-        <button class="primary-btn small" type="submit">Authorize project screening egress</button>
-    </form>
-    {% if project_egress_approval and not project_egress_approval.revoked_at %}
-    <form method="post" class="inline-form">
-        {% csrf_token %}<input type="hidden" name="action" value="revoke-egress"><button class="danger-btn small" type="submit">Revoke project screening authorization</button>
-    </form>
-    {% endif %}
-</section>
-
-<section class="panel-card">
-    <div class="panel-head"><div><h2>Provider usage and reported costs</h2><p class="muted-note">Usage from the last 30 days. Totals use only values returned by a provider; EduConnect does not estimate prices.</p></div></div>
-    <div class="table-wrap"><table><thead><tr><th>Provider</th><th>Provider results with attempts</th><th>Credits reported</th><th>Cost reported</th></tr></thead><tbody>
-        {% for row in project_recent_usage %}
-        <tr><td>{% if row.provider == "copyleaks_plagiarism" %}Copyleaks plagiarism{% elif row.provider == "copyleaks_ai" %}Copyleaks AI detection{% elif row.provider == "turnitin_plagiarism" %}Turnitin Similarity (historical){% elif row.provider == "turnitin_ai" %}Turnitin AI Writing (historical){% elif row.provider == "gptzero_ai" %}GPTZero (historical){% elif row.provider|slice:":10" == "originality" %}Originality.ai (historical){% else %}{{ row.provider }}{% endif %}</td><td>{{ row.screening_count }}</td><td>{{ row.provider_credits|default:"Not reported" }}</td><td>{% if row.reported_cost != None %}{{ row.reported_cost }} {{ row.cost_currency|default:"" }}{% else %}Not reported{% endif %}</td></tr>
-        {% empty %}<tr><td colspan="4">No provider usage has been recorded in the last 30 days.</td></tr>{% endfor %}
-    </tbody></table></div>
+    <p class="muted-note">Configure screening provider credentials and callback settings in the server environment.</p>
 </section>
 {% endblock %}

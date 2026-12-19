@@ -41,8 +41,14 @@ class UploadSecurityMiddleware:
                 content_length = int(request.META.get("CONTENT_LENGTH") or 0)
             except (TypeError, ValueError):
                 return HttpResponseBadRequest("Invalid upload size.")
+            # Project submissions have no institution-configured size ceiling.
+            # Keep the shared cap for every other upload path.
+            project_document_upload = (
+                request.path_info.rstrip("/") == "/project/student"
+                and request.POST.get("action") == "upload-document"
+            )
             maximum = settings.EDUCONNECT_MAX_UPLOAD_BYTES + (1024 * 1024)
-            if content_length > maximum:
+            if content_length > maximum and not project_document_upload:
                 return HttpResponseBadRequest("Upload is too large.")
             # Accessing FILES here makes every existing file-upload route pass
             # the same basename/extension checks, including future forms.
@@ -59,7 +65,7 @@ class UploadSecurityMiddleware:
                         or "\\" in name
                         or ".." in name
                         or suffix in _DANGEROUS_UPLOAD_EXTENSIONS
-                        or uploaded_file.size > settings.EDUCONNECT_MAX_UPLOAD_BYTES
+                        or (uploaded_file.size > settings.EDUCONNECT_MAX_UPLOAD_BYTES and not project_document_upload)
                     ):
                         return HttpResponseBadRequest("The uploaded file is not permitted.")
         return self.get_response(request)

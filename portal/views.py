@@ -183,7 +183,6 @@ from .forms import (
 )
 from .models import (
     AcademicSession,
-    AIDataEgressApproval,
     AccommodationAllocation,
     AccommodationApplication,
     AccommodationSession,
@@ -219,6 +218,9 @@ from .models import (
     Notification,
     NotificationAttachment,
     NotificationRecipient,
+    ProjectAssignment,
+    ProjectCoordinatorAssignment,
+    ProjectSubmission,
     LecturerCourseRegistration,
     StudentCourseRegistration,
     Timetable,
@@ -1050,17 +1052,28 @@ def sidebar_links(request):
         if not request.user.is_superuser:
             links.insert(-2, {"label": "Project validation", "url_name": "portal:project-settings"})
     elif selected_role == User.Role.HOD:
+        supervised_unread_count = ProjectSubmission.all_objects.filter(
+            institution_id=request.user.institution_id,
+            enrollment__assignments__supervisor=request.user,
+            enrollment__assignments__is_active=True,
+            supervisor_seen_at__isnull=True,
+        ).distinct().count()
+        project_children = [
+            {"label": "Project Supervisors", "url_name": "portal:project-hod-coordinator"},
+            {"label": "Student", "url_name": "portal:project-hod-students"},
+            {"label": "Project coordinator", "url_name": "portal:project-hod-coordinator-selection"},
+        ]
+        if ProjectAssignment.all_objects.filter(
+            institution_id=request.user.institution_id, supervisor=request.user, is_active=True,
+        ).exists():
+            project_children.insert(0, {
+                "label": "My supervised students", "url_name": "portal:project-supervisor-home",
+                "badge_count": supervised_unread_count, "badge_label": "new project submission",
+            })
         links = [
             {"label": "Dashboard", "url_name": "portal:lecturer-dashboard"},
             {"label": "Programmes", "url_name": "portal:hod-programmes"},
-            {
-                "label": "Project",
-                "children": [
-                    {"label": "Project Supervisors", "url_name": "portal:project-hod-supervisors"},
-                    {"label": "Student", "url_name": "portal:project-hod-students"},
-                    {"label": "Project coordinator", "url_name": "portal:project-hod-coordinator"},
-                ],
-            },
+            {"label": "Project", "children": project_children},
             {
                 "label": "Departmental",
                 "children": [
@@ -1114,15 +1127,6 @@ def sidebar_links(request):
         ]
         if getattr(request.user, "headed_department", None) or request.user.has_role(User.Role.HOD):
             links.insert(1, {"label": "Programmes", "url_name": "portal:hod-programmes"})
-            links.insert(2, {
-                "label": "Project",
-                "children": [
-                    {"label": "My supervised students", "url_name": "portal:project-supervisor-home"},
-                    {"label": "Project Supervisors", "url_name": "portal:project-hod-supervisors"},
-                    {"label": "Student", "url_name": "portal:project-hod-students"},
-                    {"label": "Project coordinator", "url_name": "portal:project-hod-coordinator"},
-                ],
-            })
             departmental_links[:] = [
                 {"label": "Payment Link and Document", "url_name": "portal:hod-api-and-document"},
                 {"label": "Practical manual", "url_name": "portal:hod-practical-manual"},
@@ -1132,8 +1136,26 @@ def sidebar_links(request):
                 {"label": "Lecturers", "url_name": "portal:hod-department-lecturers"},
                 {"label": "Assign Exam Officer", "url_name": "portal:hod-exam-officer"},
             ]
-        else:
-            links.insert(1, {"label": "Project", "url_name": "portal:project-supervisor-home"})
+        supervised_unread_count = ProjectSubmission.all_objects.filter(
+            institution_id=request.user.institution_id,
+            enrollment__assignments__supervisor=request.user,
+            enrollment__assignments__is_active=True,
+            supervisor_seen_at__isnull=True,
+        ).distinct().count()
+        project_children = []
+        if ProjectAssignment.all_objects.filter(
+            institution_id=request.user.institution_id, supervisor=request.user, is_active=True,
+        ).exists():
+            project_children.append({
+                "label": "My supervised students", "url_name": "portal:project-supervisor-home",
+                "badge_count": supervised_unread_count, "badge_label": "new project submission",
+            })
+        if ProjectCoordinatorAssignment.all_objects.filter(
+            institution_id=request.user.institution_id, lecturer=request.user,
+        ).exists():
+            project_children.append({"label": "Students", "url_name": "portal:project-coordinator-students"})
+        if project_children:
+            links.insert(1, {"label": "Project", "children": project_children})
         if request.user.has_role(User.Role.EXAM_OFFICER):
             links.insert(-1, {
                 "label": "Exam Cards",
@@ -1185,7 +1207,7 @@ def sidebar_links(request):
             for child in item["children"]:
                 child_active = current == child["url_name"].split(":")[1]
                 active = active or child_active
-                children.append({"label": child["label"], "url": reverse(child["url_name"], kwargs=child.get("kwargs")), "active": child_active})
+                children.append({"label": child["label"], "url": reverse(child["url_name"], kwargs=child.get("kwargs")), "active": child_active, "badge_count": child.get("badge_count", 0), "badge_label": child.get("badge_label", "notification")})
             resolved_links.append({"label": item["label"], "children": children, "active": active})
         else:
             url = item.get("url") or reverse(item["url_name"], kwargs=item.get("kwargs"))
@@ -1835,7 +1857,7 @@ def paid_course_students_queryset(course, session):
 
 
 def _assign_student_to_existing_course_group(student, course, session):
-    """Add a newly paid student to an enabled course grouping, when one exists."""
+    """Add a newly registered student to an enabled course grouping, when one exists."""
     if CourseStudentGroupMembership.objects.filter(
         student=student,
         group__course=course,
@@ -2052,6 +2074,26 @@ def _course_catalog_queryset(user=None):
     if user and user.has_role(User.Role.LECTURER):
         queryset = queryset.filter(Q(lecturer__isnull=True) | Q(lecturer=user))
     return queryset
+
+
+def _course_programme_filter(programme, institution_id):
+    """Match direct and curriculum based programme links without leaking courses across programmes."""
+    programme_mapped_courses = Course.objects.filter(institution_id=institution_id).filter(
+        Q(programmes__isnull=False)
+        | Q(curriculum_entries__curriculum__programme__isnull=False)
+        | Q(curricula__programme__isnull=False)
+        | Q(curriculum__programme__isnull=False)
+    ).values("pk")
+    return (
+        Q(programmes=programme)
+        | Q(curriculum_entries__curriculum__programme=programme)
+        | Q(curricula__programme=programme)
+        | Q(curriculum__programme=programme)
+        | (
+            Q(department_id=programme.department_id)
+            & ~Q(pk__in=programme_mapped_courses)
+        )
+    )
 
 
 def _student_curriculum(user):
@@ -3050,17 +3092,10 @@ def super_admin_settings(request):
             return redirect("portal:super-admin-settings")
     subscription_public_key, subscription_secret_key = subscription_paystack_credentials()
     screening_configuration = project_provider_configuration_status()
-    active_project_egress_approvals = sum(
-        approval.authorizes(approval.institution_id, AIDataEgressApproval.Purpose.PROJECT_SCREENING)
-        for approval in AIDataEgressApproval.all_objects.filter(
-            purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
-        ).select_related("approved_by")
-    )
     return render(request, "portal/super_admin_settings.html", {
         "platform_domain": settings.PLATFORM_BASE_DOMAIN,
         "paystack_configured": bool(subscription_public_key and subscription_secret_key),
         "screening_configuration": screening_configuration,
-        "active_project_egress_approvals": active_project_egress_approvals,
         "gateway_form": form,
     })
 
@@ -4126,7 +4161,10 @@ def student_departmental(request):
 @role_required(User.Role.STUDENT)
 def student_courses(request):
     current_session = current_departmental_session()
-    filter_form = StudentCourseFilterForm(request.GET or None, student=request.user)
+    student_curriculum = _student_curriculum(request.user)
+    filter_form = StudentCourseFilterForm(
+        request.GET or None, student=request.user, curriculum=student_curriculum,
+    )
 
     # Do not expose a full course catalogue on first visit. A student must
     # choose a filter (or enter a search term) before course rows are shown.
@@ -4143,9 +4181,9 @@ def student_courses(request):
                 available_courses = _student_course_catalog_queryset(request.user)
                 if department:
                     available_courses = available_courses.filter(department=department)
-                if programme:
+                if programme and programme.pk != request.user.programme_id:
                     available_courses = available_courses.filter(
-                        Q(programmes=programme) | Q(programmes__isnull=True)
+                        _course_programme_filter(programme, request.user.institution_id)
                     )
                 if level:
                     available_courses = available_courses.filter(curriculum_level=level)
@@ -4156,7 +4194,6 @@ def student_courses(request):
             available_courses = Course.objects.none()
 
     available_courses = available_courses.distinct()
-    student_curriculum = _student_curriculum(request.user)
     registration_entries = CurriculumCourse.objects.filter(
         curriculum=student_curriculum,
     ) if student_curriculum else CurriculumCourse.objects.none()
@@ -4317,8 +4354,7 @@ def student_courses(request):
                 messages.success(request, f"{course.code} registered successfully.")
             else:
                 messages.info(request, f"{course.code} is already registered.")
-            if not course.is_free:
-                _assign_student_to_existing_course_group(request.user, course, current_session)
+            _assign_student_to_existing_course_group(request.user, course, current_session)
             return redirect(_redirect_with_query(request, "portal:student-courses"))
 
     context = dashboard_context(
@@ -4734,8 +4770,12 @@ def lecturer_departmental(request):
 
 @role_required(User.Role.LECTURER)
 def lecturer_courses(request):
-    filter_form = LecturerCourseFilterForm(request.GET or None)
-    available_courses = _course_catalog_queryset().filter(lecturer__isnull=True)
+    filter_form = LecturerCourseFilterForm(request.GET or None, institution=request.user.institution)
+    available_courses = _course_catalog_queryset(request.user).filter(
+        institution_id=request.user.institution_id,
+        lecturer__isnull=True,
+        is_available=True,
+    )
     paid_courses_only = request.GET.get("fee_type") == "paid"
     catalog_is_filtered = False
     if filter_form.is_valid():
@@ -4748,7 +4788,7 @@ def lecturer_courses(request):
             available_courses = available_courses.filter(department=department)
         if programme:
             available_courses = available_courses.filter(
-                Q(programmes=programme) | Q(programmes__isnull=True)
+                _course_programme_filter(programme, request.user.institution_id)
             )
         if level:
             available_courses = available_courses.filter(level=level)
@@ -4763,7 +4803,11 @@ def lecturer_courses(request):
         action = request.POST.get("action")
         if action == "register-course":
             course = get_object_or_404(
-                _course_catalog_queryset().filter(lecturer__isnull=True),
+                _course_catalog_queryset(request.user).filter(
+                    institution_id=request.user.institution_id,
+                    lecturer__isnull=True,
+                    is_available=True,
+                ),
                 pk=request.POST.get("course_id"),
             )
             course.lecturer = request.user
@@ -4837,21 +4881,25 @@ def lecturer_paid_course_student_search(request, course_id):
 
 @role_required(User.Role.LECTURER)
 def lecturer_course_groups(request, course_id):
-    course = get_object_or_404(lecturer_registered_courses_queryset(request.user), pk=course_id, is_free=False)
+    course = get_object_or_404(lecturer_registered_courses_queryset(request.user), pk=course_id)
     current_session = current_departmental_session()
+    if course.is_free:
+        registrations = StudentCourseRegistration.objects.filter(
+            institution_id=request.user.institution_id, course=course, session=current_session,
+            is_active=True, student__role=User.Role.STUDENT, student__is_active=True,
+        ).select_related("student", "student__department").order_by("student__last_name", "student__first_name", "student__username")
+        groupable_students = [registration.student for registration in registrations]
+    else:
+        groupable_students = [payment.student for payment in paid_course_students_queryset(course, current_session)]
     form = CourseStudentGroupForm(initial={
         "enable_grouping": CourseStudentGroup.objects.filter(course=course, session=current_session).exists(),
     })
-    paid_payments = paid_course_students_queryset(course, current_session)
 
     if request.method == "POST":
         if request.POST.get("action") == "delete-group":
             group = get_object_or_404(
-                CourseStudentGroup,
-                pk=request.POST.get("group_id"),
-                course=course,
-                session=current_session,
-                lecturer=request.user,
+                CourseStudentGroup, pk=request.POST.get("group_id"), course=course,
+                session=current_session, lecturer=request.user,
             )
             group_name = group.name
             group.delete()
@@ -4860,15 +4908,15 @@ def lecturer_course_groups(request, course_id):
 
         form = CourseStudentGroupForm(request.POST)
         if form.is_valid():
+            students = list(groupable_students)
             with transaction.atomic():
                 existing_groups = CourseStudentGroup.objects.filter(course=course, session=current_session)
                 CourseStudentGroupMembership.objects.filter(group__in=existing_groups).delete()
                 existing_groups.delete()
                 if not form.cleaned_data["enable_grouping"]:
-                    messages.success(request, "Student grouping is off. You can still download all paid student IDs.")
+                    messages.success(request, "Student grouping is off. You can still download the course roster.")
                     return redirect("portal:lecturer-course-groups", course_id=course.id)
                 grouping_method = form.cleaned_data["grouping_method"]
-                students = [payment.student for payment in paid_payments]
                 groups = []
                 if grouping_method == CourseStudentGroup.GroupingMethod.DEPARTMENT:
                     departments = {}
@@ -4898,18 +4946,17 @@ def lecturer_course_groups(request, course_id):
                     CourseStudentGroupMembership(institution=request.institution, group=group, student=student)
                     for group, members in groups for student in members
                 ])
-            messages.success(request, f"{len(groups)} student group(s) created from {len(students)} paid student(s).")
+            messages.success(request, f"{len(groups)} student group(s) created from {len(students)} registered student(s).")
             return redirect("portal:lecturer-course-groups", course_id=course.id)
 
     groups = (
         CourseStudentGroup.objects.filter(course=course, session=current_session)
-        .select_related("department")
-        .annotate(student_total=Count("memberships"))
+        .select_related("department").annotate(student_total=Count("memberships"))
     )
     return render(request, "portal/lecturer_course_groups.html", dashboard_context(
         request, f"Student Groups: {course.code}", course=course,
         current_academic_session=current_session, form=form, groups=groups,
-        paid_student_total=paid_payments.count(),
+        groupable_student_total=len(groupable_students),
     ))
 
 
@@ -6505,11 +6552,14 @@ def admin_courses(request):
     )
     if filter_form.is_valid():
         department = filter_form.cleaned_data.get("department")
+        programme = filter_form.cleaned_data.get("programme")
         level = filter_form.cleaned_data.get("level")
         fee_type = filter_form.cleaned_data.get("fee_type")
         search = filter_form.cleaned_data.get("search")
         if department:
             courses = courses.filter(department=department)
+        if programme:
+            courses = courses.filter(_course_programme_filter(programme, request.user.institution_id))
         if level:
             courses = courses.filter(level=level)
         if fee_type == "free":
@@ -6517,6 +6567,7 @@ def admin_courses(request):
         elif fee_type == "paid":
             courses = courses.filter(is_free=False)
         courses = _search_filter(courses, search, "code", "title", "department__name", "lecturer__username")
+        courses = courses.distinct()
     edit_course = None
     edit_form = None
     if request.method == "POST":
@@ -7149,30 +7200,53 @@ def download_course_file(request, course_id):
 @role_required(User.Role.LECTURER)
 def lecturer_paid_course_students_pdf(request, course_id):
     course = get_object_or_404(lecturer_registered_courses_queryset(request.user), pk=course_id)
-    if course.is_free:
-        messages.info(request, "This course is free, so there is no paid student list to download.")
-        return redirect("portal:lecturer-courses")
     current_session = current_departmental_session()
     selected_group_id = request.GET.get("group")
-    payments = paid_course_students_queryset(course, current_session)
     selected_group = None
+
     if selected_group_id:
         selected_group = get_object_or_404(
             CourseStudentGroup.objects.filter(course=course, session=current_session), pk=selected_group_id,
         )
-        payments = payments.filter(student__course_group_memberships__group=selected_group)
+
+    if course.is_free:
+        registrations = StudentCourseRegistration.objects.filter(
+            course=course,
+            session=current_session,
+            is_active=True,
+            student__role=User.Role.STUDENT,
+        ).select_related("student", "student__department").order_by(
+            "student__last_name", "student__first_name", "student__username",
+        )
+        if selected_group:
+            registrations = registrations.filter(student__course_group_memberships__group=selected_group)
+        students = [registration.student for registration in registrations]
+        audience_label = selected_group.name if selected_group else "All registered students"
+        document_title = f"Registered Students - {course.code}"
+        empty_message = "No matching registered students found for this course yet."
+        file_label = "registered-students"
+    else:
+        payments = paid_course_students_queryset(course, current_session)
+        if selected_group:
+            payments = payments.filter(student__course_group_memberships__group=selected_group)
+        students = [payment.student for payment in payments]
+        audience_label = selected_group.name if selected_group else "All paid students"
+        document_title = f"Paid Students - {course.code}"
+        empty_message = "No matching paid students found for this course yet."
+        file_label = "paid-students"
+
     student_lines = [
-        f"{payment.student.full_name} | {payment.student.id_number or 'No ID'} | {payment.student.department.name if payment.student.department else 'No department'}"
-        for payment in payments
+        f"{student.full_name} | {student.id_number or 'No ID'} | {student.department.name if student.department else 'No department'}"
+        for student in students
     ]
     pdf_bytes = build_pdf_document(
-        f"Paid Students - {course.code}",
-        student_lines or ["No matching paid students found for this course yet."],
-        subtitle=f"{course.title} | {course.department.name} | {selected_group.name if selected_group else 'All paid students'}",
+        document_title,
+        student_lines or [empty_message],
+        subtitle=f"{course.title} | {course.department.name} | {audience_label}",
     )
     response = HttpResponse(pdf_bytes, content_type="application/pdf")
     group_suffix = f"-{selected_group.name.lower().replace(' ', '-')}" if selected_group else ""
-    response["Content-Disposition"] = f'attachment; filename="{course.code.lower()}-paid-students{group_suffix}.pdf"'
+    response["Content-Disposition"] = f'attachment; filename="{course.code.lower()}-{file_label}{group_suffix}.pdf"'
     return response
 
 

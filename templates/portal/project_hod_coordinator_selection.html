@@ -1,0 +1,20 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Select project coordinator | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card">
+    <div class="panel-head"><div><h2>Select a project coordinator · {{ project_department.name }}</h2><p class="muted-note">Choose one lecturer in this department to review final versions after their project supervisors approve them.</p></div></div>
+    {% if project_coordinator_assignment %}
+    <div class="notice-card success"><strong>{{ project_coordinator_assignment.lecturer.full_name }}</strong> is the current coordinator. Selected by {{ project_coordinator_assignment.assigned_by.full_name }} on {{ project_coordinator_assignment.assigned_at|date:"M j, Y H:i" }}.</div>
+    {% else %}<div class="notice-card"><strong>No project coordinator is selected.</strong> Coordinator approval is required before final projects can be verified for defence.</div>{% endif %}
+    <form method="post" class="form-stack">
+        {% csrf_token %}<input type="hidden" name="action" value="set-coordinator"><input type="hidden" name="department_id" value="{{ project_department.id }}">
+        <label for="project-coordinator">Lecturer</label>
+        <select id="project-coordinator" name="lecturer_id" required><option value="">Select one lecturer</option>{% for lecturer in project_lecturers %}<option value="{{ lecturer.id }}" {% if project_coordinator_assignment.lecturer_id == lecturer.id %}selected{% endif %}>{{ lecturer.full_name }} · {{ lecturer.id_number|default:lecturer.username }}</option>{% endfor %}</select>
+        <p class="muted-note">The selected lecturer will receive an email and project alert. Only one coordinator can be active for this department.</p>
+        <button class="primary-btn small" type="submit">Save project coordinator</button>
+    </form>
+    {% if not project_lecturers %}<p class="empty-text">No active lecturer is eligible in this department.</p>{% endif %}
+</section>
+{% endblock %}

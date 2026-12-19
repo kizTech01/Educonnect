@@ -40,7 +40,7 @@ from .models import (
     RoleAssignment,
     User,
 )
-from .project_services import evaluate_screening_run, project_policy, screening_egress_is_authorized
+from .project_services import evaluate_screening_run, project_policy
 from .services import create_alert
 
 
@@ -77,7 +77,7 @@ def _notify_screening_status(run):
             "Project screening could not complete", "A required provider result is unavailable. No score was assumed."
         ),
         ProjectScreeningRun.Status.PROVIDER_ERROR: (
-            "Project screening is paused", "External screening needs institutional authorization or provider configuration."
+            "Project screening is paused", "The screening provider is disabled or its deployment configuration is incomplete."
         ),
         ProjectScreeningRun.Status.APPROVED: (
             "Project screening cleared after review", "An authorized academic reviewer cleared this screening hold."
@@ -189,14 +189,6 @@ def project_provider_configuration_status():
         "webhook_configured": bool(_public_https_base(os.getenv("PROJECT_SCREENING_WEBHOOK_BASE_URL", ""))),
         "callback_secret_configured": bool(os.getenv("PROJECT_SCREENING_CALLBACK_SECRET", "").strip()),
     }
-
-
-def max_project_document_size_mb():
-    try:
-        configured = int(os.getenv("PROJECT_SCREENING_MAX_DOCUMENT_SIZE_MB", "25"))
-    except (TypeError, ValueError):
-        configured = 25
-    return max(1, min(25, configured))
 
 
 def _provider_timeout_seconds():
@@ -749,13 +741,11 @@ def process_project_screening_run(run_id):
         "ai_screening_enabled": policy.ai_screening_enabled,
         "copyleaks_ai_required": policy.copyleaks_ai_required,
         "copyleaks_enabled": policy.copyleaks_enabled,
-        "max_upload_size_mb": policy.max_upload_size_mb,
     }
     plagiarism_enabled = snapshot.get("plagiarism_enabled", True)
     ai_enabled = snapshot.get("ai_screening_enabled", True)
     copyleaks_ai_required = snapshot.get("copyleaks_ai_required", True)
     copyleaks_enabled = snapshot.get("copyleaks_enabled", True)
-    max_upload_size_mb = min(max_project_document_size_mb(), max(1, min(25, int(snapshot.get("max_upload_size_mb", 25)))))
     required_results = list(run.provider_results.all())
     # Retire queued legacy operations without deleting their historical records.
     for historical_result in required_results:
@@ -811,31 +801,6 @@ def process_project_screening_run(run_id):
         run.save(update_fields=["lease_until", "updated_at"])
         return evaluate_screening_run(run)
 
-    if not screening_egress_is_authorized(run.institution_id):
-        for result in required_results:
-            if result.status in {
-                ProjectProviderResult.Status.QUEUED,
-                ProjectProviderResult.Status.AWAITING_AUTHORIZATION,
-                ProjectProviderResult.Status.ERROR,
-            }:
-                result.status = ProjectProviderResult.Status.AWAITING_AUTHORIZATION
-                result.error_code = "institutional_approval_required"
-                result.error_message = "The institution has not authorized project-document screening data egress."
-                result.save(update_fields=["status", "error_code", "error_message", "updated_at"])
-        run.lease_until = None
-        run.last_error = "Institutional project-screening egress approval is required."
-        run.save(update_fields=["lease_until", "last_error", "updated_at"])
-        AuditLog.objects.create(
-            institution_id=run.institution_id,
-            user=None,
-            action="project_screening_egress_denied",
-            description=f"Blocked Copyleaks data egress for screening run {run.pk}; current institutional authorization is absent.",
-            object_type="ProjectScreeningRun",
-            object_id=str(run.pk),
-            new_value={"submission_id": run.submission_id, "authorized": False},
-        )
-        return evaluate_screening_run(run)
-
     configuration = project_provider_configuration_status()
     config_error = None
     if not policy.enabled or not copyleaks_enabled:
@@ -849,16 +814,16 @@ def process_project_screening_run(run_id):
     AuditLog.objects.create(
         institution_id=run.institution_id,
         user=None,
-        action="project_screening_egress_authorized" if not config_error else "project_screening_provider_unavailable",
+        action="project_screening_provider_submitted" if not config_error else "project_screening_provider_unavailable",
         description=(
-            f"Authorized Copyleaks egress for screening run {run.pk}." if not config_error
-            else f"Prevented Copyleaks egress for screening run {run.pk} because required configuration was unavailable."
+            f"Submitted screening run {run.pk} to the configured Copyleaks provider." if not config_error
+            else f"Did not send screening run {run.pk} because required provider configuration was unavailable."
         ),
         object_type="ProjectScreeningRun",
         object_id=str(run.pk),
         new_value={
             "submission_id": run.submission_id,
-            "authorized": not bool(config_error),
+            "submitted_to_provider": not bool(config_error),
             "provider_enabled": bool(policy.copyleaks_enabled and copyleaks_enabled),
             "credentials_configured": configuration["copyleaks_configured"],
             "sandbox": configuration["copyleaks_sandbox"],
@@ -884,7 +849,7 @@ def process_project_screening_run(run_id):
 
     try:
         with run.submission.file.open("rb") as source:
-            content = source.read(max_upload_size_mb * 1024 * 1024 + 1)
+            content = source.read()
     except Exception as exc:
         LOGGER.exception("project_submission_storage_read_failed submission_id=%s", run.submission_id)
         error = ProviderFailure("document_unavailable", "The submitted document is not available in private storage.")
@@ -894,14 +859,6 @@ def process_project_screening_run(run_id):
         run.lease_until = None
         run.last_error = error.code
         run.save(update_fields=["lease_until", "last_error", "updated_at"])
-        return evaluate_screening_run(run)
-    if len(content) > max_upload_size_mb * 1024 * 1024:
-        error = ProviderFailure("file_size_mismatch", "The stored project document exceeds the configured size limit.")
-        for result in required_results:
-            if result.status == ProjectProviderResult.Status.QUEUED:
-                _save_provider_error(result, error)
-        run.lease_until = None
-        run.save(update_fields=["lease_until", "updated_at"])
         return evaluate_screening_run(run)
     if hashlib.sha256(content).hexdigest() != run.submission.sha256:
         error = ProviderFailure("checksum_mismatch", "The stored document no longer matches its recorded checksum.")
@@ -986,28 +943,18 @@ def process_project_screening_run(run_id):
 def claim_next_project_screening_run():
     now = timezone.now()
     with transaction.atomic():
-        # Once an administrator approves egress, previously blocked rows can be
-        # picked up without creating duplicate submissions.
+        # Resume historical runs that were paused by the retired authorization gate.
         blocked = ProjectScreeningRun.all_objects.filter(
             status=ProjectScreeningRun.Status.PROVIDER_ERROR,
             provider_results__status=ProjectProviderResult.Status.AWAITING_AUTHORIZATION,
-        ).values_list("pk", "institution_id").distinct()[:20]
-        for blocked_id, institution_id in blocked:
-            if screening_egress_is_authorized(institution_id):
-                ProjectProviderResult.all_objects.filter(
-                    run_id=blocked_id,
-                    status=ProjectProviderResult.Status.AWAITING_AUTHORIZATION,
-                ).update(
-                    status=ProjectProviderResult.Status.QUEUED,
-                    error_code="",
-                    error_message="",
-                    updated_at=now,
-                )
-                ProjectScreeningRun.all_objects.filter(pk=blocked_id).update(
-                    status=ProjectScreeningRun.Status.QUEUED,
-                    completed_at=None,
-                    updated_at=now,
-                )
+        ).values_list("pk", flat=True).distinct()[:20]
+        for blocked_id in blocked:
+            ProjectProviderResult.all_objects.filter(
+                run_id=blocked_id, status=ProjectProviderResult.Status.AWAITING_AUTHORIZATION,
+            ).update(status=ProjectProviderResult.Status.QUEUED, error_code="", error_message="", updated_at=now)
+            ProjectScreeningRun.all_objects.filter(pk=blocked_id).update(
+                status=ProjectScreeningRun.Status.QUEUED, completed_at=None, updated_at=now,
+            )
         eligible = ProjectScreeningRun.all_objects.filter(
             Q(status=ProjectScreeningRun.Status.QUEUED)
             | Q(status=ProjectScreeningRun.Status.RUNNING, lease_until__lte=now)

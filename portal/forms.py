@@ -678,15 +678,28 @@ class StudentCourseFilterForm(forms.Form):
     level = forms.ChoiceField(choices=LEVEL_FILTER_CHOICES, required=False)
     search = forms.CharField(required=False)
 
-    def __init__(self, *args, student=None, **kwargs):
+    def __init__(self, *args, student=None, curriculum=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["department"].queryset = Department.objects.all()
         if student is not None:
-            self.fields["department"].queryset = (
-                Department.objects.filter(pk=student.department_id)
-                if student.department_id
-                else Department.objects.none()
-            )
+            if curriculum:
+                curriculum_courses = Course.objects.filter(
+                    institution_id=student.institution_id,
+                ).filter(
+                    Q(curriculum_entries__curriculum=curriculum)
+                    | Q(curricula=curriculum)
+                    | Q(curriculum=curriculum)
+                )
+                self.fields["department"].queryset = Department.objects.filter(
+                    institution_id=student.institution_id,
+                    pk__in=curriculum_courses.values("department_id"),
+                ).distinct()
+            else:
+                self.fields["department"].queryset = (
+                    Department.objects.filter(pk=student.department_id)
+                    if student.department_id
+                    else Department.objects.none()
+                )
             self.fields["programme"].queryset = Programme.objects.filter(
                 department_id=student.department_id,
                 is_active=True,
@@ -703,6 +716,7 @@ class StudentCourseFilterForm(forms.Form):
             if student.department_id:
                 self.initial.setdefault("department", student.department_id)
         self.fields["programme"].empty_label = "All programmes"
+        self.fields["programme"].widget.attrs["data-independent-programme-filter"] = "true"
         self.fields["search"].widget.attrs["placeholder"] = "Course code, title, or lecturer"
         for field in self.fields.values():
             if not isinstance(field.widget, forms.HiddenInput):
@@ -713,7 +727,7 @@ class CourseStudentGroupForm(forms.Form):
     enable_grouping = forms.BooleanField(
         required=False,
         label="Enable student grouping",
-        help_text="Leave this off when you only need to download paid student IDs.",
+        help_text="Leave this off when you only need to download the course roster.",
     )
     grouping_method = forms.ChoiceField(
         choices=(("department", "By department"), ("random", "Random")),
@@ -781,6 +795,7 @@ class CourseBrowseFilterForm(forms.Form):
                 department_id=selected_department
             )
         self.fields["programme"].empty_label = "All programmes"
+        self.fields["programme"].widget.attrs["data-independent-programme-filter"] = "true"
         for field in self.fields.values():
             field.widget.attrs["class"] = "input-field"
 
@@ -822,16 +837,22 @@ class LecturerCourseFilterForm(forms.Form):
     level = forms.ChoiceField(choices=LEVEL_FILTER_CHOICES, required=False)
     search = forms.CharField(required=False)
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, institution=None, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields["department"].queryset = Department.objects.all()
-        self.fields["programme"].queryset = Programme.objects.filter(is_active=True)
+        self.fields["department"].queryset = (
+            Department.objects.filter(institution=institution) if institution else Department.objects.none()
+        )
+        self.fields["programme"].queryset = (
+            Programme.objects.filter(institution=institution, is_active=True)
+            if institution else Programme.objects.none()
+        )
         selected_department = self.data.get(self.add_prefix("department")) or self.initial.get("department")
         if selected_department:
             self.fields["programme"].queryset = self.fields["programme"].queryset.filter(
                 department_id=selected_department
             )
         self.fields["programme"].empty_label = "All programmes"
+        self.fields["programme"].widget.attrs["data-independent-programme-filter"] = "true"
         for field in self.fields.values():
             field.widget.attrs["class"] = "input-field"
 

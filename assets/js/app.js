@@ -209,15 +209,16 @@ if (programmeOptionsNode && departmentOptionsNode) {
             if (!programme) return;
             const selected = new Set(Array.from(programme.selectedOptions).map((item) => item.value));
             const departmentId = department.value;
+            const independentProgrammeFilter = programme.dataset.independentProgrammeFilter === "true";
             const options = departmentId
                 ? programmeOptions.filter((item) => String(item.department_id) === departmentId)
-                : [];
+                : (independentProgrammeFilter ? programmeOptions : []);
             programme.replaceChildren();
             if (!programme.multiple) programme.add(new Option("All programmes", ""));
             options.forEach((item) => programme.add(new Option(
                 `${item.name} (${item.code})`, item.id, selected.has(String(item.id)), selected.has(String(item.id)),
             )));
-            programme.disabled = !departmentId || !options.length;
+            programme.disabled = (!departmentId && !independentProgrammeFilter) || !options.length;
         };
         faculty?.addEventListener("change", () => {
             updateDepartments();

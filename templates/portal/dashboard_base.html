@@ -31,7 +31,7 @@
                             <div class="sidebar-submenu">
                                 {% for child in item.children %}
                                     {% if child.label != "View" and child.label != "Share" %}
-                                        <a href="{{ child.url }}" class="{% if child.active %}active{% endif %}">{{ child.label }}</a>
+                                        <a href="{{ child.url }}" class="{% if child.active %}active{% endif %}"><span>{{ child.label }}</span>{% if child.badge_count %}<span class="sidebar-notification-counter" aria-label="{{ child.badge_count }} {{ child.badge_label }}{{ child.badge_count|pluralize }}">{{ child.badge_count }}</span>{% endif %}</a>
                                     {% endif %}
                                 {% endfor %}
                             </div>

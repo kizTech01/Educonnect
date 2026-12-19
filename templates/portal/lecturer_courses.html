@@ -45,11 +45,15 @@
                             </td>
                             <td class="actions-cell">
                                 <div class="compact-course-actions">
-                                    <a href="{% url 'portal:lecturer-paid-course-student-search' course.id %}" class="primary-btn small">Students</a>
+                                    {% if not course.is_free %}
+                                        <a href="{% url 'portal:lecturer-paid-course-student-search' course.id %}" class="primary-btn small">Students</a>
+                                    {% endif %}
                                     <details class="course-actions-menu">
                                         <summary class="ghost-btn small"><span class="more-label">More</span><span class="less-label">Less</span></summary>
                                         <div class="course-action-menu-items">
-                                            <a href="{% url 'portal:lecturer-paid-course-students-pdf' course.id %}" class="ghost-btn small" download>Download Paid IDs</a>
+                                            {% if not course.is_free %}
+                                                <a href="{% url 'portal:lecturer-paid-course-students-pdf' course.id %}" class="ghost-btn small" download>Download Paid IDs</a>
+                                            {% endif %}
                                             <a href="{% url 'portal:lecturer-course-groups' course.id %}" class="ghost-btn small">Student Grouping</a>
                                             <a href="{% url 'portal:lecturer-courses' %}{% if request.GET %}?{{ request.GET.urlencode }}&edit={{ course.id }}{% else %}?edit={{ course.id }}{% endif %}" class="ghost-btn small">Edit Course</a>
                                             <form method="post" action="{% url 'portal:lecturer-courses' %}{% if request.GET %}?{{ request.GET.urlencode }}{% endif %}">
@@ -140,8 +144,8 @@
                                         <div class="course-action-menu-items">
                                             {% if not course.is_free %}
                                                 <a href="{% url 'portal:lecturer-paid-course-students-pdf' course.id %}" class="ghost-btn small" download>Download Paid IDs</a>
-                                                <a href="{% url 'portal:lecturer-course-groups' course.id %}" class="ghost-btn small">Student Grouping</a>
                                             {% endif %}
+                                            <a href="{% url 'portal:lecturer-course-groups' course.id %}" class="ghost-btn small">Student Grouping</a>
                                             <a href="{% url 'portal:lecturer-courses' %}{% if request.GET %}?{{ request.GET.urlencode }}&edit={{ course.id }}{% else %}?edit={{ course.id }}{% endif %}" class="ghost-btn small">Edit Course</a>
                                             <form method="post" action="{% url 'portal:lecturer-courses' %}{% if request.GET %}?{{ request.GET.urlencode }}{% endif %}">
                                                 {% csrf_token %}

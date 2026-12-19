@@ -2764,17 +2764,7 @@ class ProjectPolicy(TimeStampedModel):
     turnitin_plagiarism_required = models.BooleanField(default=True)
     # Retained for historical policy snapshots only. New screening ignores it.
     gptzero_required = models.BooleanField(default=True)
-    academic_session = models.ForeignKey(
-        AcademicSession, null=True, blank=True, on_delete=models.SET_NULL,
-        related_name="project_policies",
-    )
-    submission_deadline = models.DateTimeField(null=True, blank=True)
     allowed_file_types = models.JSONField(default=list, blank=True)
-    max_upload_size_mb = models.PositiveSmallIntegerField(default=25, validators=[MinValueValidator(1), MaxValueValidator(25)])
-    max_resubmissions = models.PositiveSmallIntegerField(default=5, validators=[MaxValueValidator(20)])
-    require_topic_approval = models.BooleanField(default=True)
-    require_supervisor_approval = models.BooleanField(default=True)
-    require_hod_approval = models.BooleanField(default=True)
     updated_by = models.ForeignKey(
         "User", null=True, blank=True, on_delete=models.SET_NULL,
         related_name="updated_project_policies",
@@ -2791,8 +2781,6 @@ class ProjectPolicy(TimeStampedModel):
             value = getattr(self, field)
             if value is None or value < 0 or value > 20:
                 errors[field] = "Thresholds must be between 0 and 20 percent."
-        if self.academic_session_id and self.institution_id != self.academic_session.institution_id:
-            errors["academic_session"] = "The academic session must belong to this institution."
         if self.allowed_file_types and not set(self.allowed_file_types).issubset({"pdf", "docx"}):
             errors["allowed_file_types"] = "Only PDF and DOCX project documents are supported."
         if errors:
@@ -2857,6 +2845,68 @@ class ProjectSupervisorSelection(TimeStampedModel):
             raise ValidationError({"lecturer": "The supervisor must belong to this institution."})
         if self.batch_id and self.lecturer_id and self.lecturer.department_id != self.batch.department_id:
             raise ValidationError({"lecturer": "The supervisor must belong to the selected department."})
+
+
+class ProjectCoordinatorAssignment(TimeStampedModel):
+    """The HOD-selected lecturer responsible for final project approvals."""
+
+    department = models.ForeignKey(Department, on_delete=models.CASCADE, related_name="project_coordinator_assignments")
+    lecturer = models.ForeignKey("User", on_delete=models.PROTECT, related_name="project_coordinator_assignments")
+    assigned_by = models.ForeignKey("User", on_delete=models.PROTECT, related_name="project_coordinators_selected")
+    assigned_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["institution", "department"], name="uniq_proj_coord_dept"),
+        ]
+        indexes = [models.Index(fields=["institution", "lecturer", "department"], name="proj_coord_lookup_idx")]
+
+    def clean(self):
+        if self.department_id and self.department.institution_id != self.institution_id:
+            raise ValidationError({"department": "The department must belong to this institution."})
+        if self.lecturer_id and self.lecturer.institution_id != self.institution_id:
+            raise ValidationError({"lecturer": "The coordinator must belong to this institution."})
+        if self.assigned_by_id and self.assigned_by.institution_id != self.institution_id:
+            raise ValidationError({"assigned_by": "The assigning HOD must belong to this institution."})
+        if self.lecturer_id and not self.lecturer.has_role(User.Role.LECTURER):
+            raise ValidationError({"lecturer": "Choose an active lecturer for project coordination."})
+        if self.lecturer_id and self.department_id:
+            has_department_appointment = self.lecturer.department_id == self.department_id or self.lecturer.role_assignments.filter(
+                department_id=self.department_id, is_active=True, role__in=[User.Role.LECTURER, User.Role.HOD]
+            ).exists() or self.department.head_of_department_id == self.lecturer_id
+            if not has_department_appointment:
+                raise ValidationError({"lecturer": "The coordinator must be a lecturer in this department."})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+
+class ProjectSubmissionDeadline(TimeStampedModel):
+    """Submission cutoff selected by the HOD for one project course/session."""
+
+    department = models.ForeignKey(Department, on_delete=models.CASCADE, related_name="project_submission_deadlines")
+    course = models.ForeignKey(Course, on_delete=models.CASCADE, related_name="project_submission_deadlines")
+    session = models.ForeignKey(AcademicSession, on_delete=models.CASCADE, related_name="project_submission_deadlines")
+    deadline = models.DateTimeField()
+    set_by = models.ForeignKey("User", on_delete=models.PROTECT, related_name="project_submission_deadlines_set")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["institution", "course", "session"], name="uniq_proj_deadline_scope"),
+        ]
+        indexes = [models.Index(fields=["institution", "department", "session", "deadline"], name="proj_deadline_idx")]
+
+    def clean(self):
+        for related in (self.department, self.course, self.session, self.set_by):
+            if related and related.institution_id != self.institution_id:
+                raise ValidationError("Project deadlines must belong to one institution.")
+        if self.course_id and self.course.department_id != self.department_id:
+            raise ValidationError({"course": "The project course must belong to the selected department."})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        return super().save(*args, **kwargs)
 
 
 class ProjectProposedAssignment(TimeStampedModel):
@@ -3017,7 +3067,8 @@ class ProjectSubmission(TimeStampedModel):
     enrollment = models.ForeignKey(ProjectEnrollment, on_delete=models.PROTECT, related_name="submissions")
     kind = models.CharField(max_length=12, choices=Kind.choices)
     chapter_name = models.CharField(max_length=120, blank=True)
-    version = models.PositiveSmallIntegerField()
+    version = models.PositiveIntegerField()
+    supervisor_seen_at = models.DateTimeField(null=True, blank=True)
     file = models.FileField(upload_to=project_submission_upload_path, storage=project_private_storage())
     original_filename = models.CharField(max_length=255)
     content_type = models.CharField(max_length=100)
@@ -3157,8 +3208,9 @@ class ProjectReview(TimeStampedModel):
 class ProjectApproval(TimeStampedModel):
     class Kind(models.TextChoices):
         SUPERVISOR = "supervisor", "Supervisor approval"
-        DEPARTMENT = "department", "Departmental approval"
-        DEFENCE = "defence", "Defence clearance"
+        COORDINATOR = "coordinator", "Project coordinator approval"
+        DEPARTMENT = "department", "Department approval (historical)"
+        DEFENCE = "defence", "Defence clearance (historical)"
 
     enrollment = models.ForeignKey(ProjectEnrollment, on_delete=models.PROTECT, related_name="approvals")
     submission = models.ForeignKey(ProjectSubmission, on_delete=models.PROTECT, related_name="approvals")

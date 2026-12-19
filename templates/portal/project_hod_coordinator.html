@@ -1,10 +1,10 @@
 {% extends 'portal/dashboard_base.html' %}
 
-{% block title %}Project coordinator | EduConnect{% endblock %}
+{% block title %}Project supervisors | EduConnect{% endblock %}
 
 {% block dashboard_content %}
 <section class="panel-card">
-    <div class="panel-head"><div><h2>{{ project_department.name }} project coordination</h2><p class="muted-note">Only this department's final-year course registrations, students, and eligible staff are included.</p></div><span class="status-pill">{{ project_session.name|default:"No session" }}</span></div>
+    <div class="panel-head"><div><h2>{{ project_department.name }} project supervision setup</h2><p class="muted-note">Only this department's final-year course registrations, students, and eligible staff are included.</p></div><span class="status-pill">{{ project_session.name|default:"No session" }}</span></div>
     <div class="card-grid metrics">
         <article class="metric-card"><span>Eligible course registrations</span><strong>{{ project_enrollment_count }}</strong></article>
         <article class="metric-card"><span>Allocation batches</span><strong>{{ project_batches|length }}</strong></article>
@@ -20,7 +20,7 @@
 </section>
 
 <section class="panel-card">
-    <div class="panel-head"><div><h2>Select supervisors and generate a balanced allocation</h2><p class="muted-note">Choose the final-year project course, set each selected lecturer's capacity, then review the random proposal before publishing.</p></div></div>
+    <div class="panel-head"><div><h2>Select supervisors and generate a balanced allocation</h2><p class="muted-note">Select a project course, academic session, and lecturers. Random allocation drafts include only students who do not already have a supervisor.</p></div></div>
     <form method="post" class="form-stack">
         {% csrf_token %}<input type="hidden" name="action" value="generate"><input type="hidden" name="department_id" value="{{ project_department.id }}">
         <div class="split-layout">
@@ -53,8 +53,22 @@
                 </tbody>
             </table>
         </div>
-        <button class="primary-btn small" type="submit">Generate draft allocation</button>
+        <button class="primary-btn small" type="submit">Generate random allocation draft</button>
     </form>
+</section>
+
+<section class="panel-card">
+    <div class="panel-head"><div><h2>Project submission deadlines</h2><p class="muted-note">A due deadline closes new project uploads for the selected course and academic session.</p></div></div>
+    <form method="post" class="inline-form">
+        {% csrf_token %}<input type="hidden" name="action" value="set-deadline"><input type="hidden" name="department_id" value="{{ project_department.id }}">
+        <label for="deadline-course">Project course</label><select id="deadline-course" name="course_id" required><option value="">Select a course</option>{% for course in project_courses %}<option value="{{ course.id }}">{{ course.code }} · {{ course.title }}</option>{% endfor %}</select>
+        <label for="deadline-session">Academic session</label><select id="deadline-session" name="session_id" required>{% for session in project_sessions %}<option value="{{ session.id }}" {% if project_session.id == session.id %}selected{% endif %}>{{ session.name }}</option>{% endfor %}</select>
+        <label for="project-submission-deadline">Submission deadline</label><input id="project-submission-deadline" type="datetime-local" name="deadline">
+        <button class="primary-btn small" type="submit">Save deadline</button><span class="muted-note">Leave the date blank to clear the deadline.</span>
+    </form>
+    <div class="table-wrap"><table><thead><tr><th>Course</th><th>Session</th><th>Deadline</th><th>Set by</th></tr></thead><tbody>
+        {% for item in project_deadlines %}<tr><td>{{ item.course.code }} · {{ item.course.title }}</td><td>{{ item.session.name }}</td><td>{{ item.deadline|date:"M j, Y H:i" }}</td><td>{{ item.set_by.full_name }}</td>{% empty %}<tr><td colspan="4">No project submission deadlines have been set.</td></tr>{% endfor %}
+    </tbody></table></div>
 </section>
 
 {% if project_batch %}
@@ -74,7 +88,7 @@
     {% if project_batch.status == "draft" %}
         <form method="post" class="approval-form">
             {% csrf_token %}<input type="hidden" name="action" value="publish"><input type="hidden" name="department_id" value="{{ project_department.id }}"><input type="hidden" name="batch_id" value="{{ project_batch.id }}">
-            <p>Publishing assigns every proposed student, records previous assignments, and notifies students and supervisors.</p>
+            <p>Publishing assigns each newly allocated student and notifies the student and selected supervisor by alert and email.</p>
             <button class="primary-btn small" type="submit">Approve and publish allocation</button>
         </form>
     {% elif project_batch.published_at %}<p class="muted-note">Published {{ project_batch.published_at|date:"M j, Y H:i" }} by {{ project_batch.published_by.full_name }}.</p>{% endif %}
@@ -92,9 +106,17 @@
 </section>
 
 <section class="panel-card">
-    <div class="panel-head"><h2>Department project overview</h2><a class="ghost-btn small" href="{% url 'portal:project-hod-students' %}?session={{ project_session.id }}">Open student list</a></div>
-    <div class="table-wrap"><table><thead><tr><th>Student</th><th>Programme</th><th>Supervisor</th><th>Topic</th><th>Latest screening</th><th>Defence</th></tr></thead><tbody>
-        {% for row in project_enrollment_rows %}<tr><td>{{ row.enrollment.student.full_name }}</td><td>{{ row.enrollment.programme.name|default:"—" }}</td><td>{{ row.assignment.supervisor.full_name|default:"Unassigned" }}</td><td>{{ row.enrollment.get_topic_status_display }}</td><td>{% if row.screening_run %}{{ row.screening_run.get_status_display }}{% else %}Not submitted{% endif %}</td><td>{% if row.defence_cleared %}<span class="status-pill success">Cleared for defence</span>{% elif row.clearance_eligible %}<span class="status-pill warning">Requirements met · awaiting HOD clearance</span>{% else %}<span class="status-pill warning">Pending</span>{% endif %}</td></tr>{% empty %}<tr><td colspan="6">No eligible final-year project registrations were found in this session.</td></tr>{% endfor %}
+    <div class="panel-head"><h2>Manual project allocation</h2><a class="ghost-btn small" href="{% url 'portal:project-hod-students' %}?session={{ project_session.id }}&department={{ project_department.id }}">Open student list</a></div>
+    <p class="muted-note">Assign each student to a lecturer manually. Use this for individual changes or students added after a random allocation.</p>
+    <div class="table-wrap"><table><thead><tr><th>Student</th><th>Programme / course</th><th>Current supervisor</th><th>Screening</th><th>Final approval</th><th>Manual assignment</th></tr></thead><tbody>
+        {% for row in project_enrollment_rows %}<tr>
+            <td>{{ row.enrollment.student.full_name }}<span class="table-cell-subtext">{{ row.enrollment.student.id_number|default:row.enrollment.student.username }}</span></td>
+            <td>{{ row.enrollment.programme.name|default:"—" }}<span class="table-cell-subtext">{{ row.enrollment.project_course.code }} · {{ row.enrollment.session.name }}</span></td>
+            <td>{{ row.assignment.supervisor.full_name|default:"Unassigned" }}</td>
+            <td>{% if row.screening_run %}{{ row.screening_run.get_status_display }}{% else %}Not submitted{% endif %}</td>
+            <td>{% if row.approval_state == "approved" %}Approved{% elif row.approval_state == "awaiting_coordinator" %}Awaiting coordinator{% else %}{{ row.approval_state|default:"Pending" }}{% endif %}</td>
+            <td><form method="post" class="form-stack">{% csrf_token %}<input type="hidden" name="action" value="manual-assignment"><input type="hidden" name="department_id" value="{{ project_department.id }}"><input type="hidden" name="enrollment_id" value="{{ row.enrollment.id }}"><select name="supervisor_id" required><option value="">Choose lecturer</option>{% for candidate in project_supervisor_rows %}<option value="{{ candidate.supervisor.id }}" {% if row.assignment.supervisor_id == candidate.supervisor.id %}disabled{% endif %}>{{ candidate.supervisor.full_name }}</option>{% endfor %}</select><input type="text" name="reason" minlength="8" placeholder="Reason for allocation" required><button class="ghost-btn small" type="submit">Assign supervisor</button></form></td>
+        </tr>{% empty %}<tr><td colspan="6">No project registrations were found in this academic session.</td></tr>{% endfor %}
     </tbody></table></div>
 </section>
 {% endblock %}

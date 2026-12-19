@@ -7,6 +7,7 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -26,6 +27,7 @@ from .models import (
     ProjectReview,
     ProjectScreeningRun,
     ProjectSubmission,
+    ProjectSubmissionDeadline,
     ProjectTopicVersion,
     StudentCourseRegistration,
     User,
@@ -554,19 +556,26 @@ class ProjectWorkflowTests(TestCase):
             dedupe_key=f"project-review:{review.pk}:hod:{self.hod.pk}",
         ).exists())
 
-    def test_external_screening_stays_blocked_without_egress_approval(self):
+    def test_external_screening_does_not_require_institutional_egress_approval(self):
         submission = self.make_submission()
         run = ProjectScreeningRun.all_objects.create(institution=self.institution, submission=submission)
         ProjectProviderResult.all_objects.bulk_create([
             ProjectProviderResult(institution=self.institution, run=run, provider=provider)
             for provider in ProjectProviderResult.Provider.values
         ])
-        with patch("portal.project_screening._copyleaks_token", side_effect=AssertionError("must not call provider")):
+        with patch.dict(os.environ, {
+            "COPYLEAKS_EMAIL": "", "COPYLEAKS_API_KEY": "",
+            "COPYLEAKS_ENABLED": "true", "PROJECT_SCREENING_ENABLED": "true",
+            "PROJECT_SCREENING_WEBHOOK_BASE_URL": "https://educonnect.example.edu",
+        }), patch("portal.project_screening._copyleaks_token", side_effect=AssertionError("credentials must gate provider calls")):
             self.assertEqual(claim_next_project_screening_run(), run.pk)
             status = process_project_screening_run(run.pk)
         run.refresh_from_db()
-        self.assertEqual(status, ProjectScreeningRun.Status.PROVIDER_ERROR)
+        self.assertEqual(status, ProjectScreeningRun.Status.FAILED_TO_COMPLETE)
         self.assertTrue(ProjectProviderResult.all_objects.filter(
+            run=run, error_code="credentials_missing",
+        ).exists())
+        self.assertFalse(ProjectProviderResult.all_objects.filter(
             run=run, status=ProjectProviderResult.Status.AWAITING_AUTHORIZATION,
         ).exists())
 
@@ -715,17 +724,7 @@ class ProjectWorkflowTests(TestCase):
         self.assertEqual(error.exception.code, "insufficient_credits")
         self.assertEqual(request.call_args.args[0], "https://api.copyleaks.com/v2/writer-detector/credits")
 
-    def test_hod_rescan_keeps_prior_result_and_enforces_egress_and_runtime_switches(self):
-        administrator = User.objects.create_user(
-            username="rescan-egress-admin", password="pass1234", role=User.Role.ADMIN, is_approved=True,
-        )
-        AIDataEgressApproval.all_objects.create(
-            institution=self.institution,
-            purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
-            approved_by=administrator,
-            approved_at=timezone.now(),
-            expires_at=timezone.now() + timedelta(days=30),
-        )
+    def test_hod_rescan_keeps_prior_result_and_obeys_runtime_switches(self):
         submission = self.make_submission()
         original = ProjectScreeningRun.all_objects.create(
             institution=self.institution,
@@ -1007,19 +1006,19 @@ class ProjectWorkflowTests(TestCase):
         )
         ProjectApproval.all_objects.create(
             institution=self.institution, enrollment=self.enrollment, submission=submission,
-            kind=ProjectApproval.Kind.DEPARTMENT, approved=True, approved_by=self.hod,
-            reason="Department review complete.",
+            kind=ProjectApproval.Kind.COORDINATOR, approved=True, approved_by=self.hod,
+            reason="Coordinator review complete.",
         )
         eligible, reasons, _latest = defence_eligibility(self.enrollment)
         self.assertFalse(eligible)
         self.assertTrue(any("supervisor" in reason.lower() for reason in reasons))
 
-    def test_defence_decision_cannot_precede_requirements(self):
+    def test_coordinator_decision_cannot_precede_supervisor_approval(self):
         submission = self.make_submission()
-        with self.assertRaises(ValidationError):
+        with self.assertRaisesMessage(ValidationError, "supervisor must approve"):
             record_project_approval(
                 user=self.hod, enrollment=self.enrollment, submission=submission,
-                kind=ProjectApproval.Kind.DEFENCE, approved=True, reason="Cleared for defence.",
+                kind=ProjectApproval.Kind.COORDINATOR, approved=True, reason="Coordinator reviewed the final version.",
             )
         self.make_approved_topic_and_assignment()
         self.make_passed_screening(submission)
@@ -1029,16 +1028,12 @@ class ProjectWorkflowTests(TestCase):
         )
         record_project_approval(
             user=self.hod, enrollment=self.enrollment, submission=submission,
-            kind=ProjectApproval.Kind.DEPARTMENT, approved=True, reason="Department reviewed the final version.",
+            kind=ProjectApproval.Kind.COORDINATOR, approved=True, reason="Coordinator reviewed the final version.",
         )
         self.assertTrue(defence_eligibility(self.enrollment)[0])
-        record_project_approval(
-            user=self.hod, enrollment=self.enrollment, submission=submission,
-            kind=ProjectApproval.Kind.DEFENCE, approved=True, reason="Cleared for the scheduled defence.",
-        )
-        self.assertTrue(ProjectApproval.all_objects.filter(
+        self.assertFalse(ProjectApproval.all_objects.filter(
             enrollment=self.enrollment, submission=submission,
-            kind=ProjectApproval.Kind.DEFENCE, approved=True,
+            kind__in=[ProjectApproval.Kind.DEPARTMENT, ProjectApproval.Kind.DEFENCE],
         ).exists())
 
     def test_copyleaks_export_positions_become_safe_passage_excerpts(self):
@@ -1098,3 +1093,29 @@ class ProjectWorkflowTests(TestCase):
         self.client.force_login(administrator)
         response = self.client.get(reverse("portal:project-settings"))
         self.assertEqual(response.status_code, 200)
+
+    def test_hod_deadline_closes_student_project_uploads_after_due_time(self):
+        due_at = timezone.now() - timedelta(minutes=1)
+        self.client.force_login(self.hod)
+        response = self.client.post(reverse("portal:project-hod-coordinator"), {
+            "action": "set-deadline",
+            "course_id": self.course.pk,
+            "session_id": self.session.pk,
+            "deadline": timezone.localtime(due_at).strftime("%Y-%m-%dT%H:%M"),
+        })
+
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(ProjectSubmissionDeadline.all_objects.filter(
+            institution=self.institution, course=self.course, session=self.session,
+        ).exists())
+
+        self.client.force_login(self.student)
+        response = self.client.post(reverse("portal:student-project-home"), {
+            "action": "upload-document",
+            "enrollment_id": self.enrollment.pk,
+            "kind": ProjectSubmission.Kind.FINAL,
+            "document": SimpleUploadedFile("project.pdf", b"too late", content_type="application/pdf"),
+        })
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(ProjectSubmission.all_objects.filter(enrollment=self.enrollment).exists())

@@ -11,11 +11,11 @@ from django.utils import timezone
 
 from .models import (
     AcademicSession,
-    AIDataEgressApproval,
     AuditLog,
     Course,
     Department,
     ProjectAllocationBatch,
+    ProjectCoordinatorAssignment,
     ProjectApproval,
     ProjectAssignment,
     ProjectEnrollment,
@@ -25,6 +25,7 @@ from .models import (
     ProjectReview,
     ProjectScreeningRun,
     ProjectSubmission,
+    ProjectSubmissionDeadline,
     ProjectSupervisorSelection,
     RoleAssignment,
     StudentCourseRegistration,
@@ -87,19 +88,12 @@ def project_policy_snapshot(policy):
         "ai_threshold": str(_bounded_project_threshold(policy.ai_threshold)),
         "copyleaks_enabled": bool(policy.copyleaks_enabled),
         "copyleaks_ai_required": bool(policy.copyleaks_ai_required),
-        "require_topic_approval": bool(policy.require_topic_approval),
-        "require_supervisor_approval": bool(policy.require_supervisor_approval),
-        "require_hod_approval": bool(policy.require_hod_approval),
-        "max_upload_size_mb": int(policy.max_upload_size_mb),
-        "max_resubmissions": int(policy.max_resubmissions),
         "allowed_file_types": list(policy.allowed_file_types or ["pdf", "docx"]),
         "policy_updated_at": policy.updated_at.isoformat() if policy.updated_at else None,
     }
 
 
 def project_session(institution_id, policy=None):
-    if policy and policy.academic_session_id:
-        return policy.academic_session
     return AcademicSession.all_objects.filter(institution_id=institution_id, is_current=True).first()
 
 
@@ -168,9 +162,7 @@ def eligible_project_supervisors(department):
         | Q(headed_department__id=department.pk)
     ).filter(
         Q(role=User.Role.LECTURER)
-        | Q(role=User.Role.HOD)
         | Q(role_assignments__role=User.Role.LECTURER, role_assignments__is_active=True)
-        | Q(role_assignments__role=User.Role.HOD, role_assignments__is_active=True)
     ).distinct().order_by("last_name", "first_name", "username")
 
 
@@ -184,9 +176,16 @@ def create_project_allocation_batch(*, user, department, course, session, capaci
     if not course.level.isdigit() or int(course.level) < 100:
         raise ValidationError("Select a final-year project course.")
 
-    eligible_students = registered_final_year_students(course, session)
+    registered_students = registered_final_year_students(course, session)
+    assigned_student_ids = set(ProjectAssignment.all_objects.filter(
+        institution_id=user.institution_id,
+        is_active=True,
+        enrollment__project_course=course,
+        enrollment__session=session,
+    ).values_list("enrollment__student_id", flat=True))
+    eligible_students = [student for student in registered_students if student.pk not in assigned_student_ids]
     if not eligible_students:
-        raise ValidationError("No active final-year students are registered for this course and session.")
+        raise ValidationError("There are no newly registered final-year students waiting for a supervisor in this course and session.")
 
     supervisor_scope = {supervisor.pk: supervisor for supervisor in eligible_project_supervisors(department)}
     normalized_capacities = {}
@@ -204,11 +203,21 @@ def create_project_allocation_batch(*, user, department, course, session, capaci
 
     if not normalized_capacities:
         raise ValidationError("Select at least one eligible supervisor.")
-    available_capacity = sum(normalized_capacities.values())
+    existing_loads = {
+        supervisor_id: ProjectAssignment.all_objects.filter(
+            institution_id=user.institution_id,
+            supervisor_id=supervisor_id,
+            is_active=True,
+            enrollment__department=department,
+            enrollment__session=session,
+        ).count()
+        for supervisor_id in normalized_capacities
+    }
+    available_capacity = sum(max(0, normalized_capacities[pk] - existing_loads[pk]) for pk in normalized_capacities)
     if available_capacity < len(eligible_students):
         raise ValidationError(
-            f"Insufficient supervision capacity: {len(eligible_students)} students need placement, "
-            f"but the selected supervisors have capacity for {available_capacity}."
+            f"Insufficient supervision capacity: {len(eligible_students)} new students need placement, "
+            f"but the selected lecturers have room for {available_capacity} after current assignments."
         )
 
     seed = secrets.token_urlsafe(32)
@@ -217,7 +226,7 @@ def create_project_allocation_batch(*, user, department, course, session, capaci
     rng.shuffle(supervisors)
     students = sorted(eligible_students, key=lambda student: (student.username, student.pk))
     rng.shuffle(students)
-    loads = {supervisor.pk: 0 for supervisor in supervisors}
+    loads = {supervisor.pk: existing_loads[supervisor.pk] for supervisor in supervisors}
     proposals = []
 
     with transaction.atomic():
@@ -478,12 +487,65 @@ def reassign_project_student(*, user, enrollment_id, new_supervisor_id, reason):
     return assignment
 
 
-def screening_egress_is_authorized(institution_id):
-    approval = AIDataEgressApproval.all_objects.filter(
-        institution_id=institution_id,
-        purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
-    ).first()
-    return bool(approval and approval.authorizes(institution_id, AIDataEgressApproval.Purpose.PROJECT_SCREENING))
+def assign_project_supervisor_manually(*, user, enrollment_id, supervisor_id, reason):
+    """Assign one student directly; only an HOD can create this assignment."""
+    reason = (reason or "").strip()
+    if len(reason) < 8:
+        raise ValidationError("Provide a reason of at least 8 characters for the manual allocation.")
+    with transaction.atomic():
+        enrollment = ProjectEnrollment.all_objects.select_for_update().select_related("department", "student").get(
+            pk=enrollment_id, institution_id=user.institution_id
+        )
+        require_hod_department(user, enrollment.department_id)
+        supervisor = eligible_project_supervisors(enrollment.department).filter(pk=supervisor_id).first()
+        if not supervisor:
+            raise PermissionDenied("Select an eligible lecturer from this department.")
+        User.all_objects.select_for_update().get(pk=supervisor.pk, institution_id=user.institution_id)
+        previous = ProjectAssignment.all_objects.select_for_update().filter(
+            institution_id=user.institution_id, enrollment=enrollment, is_active=True
+        ).first()
+        if previous and previous.supervisor_id == supervisor.pk:
+            raise ValidationError("This lecturer is already assigned to the student.")
+        capacity_selection = ProjectSupervisorSelection.all_objects.filter(
+            institution_id=user.institution_id, lecturer=supervisor,
+            batch__department_id=enrollment.department_id, batch__session_id=enrollment.session_id,
+            batch__status=ProjectAllocationBatch.Status.PUBLISHED,
+        ).order_by("-batch__published_at", "-id").first()
+        capacity = capacity_selection.capacity if capacity_selection else 10
+        current_load = ProjectAssignment.all_objects.filter(
+            institution_id=user.institution_id, supervisor=supervisor, is_active=True,
+            enrollment__department_id=enrollment.department_id, enrollment__session_id=enrollment.session_id,
+        ).exclude(enrollment=enrollment).count()
+        if current_load >= capacity:
+            raise ValidationError("The selected lecturer has reached the recorded supervision capacity for this session.")
+        now = timezone.now()
+        old_supervisor = previous.supervisor if previous else None
+        if previous:
+            previous.is_active = False
+            previous.ended_at = now
+            previous.reassignment_reason = reason
+            previous.save(update_fields=["is_active", "ended_at", "reassignment_reason", "updated_at"] )
+        assignment = ProjectAssignment.all_objects.create(
+            institution_id=user.institution_id, enrollment=enrollment, supervisor=supervisor,
+            assigned_by=user, is_active=True, assigned_at=now, reassignment_reason=reason,
+        )
+        AuditLog.objects.create(
+            institution_id=user.institution_id, user=user,
+            action="project_supervisor_reassigned" if previous else "project_supervisor_assigned_manually",
+            description=reason, object_type="ProjectEnrollment", object_id=str(enrollment.pk),
+            old_value={"supervisor_id": old_supervisor.pk} if old_supervisor else {},
+            new_value={"supervisor_id": supervisor.pk, "assignment_id": assignment.pk},
+        )
+        _notify(enrollment.student, title="Project supervisor assigned",
+                body=f"Your project supervisor is {supervisor.full_name}.",
+                target="/project/student/", dedupe_key=f"project-manual-assignment:{assignment.pk}:student")
+        if old_supervisor:
+            _notify(old_supervisor, title="Project supervision reassigned", body=reason,
+                    target="/project/supervisor/", dedupe_key=f"project-manual-assignment:{assignment.pk}:old")
+        _notify(supervisor, title="Project student assigned",
+                body=f"{enrollment.student.full_name} has been assigned to you by the department HOD.",
+                target="/project/supervisor/", dedupe_key=f"project-manual-assignment:{assignment.pk}:supervisor")
+    return assignment
 
 
 def latest_screening_run(submission):
@@ -497,8 +559,6 @@ def create_project_screening_rescan(*, user, submission):
     if not user or not user.is_authenticated or user.institution_id != submission.institution_id:
         raise PermissionDenied("You are not authorized to rescan this project.")
     require_hod_department(user, submission.enrollment.department_id)
-    if not screening_egress_is_authorized(user.institution_id):
-        raise ValidationError("Active institutional egress approval is required before rescanning a document.")
     policy = project_policy(user.institution_id) or ProjectPolicy(institution_id=user.institution_id)
     if not policy.enabled or not policy.copyleaks_enabled:
         raise ValidationError("Project screening or the Copyleaks provider is disabled by the institution.")
@@ -689,10 +749,18 @@ def evaluate_screening_run(run):
     return run.status
 
 
+def _latest_project_approval(submission, kind):
+    if not submission:
+        return None
+    return ProjectApproval.all_objects.filter(
+        institution_id=submission.institution_id,
+        submission=submission,
+        kind=kind,
+    ).order_by("-approved_at", "-id").first()
+
+
 def defence_eligibility(enrollment):
-    policy = project_policy(enrollment.institution_id)
-    if not policy:
-        policy = ProjectPolicy(institution_id=enrollment.institution_id)
+    policy = project_policy(enrollment.institution_id) or ProjectPolicy(institution_id=enrollment.institution_id)
     reasons = []
     assignment = ProjectAssignment.all_objects.filter(
         institution_id=enrollment.institution_id,
@@ -701,8 +769,6 @@ def defence_eligibility(enrollment):
     ).select_related("supervisor").first()
     if not assignment:
         reasons.append("No active project supervisor is assigned.")
-    if policy.require_topic_approval and enrollment.topic_status != ProjectEnrollment.TopicStatus.APPROVED:
-        reasons.append("The project topic has not been approved.")
     final_submission = ProjectSubmission.all_objects.filter(
         institution_id=enrollment.institution_id,
         enrollment=enrollment,
@@ -719,7 +785,7 @@ def defence_eligibility(enrollment):
         if not run:
             reasons.append("Mandatory screening has not completed.")
         elif run.status not in {ProjectScreeningRun.Status.PASSED, ProjectScreeningRun.Status.APPROVED}:
-            reasons.append("The latest completed project version is not cleared by mandatory screening and review.")
+            reasons.append("The latest completed project version has not passed screening.")
         else:
             required_providers = []
             if plagiarism_enabled:
@@ -733,24 +799,13 @@ def defence_eligibility(enrollment):
                 or available_results[provider].score_percent is None
                 for provider in required_providers
             ):
-                reasons.append("A provider required by the current policy has not screened this version.")
-    approvals = {}
-    for item in ProjectApproval.all_objects.filter(
-        institution_id=enrollment.institution_id,
-        enrollment=enrollment,
-        submission=final_submission,
-    ).order_by("-approved_at", "-id"):
-        approvals.setdefault(item.kind, item)
-    if policy.require_supervisor_approval and not (
-        approvals.get(ProjectApproval.Kind.SUPERVISOR)
-        and approvals[ProjectApproval.Kind.SUPERVISOR].approved
-    ):
-        reasons.append("An approved supervisor decision is still required for this version.")
-    if policy.require_hod_approval and not (
-        approvals.get(ProjectApproval.Kind.DEPARTMENT)
-        and approvals[ProjectApproval.Kind.DEPARTMENT].approved
-    ):
-        reasons.append("An approved departmental decision is still required for this version.")
+                reasons.append("A screening provider required by the active policy has not completed this version.")
+    supervisor_approval = _latest_project_approval(final_submission, ProjectApproval.Kind.SUPERVISOR)
+    if not supervisor_approval or not supervisor_approval.approved:
+        reasons.append("The project supervisor has not approved this version.")
+    coordinator_approval = _latest_project_approval(final_submission, ProjectApproval.Kind.COORDINATOR)
+    if not coordinator_approval or not coordinator_approval.approved:
+        reasons.append("The project coordinator has not approved this version.")
     return not reasons, reasons, final_submission
 
 
@@ -764,8 +819,17 @@ def record_project_approval(*, user, enrollment, submission, kind, approved, rea
         raise ValidationError("Project approvals apply only to the completed project submission.")
     if not isinstance(approved, bool):
         raise ValidationError("Choose approve or reject for this project decision.")
-    if kind not in ProjectApproval.Kind.values:
+    if kind not in {ProjectApproval.Kind.SUPERVISOR, ProjectApproval.Kind.COORDINATOR}:
         raise ValidationError("Choose a valid project approval type.")
+    latest_submission = ProjectSubmission.all_objects.filter(
+        institution_id=enrollment.institution_id,
+        enrollment=enrollment,
+        kind=ProjectSubmission.Kind.FINAL,
+    ).order_by("-version", "-submitted_at").first()
+    if kind in {ProjectApproval.Kind.SUPERVISOR, ProjectApproval.Kind.COORDINATOR} and (
+        not latest_submission or latest_submission.pk != submission.pk
+    ):
+        raise ValidationError("Only the latest completed project version can be approved.")
     if kind == ProjectApproval.Kind.SUPERVISOR:
         active_assignment = ProjectAssignment.all_objects.filter(
             institution_id=user.institution_id,
@@ -775,13 +839,16 @@ def record_project_approval(*, user, enrollment, submission, kind, approved, rea
         ).exists()
         if not active_assignment:
             raise PermissionDenied("Only the currently assigned supervisor may approve this project.")
-    elif kind in {ProjectApproval.Kind.DEPARTMENT, ProjectApproval.Kind.DEFENCE}:
-        require_hod_department(user, enrollment.department_id)
-    if kind == ProjectApproval.Kind.DEFENCE and approved:
-        eligible, reasons, latest = defence_eligibility(enrollment)
-        if latest is None or latest.pk != submission.pk or not eligible:
-            detail = " ".join(reasons) if reasons else "Only the latest project version can be cleared for defence."
-            raise ValidationError(f"Defence clearance is unavailable. {detail}")
+    elif kind == ProjectApproval.Kind.COORDINATOR:
+        supervisor_approval = _latest_project_approval(submission, ProjectApproval.Kind.SUPERVISOR)
+        if not supervisor_approval or not supervisor_approval.approved:
+            raise ValidationError("The project supervisor must approve this version before coordinator review.")
+        if user.has_role(User.Role.HOD):
+            require_hod_department(user, enrollment.department_id)
+        elif not ProjectCoordinatorAssignment.all_objects.filter(
+            institution_id=user.institution_id, department_id=enrollment.department_id, lecturer=user
+        ).exists():
+            raise PermissionDenied("Only the selected project coordinator or the department HOD may approve this version.")
 
     with transaction.atomic():
         approval = ProjectApproval.all_objects.create(
@@ -802,13 +869,22 @@ def record_project_approval(*, user, enrollment, submission, kind, approved, rea
             object_id=str(submission.pk),
             new_value={"enrollment_id": enrollment.pk, "submission_id": submission.pk, "kind": kind, "approved": approved},
         )
-        if approved:
-            eligible, _reasons, latest = defence_eligibility(enrollment)
-            if latest and latest.pk == submission.pk and eligible:
-                _notify(enrollment.student, title="Defence clearance available",
-                        body="Your latest project version has met the configured defence requirements.",
-                        target="/project/student/", dedupe_key=f"project-defence-clearance:{submission.pk}")
-        else:
+        if approved and kind == ProjectApproval.Kind.SUPERVISOR:
+            coordinator = ProjectCoordinatorAssignment.all_objects.filter(
+                institution_id=enrollment.institution_id, department_id=enrollment.department_id
+            ).select_related("lecturer").first()
+            if coordinator:
+                _notify(
+                    coordinator.lecturer, title="Project awaiting coordinator approval",
+                    body=f"{enrollment.student.full_name}'s completed project was approved by the supervisor and is ready for your review.",
+                    target="/project/coordinator/students/",
+                    dedupe_key=f"project-coordinator-review:{submission.pk}:{coordinator.lecturer_id}",
+                )
+        if approved and kind == ProjectApproval.Kind.COORDINATOR:
+            _notify(enrollment.student, title="Project approved for defence",
+                    body="Your supervisor and project coordinator approved the latest completed project version.",
+                    target="/project/student/", dedupe_key=f"project-defence-clearance:{submission.pk}")
+        elif not approved:
             _notify(enrollment.student, title="Project approval not granted", body=reason,
                     target="/project/student/", dedupe_key=f"project-approval-rejected:{approval.pk}")
     return approval
