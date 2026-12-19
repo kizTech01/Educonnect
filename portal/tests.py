@@ -1769,7 +1769,10 @@ class DashboardAndCourseFlowTests(TestCase):
         )
 
         self.client.force_login(self.admin)
-        response = self.client.get(reverse("portal:admin-courses"), {"programme": programme.pk})
+        response = self.client.get(
+            reverse("portal:admin-courses"),
+            {"department": self.department.pk, "programme": programme.pk},
+        )
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, shared_course.code)

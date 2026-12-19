@@ -192,6 +192,9 @@ if (programmeOptionsNode && departmentOptionsNode) {
         const department = selects.find((item) => item.name.endsWith("department"));
         const programme = selects.find((item) => item.name.endsWith("programme"));
         if (!department) return;
+        const allowedProgrammeIds = new Set(
+            Array.from(programme?.options || []).map((item) => item.value).filter(Boolean),
+        );
 
         const updateDepartments = () => {
             if (!faculty) return;
@@ -210,9 +213,11 @@ if (programmeOptionsNode && departmentOptionsNode) {
             const selected = new Set(Array.from(programme.selectedOptions).map((item) => item.value));
             const departmentId = department.value;
             const independentProgrammeFilter = programme.dataset.independentProgrammeFilter === "true";
-            const options = departmentId
-                ? programmeOptions.filter((item) => String(item.department_id) === departmentId)
-                : (independentProgrammeFilter ? programmeOptions : []);
+            const options = independentProgrammeFilter
+                ? programmeOptions.filter((item) => allowedProgrammeIds.has(String(item.id)))
+                : (departmentId
+                    ? programmeOptions.filter((item) => String(item.department_id) === departmentId)
+                    : []);
             programme.replaceChildren();
             if (!programme.multiple) programme.add(new Option("All programmes", ""));
             options.forEach((item) => programme.add(new Option(

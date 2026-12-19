@@ -135,6 +135,85 @@ class SharedCourseCurriculumTests(TestCase):
             student=student, course=course, session=self.session, is_active=True,
         ).exists())
 
+    def test_student_course_filters_show_shared_courses_from_another_department(self):
+        self._upload(self.cyber_security, b"CYB301 Network Security 300 3 units")
+        other_department = Department.objects.create(
+            institution=self.department.institution,
+            name="Information Systems",
+            code="IFS",
+        )
+        shared_course = Course.objects.create(
+            department=other_department,
+            academic_session=self.session,
+            code="IFS301",
+            title="Shared Information Systems",
+            level="300",
+            is_free=True,
+        )
+        curriculum = Curriculum.objects.get(
+            department=self.department,
+            programme=self.cyber_security,
+            effective_session=self.session,
+        )
+        CurriculumCourse.objects.create(
+            curriculum=curriculum,
+            course=shared_course,
+            level="300",
+            credit_units=3,
+        )
+        student = User.objects.create_user(
+            username="shared-course-student", password="pass1234", role=User.Role.STUDENT,
+            department=self.department, programme=self.cyber_security, level="300",
+            id_number="CYB-SHARED-1", email="shared-course@example.com",
+        )
+        self.client.force_login(student)
+
+        initial_page = self.client.get(reverse("portal:student-courses"))
+        self.assertIsNone(initial_page.context["filter_form"]["department"].value())
+
+        filtered_page = self.client.get(
+            reverse("portal:student-courses"),
+            {"department": "", "programme": self.cyber_security.pk},
+        )
+
+        self.assertEqual(filtered_page.status_code, 200)
+        self.assertContains(filtered_page, shared_course.code)
+
+    def test_lecturer_can_combine_course_department_and_shared_programme_filters(self):
+        other_department = Department.objects.create(
+            institution=self.department.institution,
+            name="Information Systems",
+            code="IFS",
+        )
+        other_programme = Programme.objects.create(
+            institution=self.department.institution,
+            department=other_department,
+            name="Information Systems",
+            code="BIS",
+        )
+        shared_course = Course.objects.create(
+            department=self.department,
+            academic_session=self.session,
+            code="CSC401",
+            title="Shared catalogue course",
+            level="400",
+            is_free=True,
+        )
+        shared_course.programmes.add(other_programme)
+        lecturer = User.objects.create_user(
+            username="shared-course-lecturer", password="pass1234", role=User.Role.LECTURER,
+            department=self.department, email="shared-lecturer@example.com",
+        )
+        self.client.force_login(lecturer)
+
+        response = self.client.get(
+            reverse("portal:lecturer-courses"),
+            {"department": self.department.pk, "programme": other_programme.pk},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, shared_course.code)
+
     def test_course_codes_are_isolated_by_institution(self):
         other = Institution.objects.create(
             name="Other University", institution_code="OTHER", email="other@example.com", subdomain="other",

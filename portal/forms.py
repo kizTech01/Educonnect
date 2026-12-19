@@ -713,8 +713,10 @@ class StudentCourseFilterForm(forms.Form):
                     pk=student.programme_id
                 )
                 self.initial.setdefault("programme", student.programme_id)
-            if student.department_id:
-                self.initial.setdefault("department", student.department_id)
+        # A programme curriculum can include shared courses owned by another
+        # department. Do not preselect the student's department, which would
+        # silently hide those rows from the initial filter.
+        self.fields["department"].empty_label = "All departments"
         self.fields["programme"].empty_label = "All programmes"
         self.fields["programme"].widget.attrs["data-independent-programme-filter"] = "true"
         self.fields["search"].widget.attrs["placeholder"] = "Course code, title, or lecturer"
@@ -783,17 +785,13 @@ class CourseBrowseFilterForm(forms.Form):
         self.fields["faculty"].queryset = faculties
         self.fields["faculty"].empty_label = "All faculties"
         self.fields["department"].queryset = departments
+        self.fields["department"].empty_label = "All departments"
         selected_faculty = self.data.get(self.add_prefix("faculty")) or self.initial.get("faculty")
         if selected_faculty:
             self.fields["department"].queryset = self.fields["department"].queryset.filter(
                 faculty_id=selected_faculty
             )
         self.fields["programme"].queryset = programmes
-        selected_department = self.data.get(self.add_prefix("department")) or self.initial.get("department")
-        if selected_department:
-            self.fields["programme"].queryset = self.fields["programme"].queryset.filter(
-                department_id=selected_department
-            )
         self.fields["programme"].empty_label = "All programmes"
         self.fields["programme"].widget.attrs["data-independent-programme-filter"] = "true"
         for field in self.fields.values():
@@ -846,11 +844,7 @@ class LecturerCourseFilterForm(forms.Form):
             Programme.objects.filter(institution=institution, is_active=True)
             if institution else Programme.objects.none()
         )
-        selected_department = self.data.get(self.add_prefix("department")) or self.initial.get("department")
-        if selected_department:
-            self.fields["programme"].queryset = self.fields["programme"].queryset.filter(
-                department_id=selected_department
-            )
+        self.fields["department"].empty_label = "All departments"
         self.fields["programme"].empty_label = "All programmes"
         self.fields["programme"].widget.attrs["data-independent-programme-filter"] = "true"
         for field in self.fields.values():
