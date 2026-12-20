@@ -219,6 +219,8 @@ from .models import (
     ProjectAssignment,
     ProjectCoordinatorAssignment,
     ProjectSubmission,
+    ProjectTopicVersion,
+    ProjectApproval,
     LecturerCourseRegistration,
     StudentCourseRegistration,
     Timetable,
@@ -1005,6 +1007,53 @@ def sidebar_links(request):
     selected_role = active_role(request)
     unread_message_count = 0
     pending_exam_card_count = pending_exam_card_count_for_user(request.user)
+
+    def supervisor_project_message_count(user):
+        submissions_count = ProjectSubmission.all_objects.filter(
+            institution_id=user.institution_id,
+            enrollment__assignments__supervisor=user,
+            enrollment__assignments__is_active=True,
+            supervisor_seen_at__isnull=True,
+        ).distinct().count()
+        topics_count = ProjectTopicVersion.all_objects.filter(
+            institution_id=user.institution_id,
+            enrollment__assignments__supervisor=user,
+            enrollment__assignments__is_active=True,
+            supervisor_seen_at__isnull=True,
+        ).distinct().count()
+        return submissions_count + topics_count
+
+    def coordinator_pending_project_count(user):
+        department_ids = list(ProjectCoordinatorAssignment.all_objects.filter(
+            institution_id=user.institution_id,
+            lecturer=user,
+        ).values_list("department_id", flat=True))
+        if not department_ids:
+            return 0
+        submissions = ProjectSubmission.all_objects.filter(
+            institution_id=user.institution_id,
+            kind="final",
+            enrollment__department_id__in=department_ids,
+        ).select_related("enrollment").order_by("enrollment_id", "-version", "-submitted_at")
+        latest_by_enrollment = {}
+        for submission in submissions:
+            latest_by_enrollment.setdefault(submission.enrollment_id, submission)
+        pending = 0
+        for submission in latest_by_enrollment.values():
+            supervisor_approval = ProjectApproval.all_objects.filter(
+                institution_id=user.institution_id,
+                submission=submission,
+                kind=ProjectApproval.Kind.SUPERVISOR,
+            ).first()
+            if not supervisor_approval or supervisor_approval.decision != ProjectApproval.Decision.COMPLETE:
+                continue
+            coordinator_approval = ProjectApproval.all_objects.filter(
+                institution_id=user.institution_id,
+                submission=submission,
+                kind=ProjectApproval.Kind.COORDINATOR,
+            ).exists()
+            pending += int(not coordinator_approval)
+        return pending
     if request.user.is_authenticated and selected_role == User.Role.STUDENT:
         unread_message_count = NotificationRecipient.objects.filter(
             student=request.user,
@@ -1041,23 +1090,27 @@ def sidebar_links(request):
         if not request.user.is_superuser:
             links.insert(-2, {"label": "Project validation", "url_name": "portal:project-settings"})
     elif selected_role == User.Role.HOD:
-        supervised_unread_count = ProjectSubmission.all_objects.filter(
-            institution_id=request.user.institution_id,
-            enrollment__assignments__supervisor=request.user,
-            enrollment__assignments__is_active=True,
-            supervisor_seen_at__isnull=True,
-        ).distinct().count()
+        supervised_unread_count = supervisor_project_message_count(request.user)
         project_children = [
             {"label": "Project Supervisors", "url_name": "portal:project-hod-coordinator"},
             {"label": "Student", "url_name": "portal:project-hod-students"},
             {"label": "Project coordinator", "url_name": "portal:project-hod-coordinator-selection"},
         ]
+        if ProjectCoordinatorAssignment.all_objects.filter(
+            institution_id=request.user.institution_id, lecturer=request.user,
+        ).exists():
+            project_children.append({
+                "label": "Coordinator students",
+                "url_name": "portal:project-coordinator-students",
+                "badge_count": coordinator_pending_project_count(request.user),
+                "badge_label": "project awaiting coordinator review",
+            })
         if ProjectAssignment.all_objects.filter(
             institution_id=request.user.institution_id, supervisor=request.user, is_active=True,
         ).exists():
             project_children.insert(0, {
                 "label": "My supervised students", "url_name": "portal:project-supervisor-home",
-                "badge_count": supervised_unread_count, "badge_label": "new project submission",
+                "badge_count": supervised_unread_count, "badge_label": "new project topic or document",
             })
         links = [
             {"label": "Dashboard", "url_name": "portal:lecturer-dashboard"},
@@ -1125,12 +1178,7 @@ def sidebar_links(request):
                 {"label": "Lecturers", "url_name": "portal:hod-department-lecturers"},
                 {"label": "Assign Exam Officer", "url_name": "portal:hod-exam-officer"},
             ]
-        supervised_unread_count = ProjectSubmission.all_objects.filter(
-            institution_id=request.user.institution_id,
-            enrollment__assignments__supervisor=request.user,
-            enrollment__assignments__is_active=True,
-            supervisor_seen_at__isnull=True,
-        ).distinct().count()
+        supervised_unread_count = supervisor_project_message_count(request.user)
         project_children = []
         if request.user.has_role(User.Role.HOD):
             project_children.extend([
@@ -1143,12 +1191,17 @@ def sidebar_links(request):
         ).exists():
             project_children.append({
                 "label": "My supervised students", "url_name": "portal:project-supervisor-home",
-                "badge_count": supervised_unread_count, "badge_label": "new project submission",
+                "badge_count": supervised_unread_count, "badge_label": "new project topic or document",
             })
-        if not request.user.has_role(User.Role.HOD) and ProjectCoordinatorAssignment.all_objects.filter(
+        if ProjectCoordinatorAssignment.all_objects.filter(
             institution_id=request.user.institution_id, lecturer=request.user,
         ).exists():
-            project_children.append({"label": "Students", "url_name": "portal:project-coordinator-students"})
+            project_children.append({
+                "label": "Coordinator students",
+                "url_name": "portal:project-coordinator-students",
+                "badge_count": coordinator_pending_project_count(request.user),
+                "badge_label": "project awaiting coordinator review",
+            })
         if project_children:
             links.insert(1, {"label": "Project", "children": project_children})
         if request.user.has_role(User.Role.EXAM_OFFICER):
@@ -1194,6 +1247,8 @@ def sidebar_links(request):
     if selected_role in {User.Role.HOD, User.Role.EXAM_OFFICER}:
         links.append({"label": "Profile", "url_name": "portal:profile"})
         links.insert(-1, {"label": "EduConnect AI", "url_name": "portal:ai-assistant"})
+    if request.user.is_authenticated:
+        links.insert(-1, {"label": "Project documents", "url_name": "portal:project-documents"})
     resolved_links = []
     for item in links:
         if "children" in item:

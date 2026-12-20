@@ -25,7 +25,7 @@
                 <select id="topic-decision-{{ topic.id }}" name="decision" required>
                     <option value="approved">Approve topic</option><option value="corrections">Request corrections</option><option value="rejected">Decline topic</option>
                 </select>
-                <label for="topic-feedback-{{ topic.id }}">Explanation</label><textarea id="topic-feedback-{{ topic.id }}" name="feedback" minlength="8" required></textarea>
+                <label for="topic-feedback-{{ topic.id }}">Explanation (optional)</label><textarea id="topic-feedback-{{ topic.id }}" name="feedback" placeholder="Add guidance if needed"></textarea>
                 <button class="primary-btn small" type="submit">Save topic review</button>
             </form>
         </article>
@@ -36,9 +36,10 @@
     <div class="panel-head"><h2>Submissions and screening</h2></div>
     {% for submission in submissions %}
         <article class="project-submission-card">
-            <div class="panel-head"><div><h3>{{ submission.get_kind_display }}{% if submission.chapter_name %} · {{ submission.chapter_name }}{% endif %} · version {{ submission.version }}</h3><p class="muted-note">{{ submission.original_filename }} · {{ submission.submitted_at|date:"M j, Y H:i" }} · SHA-256 {{ submission.sha256 }}</p></div><a class="ghost-btn small" href="{% url 'portal:project-submission-download' submission.id %}">Download document</a></div>
+            <div class="panel-head"><div><h3>{{ submission.get_kind_display }}{% if submission.chapter_name %} · {{ submission.chapter_name }}{% endif %} · version {{ submission.version }}</h3><p class="muted-note">{{ submission.original_filename }} · {{ submission.submitted_at|date:"M j, Y H:i" }} · SHA-256 {{ submission.sha256 }}</p></div><div><a class="ghost-btn small" href="{% url 'portal:project-submission-view' submission.id %}" target="_blank" rel="noopener">View</a> <a class="ghost-btn small" href="{% url 'portal:project-submission-download' submission.id %}">Download</a></div></div>
             {% if submission.screening_run %}
-                <p><strong>Screening:</strong> {{ submission.screening_run.get_status_display }} · {{ submission.screening_run.decision }}</p>
+                <div class="notice-card"><strong>Combined plagiarism + AI result:</strong> {% if submission.screening_run.combined_percent != None %}{{ submission.screening_run.combined_percent }}%{% else %}Pending both detector results{% endif %} · {{ submission.screening_run.get_status_display }}<p class="muted-note">The combined result must be 20% or less to pass.</p></div>
+                <details class="project-history-details"><summary>View detector details</summary>
                 <div class="project-provider-grid">
                 {% for result in submission.screening_run.provider_results.all %}
                     {% if result.provider == "copyleaks_plagiarism" or result.provider == "copyleaks_ai" %}
@@ -58,6 +59,7 @@
                     {% endif %}
                 {% endfor %}
                 </div>
+                </details>
                 {% for result in submission.screening_run.provider_results.all %}
                     {% if result.provider != "copyleaks_plagiarism" and result.provider != "copyleaks_ai" %}
                     <details class="panel-card">
@@ -79,20 +81,27 @@
             <div class="split-layout project-forms">
                 <form method="post" class="form-stack">
                     {% csrf_token %}<input type="hidden" name="action" value="feedback"><input type="hidden" name="submission_id" value="{{ submission.id }}">
-                    <label for="feedback-{{ submission.id }}">Feedback</label><textarea id="feedback-{{ submission.id }}" name="explanation" minlength="8" required placeholder="Write specific guidance for the student"></textarea>
+                    <label for="feedback-{{ submission.id }}">Feedback (optional)</label><textarea id="feedback-{{ submission.id }}" name="explanation" placeholder="Write guidance for the student"></textarea>
                     <button class="ghost-btn small" type="submit">Send feedback</button>
                 </form>
                 <form method="post" class="form-stack">
                     {% csrf_token %}<input type="hidden" name="action" value="corrections"><input type="hidden" name="submission_id" value="{{ submission.id }}">
-                    <label for="corrections-{{ submission.id }}">Request corrections</label><textarea id="corrections-{{ submission.id }}" name="explanation" minlength="8" required placeholder="Explain what should be corrected"></textarea>
+                    <label for="corrections-{{ submission.id }}">Request corrections (optional explanation)</label><textarea id="corrections-{{ submission.id }}" name="explanation" placeholder="Explain what should be corrected"></textarea>
                     <button class="ghost-btn small" type="submit">Request corrections</button>
                 </form>
             </div>
             {% if submission.kind == "final" %}
             <form method="post" class="form-stack approval-form">
                 {% csrf_token %}<input type="hidden" name="action" value="supervisor-approval"><input type="hidden" name="submission_id" value="{{ submission.id }}">
-                <label for="approval-reason-{{ submission.id }}">Supervisor decision explanation</label><textarea id="approval-reason-{{ submission.id }}" name="reason" minlength="8" required></textarea>
-                <div class="button-row"><button class="primary-btn small" type="submit" name="approved" value="yes">Approve this version</button><button class="ghost-btn small" type="submit" name="approved" value="no">Request changes</button></div>
+                <label for="supervisor-decision-{{ submission.id }}">Supervisor decision</label>
+                <select id="supervisor-decision-{{ submission.id }}" name="decision" required>
+                    <option value="">Choose a decision</option>
+                    <option value="rejected">Reject</option>
+                    <option value="incomplete">Approval but incomplete</option>
+                    <option value="complete" {% if submission.screening_run.status != "screening_passed" or submission.screening_run.combined_percent == None or submission.screening_run.combined_percent > 20 %}disabled{% endif %}>Approve and complete</option>
+                </select>
+                <label for="approval-reason-{{ submission.id }}">Decision explanation (optional)</label><textarea id="approval-reason-{{ submission.id }}" name="reason" placeholder="Add an explanation for the student"></textarea>
+                <button class="primary-btn small" type="submit">Save supervisor decision</button>
             </form>
             {% endif %}
         </article>

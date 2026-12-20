@@ -31,13 +31,12 @@ The Blueprint defaults to sandbox mode with live scans disabled. Keep those defa
 - PROJECT_SCREENING_ENABLED=True as the overall operational switch.
 - PROJECT_SCREENING_WEBHOOK_BASE_URL as the public HTTPS origin of the EduConnect web service, with no path, query, or fragment.
 - PROJECT_SCREENING_CALLBACK_SECRET as an optional stable HMAC key; keep it unchanged while callbacks for active scans may still arrive.
-- PROJECT_SCREENING_TIMEOUT_SECONDS, PROJECT_SCREENING_MAX_RETRIES, and PROJECT_SCREENING_MAX_RESCANS for bounded requests, retries, and separate HOD-initiated rescans.
 
-Institution administrators configure project supervision and screening switches, thresholds, and permitted formats. The project settings no longer include an external-data authorization step, document-size field, or provider usage and cost report. Provider credentials and deployment switches remain server-managed. The worker checks provider configuration and credit availability before live scans. Missing configuration, insufficient credits, or failed scans never become passing results.
+Institution administrators configure project supervision, screening switches, permitted formats, and a separate 90-day approval for sending project documents to Copyleaks. The approval is tenant- and purpose-specific and is required for sandbox and live calls. Provider credentials and deployment switches remain server-managed. The worker checks approval, provider configuration, and credit availability before live scans. Provider requests use a built-in connection timeout and retry schedule, and project submissions have no application screening size or rescan-count ceiling. Hosting and provider constraints can still apply. Missing authorization, configuration, credits, or completed results never become passing results.
 
 The project settings page shows credential presence, sandbox/live mode, and callback configuration only. It never reveals credential values. Copyleaks plagiarism and AI results remain separate, and threshold holds require academic review rather than automatic rejection.
 
-Before production scans, confirm the Render worker is running, Copyleaks can reach the HTTPS callback routes, and the account is configured for the intended screening. EduConnect requests 72-hour API scan expiration but does not claim that this governs all provider retention. See docs/FINAL_YEAR_PROJECT_WORKFLOWS.md for the workflow and callback details.
+Before production scans, confirm the Render worker is running, Copyleaks can reach the HTTPS callback routes, the institution approval is active, and the account is configured for the intended screening. The status callback pattern is `https://<CORE_DOMAIN>/project/webhooks/copyleaks/{STATUS}/{scan_id}/{token}/`; report-export callbacks use `/project/webhooks/copyleaks/export/...`. EduConnect requests 72-hour API scan expiration but does not claim that this governs all provider retention. See docs/FINAL_YEAR_PROJECT_WORKFLOWS.md for the workflow and callback details.
 
 For the Docker/Caddy deployment, start by copying .env.production.example to .env.production, then replace every placeholder before starting the stack.
 

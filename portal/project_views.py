@@ -3,6 +3,7 @@
 import hashlib
 import mimetypes
 import os
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
 from zipfile import BadZipFile, ZipFile
@@ -21,12 +22,10 @@ from django.views.decorators.http import require_POST
 from pypdf import PdfReader
 
 from .models import (
+    AIDataEgressApproval,
     AcademicSession,
     AuditLog,
     Course,
-    Notification,
-    NotificationRecipient,
-    ProjectAllocationBatch,
     ProjectCoordinatorAssignment,
     ProjectApproval,
     ProjectAssignment,
@@ -39,7 +38,7 @@ from .models import (
     ProjectScreeningRun,
     ProjectSubmission,
     ProjectSubmissionDeadline,
-    ProjectSupervisorSelection,
+    ProjectSupervisorAppointment,
     ProjectTopicVersion,
     StudentCourseRegistration,
     User,
@@ -47,22 +46,24 @@ from .models import (
 )
 from .project_screening import (
     project_provider_configuration_status,
+    project_screening_egress_approved,
     receive_copyleaks_export_webhook,
     receive_copyleaks_webhook,
 )
 from .project_ai import review_final_project_with_openai
 from .project_services import (
-    create_project_allocation_batch,
     create_project_review,
     create_project_screening_rescan,
     defence_eligibility,
     departments_for_hod,
     eligible_project_supervisors,
+    selected_project_supervisors,
+    randomly_assign_project_supervisors,
+    notify_project_student,
     enrollment_for_registered_student,
     project_policy,
     project_policy_snapshot,
     project_session,
-    publish_project_allocation,
     record_project_approval,
     registered_final_year_students,
     reassign_project_student,
@@ -429,6 +430,26 @@ def student_project_home(request):
     return render(request, "portal/project_student.html", context)
 
 
+def project_documents(request):
+    if not request.user.is_authenticated or request.user.institution_id is None:
+        return HttpResponseForbidden("Sign in with an institution account to access project documents.")
+    submissions = ProjectSubmission.all_objects.filter(
+        institution_id=request.user.institution_id,
+    ).select_related(
+        "enrollment__student", "enrollment__department", "enrollment__project_course", "enrollment__session",
+    ).order_by("-submitted_at", "-version")
+    guidelines = ProjectGuideline.all_objects.filter(
+        institution_id=request.user.institution_id,
+        is_active=True,
+    ).select_related("department", "session", "uploaded_by").order_by("department__name", "-created_at")
+    return render(request, "portal/project_documents.html", _make_context(
+        request,
+        "Project documents",
+        project_documents=submissions,
+        project_guidelines=guidelines,
+    ))
+
+
 @role_required(User.Role.LECTURER)
 def project_supervisor_home(request):
     assignments = ProjectAssignment.all_objects.filter(
@@ -449,11 +470,16 @@ def project_supervisor_home(request):
         unread_count = ProjectSubmission.all_objects.filter(
             institution_id=request.user.institution_id, enrollment=assignment.enrollment, supervisor_seen_at__isnull=True
         ).count()
+        unread_count += ProjectTopicVersion.all_objects.filter(
+            institution_id=request.user.institution_id,
+            enrollment=assignment.enrollment,
+            supervisor_seen_at__isnull=True,
+        ).count()
         final_submission = assignment.enrollment.submissions.filter(kind=ProjectSubmission.Kind.FINAL).order_by("-version").first()
         run = latest_screening_run(final_submission) if final_submission else None
         clearance_eligible, clearance_reasons, latest_submission = defence_eligibility(assignment.enrollment)
         defence_cleared = clearance_eligible
-        if run and run.status in {ProjectScreeningRun.Status.PASSED, ProjectScreeningRun.Status.APPROVED}:
+        if run and run.status == ProjectScreeningRun.Status.PASSED:
             screening_passed_count += 1
         elif run and run.status in SCREENING_HELD_STATUSES:
             screening_held_count += 1
@@ -471,6 +497,12 @@ def project_supervisor_home(request):
             "unread_submission_count": unread_count,
         })
     unread_submission_count = ProjectSubmission.all_objects.filter(
+        institution_id=request.user.institution_id,
+        enrollment__assignments__supervisor=request.user,
+        enrollment__assignments__is_active=True,
+        supervisor_seen_at__isnull=True,
+    ).distinct().count()
+    unread_submission_count += ProjectTopicVersion.all_objects.filter(
         institution_id=request.user.institution_id,
         enrollment__assignments__supervisor=request.user,
         enrollment__assignments__is_active=True,
@@ -509,6 +541,9 @@ def project_supervisor_detail(request, enrollment_id):
         ProjectSubmission.all_objects.filter(
             institution_id=request.user.institution_id, enrollment=enrollment, supervisor_seen_at__isnull=True
         ).update(supervisor_seen_at=timezone.now(), updated_at=timezone.now())
+        ProjectTopicVersion.all_objects.filter(
+            institution_id=request.user.institution_id, enrollment=enrollment, supervisor_seen_at__isnull=True
+        ).update(supervisor_seen_at=timezone.now(), updated_at=timezone.now())
     if request.method == "POST":
         action = request.POST.get("action")
         try:
@@ -518,8 +553,8 @@ def project_supervisor_detail(request, enrollment_id):
                 if decision not in {ProjectTopicVersion.Status.APPROVED, ProjectTopicVersion.Status.CORRECTIONS, ProjectTopicVersion.Status.REJECTED}:
                     raise ValidationError("Choose an allowed topic decision.")
                 feedback = (request.POST.get("feedback") or "").strip()
-                if len(feedback) < 8:
-                    raise ValidationError("Add an explanation of at least 8 characters.")
+                if feedback and len(feedback) < 8:
+                    raise ValidationError("If you add an explanation, it must be at least 8 characters.")
                 topic.status = decision
                 topic.reviewed_by = request.user
                 topic.feedback = feedback
@@ -544,8 +579,12 @@ def project_supervisor_detail(request, enrollment_id):
                     object_id=str(topic.pk),
                     new_value={"status": decision, "enrollment_id": enrollment.pk},
                 )
-                _notify(enrollment.student, title="Project topic reviewed", body=feedback, target="/project/student/",
-                        dedupe_key=f"project-topic-reviewed:{topic.pk}:student")
+                notify_project_student(
+                    sender=request.user,
+                    enrollment=enrollment,
+                    subject=f"Project topic: {topic.get_status_display()}",
+                    body=feedback or f"Your supervisor marked your project topic as {topic.get_status_display().lower()}.",
+                )
                 messages.success(request, "Topic review saved.")
             elif action in {"feedback", "corrections"}:
                 submission = get_object_or_404(ProjectSubmission.all_objects, pk=request.POST.get("submission_id"), enrollment=enrollment)
@@ -563,8 +602,6 @@ def project_supervisor_detail(request, enrollment_id):
                 if action == "corrections":
                     submission.status = ProjectSubmission.Status.CORRECTIONS
                     submission.save(update_fields=["status", "updated_at"])
-                _notify(enrollment.student, title="Supervisor feedback on your project", body=review.explanation,
-                        target="/project/student/", dedupe_key=f"project-review:{review.pk}:student")
                 messages.success(request, "Feedback saved.")
             elif action == "supervisor-approval":
                 submission = get_object_or_404(ProjectSubmission.all_objects, pk=request.POST.get("submission_id"), enrollment=enrollment, kind=ProjectSubmission.Kind.FINAL)
@@ -573,7 +610,7 @@ def project_supervisor_detail(request, enrollment_id):
                     enrollment=enrollment,
                     submission=submission,
                     kind=ProjectApproval.Kind.SUPERVISOR,
-                    approved=request.POST.get("approved") == "yes",
+                    decision=request.POST.get("decision"),
                     reason=request.POST.get("reason"),
                 )
                 messages.success(request, "Supervisor decision recorded.")
@@ -650,18 +687,6 @@ def project_hod_coordinator(request):
     selected_session_id = request.GET.get("session") or request.POST.get("session_id")
     if selected_session_id:
         session = get_object_or_404(AcademicSession.all_objects, pk=selected_session_id, institution_id=request.user.institution_id)
-    batches = ProjectAllocationBatch.all_objects.filter(
-        institution_id=request.user.institution_id,
-        department=department,
-        session=session,
-    ).select_related("course", "created_by", "published_by") if session else ProjectAllocationBatch.all_objects.none()
-    selected_batch = None
-    batch_id = request.GET.get("batch") or request.POST.get("batch_id")
-    if batch_id:
-        selected_batch = get_object_or_404(batches, pk=batch_id)
-    elif batches.exists():
-        selected_batch = batches.first()
-    supervisors = eligible_project_supervisors(department)
     courses = Course.all_objects.filter(
         institution_id=request.user.institution_id,
         department=department,
@@ -676,12 +701,28 @@ def project_hod_coordinator(request):
                     ProjectEnrollment.all_objects, pk=request.POST.get("enrollment_id"),
                     institution_id=request.user.institution_id, department=department,
                 )
+                if enrollment not in enrollments or _current_assignment(enrollment):
+                    raise ValidationError("Manual allocation is available only for a registered student who has no supervisor yet.")
                 assignment = assign_project_supervisor_manually(
                     user=request.user, enrollment_id=enrollment.pk,
-                    supervisor_id=request.POST.get("supervisor_id"), reason=request.POST.get("reason"),
+                    supervisor_id=request.POST.get("supervisor_id"), reason="",
                 )
                 messages.success(request, f"{assignment.supervisor.full_name} was assigned to {enrollment.student.full_name}.")
                 return redirect(f"{reverse('portal:project-hod-coordinator')}?department={department.pk}&session={enrollment.session_id}")
+            if action == "random-allocation":
+                course = get_object_or_404(courses, pk=request.POST.get("course_id"))
+                allocation_session = get_object_or_404(
+                    AcademicSession.all_objects, pk=request.POST.get("session_id"),
+                    institution_id=request.user.institution_id,
+                )
+                assignments = randomly_assign_project_supervisors(
+                    user=request.user,
+                    department=department,
+                    course=course,
+                    session=allocation_session,
+                )
+                messages.success(request, f"Randomly assigned {len(assignments)} unallocated student(s) across the selected supervisors.")
+                return redirect(f"{reverse('portal:project-hod-coordinator')}?department={department.pk}&session={allocation_session.pk}")
             if action == "set-deadline":
                 deadline_session = get_object_or_404(
                     AcademicSession.all_objects, pk=request.POST.get("session_id"),
@@ -712,24 +753,6 @@ def project_hod_coordinator(request):
                     )
                     messages.success(request, f"Department project submission deadline saved for {deadline_session.name}.")
                 return redirect(f"{reverse('portal:project-hod-coordinator')}?department={department.pk}&session={deadline_session.pk}")
-            if action == "generate":
-                course = get_object_or_404(Course.all_objects, pk=request.POST.get("course_id"), institution_id=request.user.institution_id, department=department)
-                session = get_object_or_404(AcademicSession.all_objects, pk=request.POST.get("session_id"), institution_id=request.user.institution_id)
-                supervisor_ids = request.POST.getlist("supervisor_ids")
-                capacities = {person_id: request.POST.get(f"capacity_{person_id}") for person_id in supervisor_ids}
-                batch = create_project_allocation_batch(
-                    user=request.user,
-                    department=department,
-                    course=course,
-                    session=session,
-                    capacities=capacities,
-                )
-                messages.success(request, f"Created a draft random allocation for {batch.eligible_student_count} newly registered final-year students. Review the proposal before publishing.")
-                return redirect(f"{reverse('portal:project-hod-coordinator')}?department={department.pk}&session={session.pk}&batch={batch.pk}")
-            if action == "publish":
-                batch = publish_project_allocation(user=request.user, batch_id=request.POST.get("batch_id"))
-                messages.success(request, f"Allocation batch {batch.pk} was published.")
-                return redirect(f"{reverse('portal:project-hod-coordinator')}?department={department.pk}&session={batch.session_id}&batch={batch.pk}")
             if action == "upload-guideline":
                 title = (request.POST.get("title") or "").strip()
                 upload = request.FILES.get("guideline")
@@ -767,46 +790,62 @@ def project_hod_coordinator(request):
             detail = "; ".join(exc.messages) if isinstance(exc, ValidationError) else str(exc)
             messages.error(request, detail)
 
-    proposal_rows = []
-    if selected_batch:
-        proposals = list(selected_batch.proposed_assignments.select_related("enrollment__student", "enrollment__programme", "supervisor"))
-        counts = {}
-        for proposal in proposals:
-            counts[proposal.supervisor_id] = counts.get(proposal.supervisor_id, 0) + 1
-        proposal_rows = [{"proposal": item, "supervisor_count": counts.get(item.supervisor_id, 0)} for item in proposals]
+    supervisors = list(selected_project_supervisors(department))
     supervisor_rows = []
-    selection_map = {}
-    if selected_batch:
-        selection_map = {item.lecturer_id: item for item in selected_batch.supervisor_selections.all()}
     for supervisor in supervisors:
         supervisor_rows.append({
             "supervisor": supervisor,
-            "selected": selection_map.get(supervisor.pk),
             "active_count": ProjectAssignment.all_objects.filter(
                 institution_id=request.user.institution_id,
                 supervisor=supervisor,
                 is_active=True,
-            ).count(),
+                enrollment__department=department,
+                enrollment__session=session,
+            ).count() if session else 0,
         })
     project_deadlines = ProjectSubmissionDeadline.all_objects.filter(
         institution_id=request.user.institution_id, department=department,
     ).select_related("course", "session", "set_by").order_by("-session__is_current", "session__name", "course__code")
-    project_enrollment_rows = _filter_project_rows(_project_dashboard_rows(enrollments), "", "")
+    session_deadline = project_deadlines.filter(session=session, course__isnull=True).first() if session else None
+    project_guidelines = ProjectGuideline.all_objects.filter(
+        institution_id=request.user.institution_id,
+        department=department,
+        is_active=True,
+    ).filter(Q(session=session) | Q(session__isnull=True)) if session else ProjectGuideline.all_objects.none()
+
+    selected_course_id = request.GET.get("course") or ""
+    search_text = (request.GET.get("q") or "").strip()
+    all_unallocated_enrollments = [item for item in enrollments if not _current_assignment(item)]
+    manual_enrollments = list(all_unallocated_enrollments)
+    if selected_course_id:
+        manual_enrollments = [item for item in manual_enrollments if str(item.project_course_id) == selected_course_id]
+    if search_text:
+        needle = search_text.casefold()
+        manual_enrollments = [
+            item for item in manual_enrollments
+            if any(needle in str(value or "").casefold() for value in (
+                item.student.full_name, item.student.username, item.student.id_number,
+                getattr(item.programme, "name", ""), item.project_course.code, item.project_course.title,
+            ))
+        ]
+    project_enrollment_rows = _project_dashboard_rows(manual_enrollments)
     return render(request, "portal/project_hod_coordinator.html", _make_context(
         request,
-        "Project coordinator",
+        "Project supervisors and allocation",
         project_department=department,
         project_policy=policy,
         project_sessions=sessions,
         project_session=session,
-        project_batches=batches,
-        project_batch=selected_batch,
         project_courses=courses,
         project_supervisor_rows=supervisor_rows,
         project_enrollment_rows=project_enrollment_rows,
-        project_proposal_rows=proposal_rows,
         project_enrollment_count=len(enrollments),
         project_deadlines=project_deadlines,
+        project_session_deadline=session_deadline,
+        project_guidelines=project_guidelines,
+        project_unallocated_count=len(all_unallocated_enrollments),
+        project_search_text=search_text,
+        project_selected_course_id=selected_course_id,
     ))
 
 
@@ -858,9 +897,87 @@ def project_hod_coordinator_selection(request):
 
 
 @role_required(User.Role.HOD)
+def project_hod_supervisor_selection(request):
+    department = _request_department(request)
+    lecturers = eligible_project_supervisors(department)
+    current_ids = set(ProjectSupervisorAppointment.all_objects.filter(
+        institution_id=request.user.institution_id,
+        department=department,
+    ).values_list("lecturer_id", flat=True))
+    if request.method == "POST":
+        if request.POST.get("action") != "save-supervisors":
+            messages.error(request, "Choose a valid supervisor selection action.")
+        else:
+            requested_ids = set()
+            try:
+                requested_ids = {int(value) for value in request.POST.getlist("lecturer_ids")}
+            except (TypeError, ValueError):
+                messages.error(request, "Choose lecturers from this department.")
+            else:
+                eligible_ids = set(lecturers.values_list("pk", flat=True))
+                if not requested_ids.issubset(eligible_ids):
+                    messages.error(request, "One or more selected lecturers are not eligible in this department.")
+                else:
+                    with transaction.atomic():
+                        ProjectSupervisorAppointment.all_objects.filter(
+                            institution_id=request.user.institution_id,
+                            department=department,
+                        ).exclude(lecturer_id__in=requested_ids).delete()
+                        for lecturer in lecturers.filter(pk__in=requested_ids):
+                            appointment, created = ProjectSupervisorAppointment.all_objects.get_or_create(
+                                institution_id=request.user.institution_id,
+                                department=department,
+                                lecturer=lecturer,
+                                defaults={"selected_by": request.user, "selected_at": timezone.now()},
+                            )
+                            if created:
+                                _notify(
+                                    lecturer,
+                                    title="Project supervisor appointment",
+                                    body=f"You have been selected as a project supervisor for {department.name}.",
+                                    target="/project/supervisor/",
+                                    dedupe_key=f"project-supervisor-selected:{appointment.pk}",
+                                )
+                        AuditLog.objects.create(
+                            institution_id=request.user.institution_id,
+                            user=request.user,
+                            action="project_supervisors_selected",
+                            description=f"Updated selected project supervisors for {department.name}.",
+                            object_type="Department",
+                            object_id=str(department.pk),
+                            old_value={"lecturer_ids": sorted(current_ids)},
+                            new_value={"lecturer_ids": sorted(requested_ids)},
+                        )
+                    messages.success(request, "Project supervisor selections saved.")
+                    return redirect(f"{reverse('portal:project-hod-supervisor-selection')}?department={department.pk}")
+    current_ids = set(ProjectSupervisorAppointment.all_objects.filter(
+        institution_id=request.user.institution_id,
+        department=department,
+    ).values_list("lecturer_id", flat=True))
+    lecturer_rows = [
+        {"lecturer": lecturer, "selected": lecturer.pk in current_ids}
+        for lecturer in lecturers
+    ]
+    return render(request, "portal/project_hod_supervisor_selection.html", _make_context(
+        request,
+        "Select project supervisors",
+        project_department=department,
+        project_lecturer_rows=lecturer_rows,
+        project_selected_count=len(current_ids),
+    ))
+
+
+@role_required(User.Role.HOD)
 def project_hod_supervisors(request):
     department = _request_department(request)
-    supervisors = eligible_project_supervisors(department)
+    session = project_session(request.user.institution_id)
+    if request.GET.get("session"):
+        session = get_object_or_404(
+            AcademicSession.all_objects,
+            pk=request.GET.get("session"),
+            institution_id=request.user.institution_id,
+        )
+    supervisors = selected_project_supervisors(department)
     rows = []
     for supervisor in supervisors:
         assignments = ProjectAssignment.all_objects.filter(
@@ -868,12 +985,15 @@ def project_hod_supervisors(request):
             supervisor=supervisor,
             is_active=True,
             enrollment__department=department,
+            enrollment__session=session,
         )
-        rows.append({"supervisor": supervisor, "active_count": assignments.count(), "students": assignments.select_related("enrollment__student")[:5]})
+        rows.append({"supervisor": supervisor, "active_count": assignments.count()})
     return render(request, "portal/project_hod_supervisors.html", _make_context(
         request,
         "Project supervisors",
         project_department=department,
+        project_session=session,
+        project_sessions=_session_choices(request.user.institution_id),
         project_supervisor_rows=rows,
     ))
 
@@ -891,7 +1011,9 @@ def _project_approval_state(submission):
         return "no_submission"
     supervisor_approval = _project_approval_for(submission, ProjectApproval.Kind.SUPERVISOR)
     coordinator_approval = _project_approval_for(submission, ProjectApproval.Kind.COORDINATOR)
-    if supervisor_approval and not supervisor_approval.approved:
+    if supervisor_approval and supervisor_approval.decision == ProjectApproval.Decision.INCOMPLETE:
+        return "incomplete"
+    if supervisor_approval and supervisor_approval.decision == ProjectApproval.Decision.REJECTED:
         return "rejected"
     if not supervisor_approval:
         return "awaiting_supervisor"
@@ -910,9 +1032,7 @@ def _filter_project_rows(rows, approval_filter, screening_filter):
             continue
         if screening_filter == "failed" and not failed:
             continue
-        if screening_filter == "passed" and not (run and run.status in {
-            ProjectScreeningRun.Status.PASSED, ProjectScreeningRun.Status.APPROVED,
-        }):
+        if screening_filter == "passed" and not (run and run.status == ProjectScreeningRun.Status.PASSED):
             continue
         row["screening_failed"] = failed
         filtered.append(row)
@@ -1060,7 +1180,7 @@ def project_hod_student_detail(request, enrollment_id):
                 reason = (request.POST.get("reason") or "").strip()
                 if action == "ai-coordinator-approval" and approved:
                     run = latest_screening_run(submission)
-                    if not run or run.status not in {ProjectScreeningRun.Status.PASSED, ProjectScreeningRun.Status.APPROVED}:
+                    if not run or run.status != ProjectScreeningRun.Status.PASSED:
                         raise ValidationError("OpenAI project review is available only after required screening passes.")
                     ai_review = review_final_project_with_openai(submission)
                     outcome_map = {
@@ -1109,16 +1229,16 @@ def project_hod_student_detail(request, enrollment_id):
     provider_configuration = project_provider_configuration_status()
     rescan_enabled = bool(
         is_hod and policy.enabled and policy.copyleaks_enabled
-        and (policy.plagiarism_enabled or policy.ai_screening_enabled)
         and provider_configuration["screening_enabled"]
         and provider_configuration["copyleaks_enabled"]
         and provider_configuration["copyleaks_configured"]
-        and (not policy.plagiarism_enabled or provider_configuration["webhook_configured"])
+        and provider_configuration["webhook_configured"]
+        and project_screening_egress_approved(request.user.institution_id)
     )
     return render(request, "portal/project_hod_student_detail.html", _make_context(
         request, "Project record",
         project_department=enrollment.department,
-        project_supervisors=eligible_project_supervisors(enrollment.department),
+        project_supervisors=selected_project_supervisors(enrollment.department),
         project_rescan_enabled=rescan_enabled,
         project_is_hod=is_hod, project_is_coordinator=is_project_coordinator,
         project_supervisor_approval=supervisor_approval,
@@ -1137,19 +1257,58 @@ def project_settings(request):
             if request.POST.get("action") != "save-policy":
                 raise ValidationError("Choose a valid project settings action.")
             policy.enabled = request.POST.get("enabled") == "on"
-            policy.plagiarism_enabled = request.POST.get("plagiarism_enabled") == "on"
-            policy.ai_screening_enabled = request.POST.get("ai_screening_enabled") == "on"
+            policy.plagiarism_enabled = True
+            policy.ai_screening_enabled = True
             policy.copyleaks_enabled = request.POST.get("copyleaks_enabled") == "on"
-            policy.copyleaks_ai_required = request.POST.get("copyleaks_ai_required") == "on"
-            policy.plagiarism_threshold = Decimal(request.POST.get("plagiarism_threshold", "20"))
-            policy.ai_threshold = Decimal(request.POST.get("ai_threshold", "20"))
+            policy.copyleaks_ai_required = True
+            policy.plagiarism_threshold = Decimal("20.00")
+            policy.ai_threshold = Decimal("20.00")
             policy.allowed_file_types = [
                 value for value in request.POST.getlist("allowed_file_types") if value in {"pdf", "docx"}
             ]
             if not policy.allowed_file_types:
                 raise ValidationError("Allow at least one project document format: PDF or DOCX.")
             policy.updated_by = request.user
-            policy.save()
+            with transaction.atomic():
+                policy.save()
+                approval = AIDataEgressApproval.all_objects.filter(
+                    institution_id=institution_id,
+                    purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
+                ).first()
+                if request.POST.get("external_screening_approved") == "on":
+                    if approval is None:
+                        approval = AIDataEgressApproval(
+                            institution_id=institution_id,
+                            purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
+                        )
+                    approval.approved_by = request.user
+                    approval.approved_at = timezone.now()
+                    approval.expires_at = approval.approved_at + timedelta(days=90)
+                    approval.revoked_at = None
+                    approval.revoked_by = None
+                    approval.save()
+                    AuditLog.objects.create(
+                        institution_id=institution_id,
+                        user=request.user,
+                        action="project_screening_egress_approved",
+                        description="Approved external Copyleaks project screening for this institution for 90 days.",
+                        object_type="AIDataEgressApproval",
+                        object_id=str(approval.pk),
+                        new_value={"purpose": AIDataEgressApproval.Purpose.PROJECT_SCREENING, "expires_at": approval.expires_at.isoformat()},
+                    )
+                elif approval and approval.revoked_at is None:
+                    approval.revoked_at = timezone.now()
+                    approval.revoked_by = request.user
+                    approval.save(update_fields=["revoked_at", "revoked_by", "updated_at"])
+                    AuditLog.objects.create(
+                        institution_id=institution_id,
+                        user=request.user,
+                        action="project_screening_egress_revoked",
+                        description="Revoked external Copyleaks project screening approval for this institution.",
+                        object_type="AIDataEgressApproval",
+                        object_id=str(approval.pk),
+                        new_value={"purpose": AIDataEgressApproval.Purpose.PROJECT_SCREENING, "revoked": True},
+                    )
             AuditLog.objects.create(
                 institution_id=institution_id,
                 user=request.user,
@@ -1160,10 +1319,7 @@ def project_settings(request):
                 new_value={
                     "enabled": policy.enabled,
                     "copyleaks_enabled": policy.copyleaks_enabled,
-                    "plagiarism_enabled": policy.plagiarism_enabled,
-                    "ai_screening_enabled": policy.ai_screening_enabled,
-                    "plagiarism_threshold": str(policy.plagiarism_threshold),
-                    "ai_threshold": str(policy.ai_threshold),
+                    "combined_threshold": "20.00",
                 },
             )
             messages.success(request, "Project screening settings saved.")
@@ -1175,26 +1331,24 @@ def project_settings(request):
         request,
         "Project validation settings",
         project_policy=policy,
+        project_egress_approved=project_screening_egress_approved(institution_id),
+        project_egress_approval=AIDataEgressApproval.all_objects.filter(
+            institution_id=institution_id,
+            purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
+        ).first(),
     ))
 
 
 def _may_view_enrollment(user, enrollment):
-    if not user.is_authenticated or user.institution_id != enrollment.institution_id:
-        return False
-    if user.role == User.Role.STUDENT and enrollment.student_id == user.pk:
-        return True
-    if user.has_role(User.Role.LECTURER) and ProjectAssignment.all_objects.filter(
-        institution_id=user.institution_id, enrollment=enrollment, supervisor=user, is_active=True,
-    ).exists():
-        return True
-    if user.has_role(User.Role.LECTURER) and ProjectCoordinatorAssignment.all_objects.filter(
-        institution_id=user.institution_id, department_id=enrollment.department_id, lecturer=user,
-    ).exists():
-        return True
-    return enrollment.department_id in departments_for_hod(user)
+    return bool(
+        user
+        and user.is_authenticated
+        and user.institution_id is not None
+        and user.institution_id == enrollment.institution_id
+    )
 
 
-def project_submission_download(request, submission_id):
+def _serve_project_submission(request, submission_id, *, as_attachment):
     if not request.user.is_authenticated:
         return HttpResponseForbidden("Sign in to access project documents.")
     submission = get_object_or_404(
@@ -1208,11 +1362,19 @@ def project_submission_download(request, submission_id):
         document = submission.file.open("rb")
     except Exception:
         return HttpResponse("The project document is unavailable.", status=404)
-    response = FileResponse(document, as_attachment=True, filename=submission.original_filename)
+    response = FileResponse(document, as_attachment=as_attachment, filename=submission.original_filename)
     response["Content-Type"] = submission.content_type
     response["X-Content-Type-Options"] = "nosniff"
     response["Cache-Control"] = "private, no-store"
     return response
+
+
+def project_submission_view(request, submission_id):
+    return _serve_project_submission(request, submission_id, as_attachment=False)
+
+
+def project_submission_download(request, submission_id):
+    return _serve_project_submission(request, submission_id, as_attachment=True)
 
 
 def _authorized_project_guideline(request, guideline_id):
@@ -1224,20 +1386,6 @@ def _authorized_project_guideline(request, guideline_id):
         institution_id=request.user.institution_id,
         is_active=True,
     )
-    if request.user.role == User.Role.STUDENT:
-        if request.user.department_id != guideline.department_id or not request.user.is_project_eligible:
-            return None, HttpResponseForbidden("You are not authorized to access this guideline.")
-    elif request.user.has_role(User.Role.ADMIN):
-        pass
-    elif request.user.has_role(User.Role.LECTURER) and ProjectAssignment.all_objects.filter(
-        institution_id=request.user.institution_id,
-        supervisor=request.user,
-        is_active=True,
-        enrollment__department_id=guideline.department_id,
-    ).exists():
-        pass
-    elif guideline.department_id not in departments_for_hod(request.user):
-        return None, HttpResponseForbidden("You are not authorized to access this guideline.")
     return guideline, None
 
 

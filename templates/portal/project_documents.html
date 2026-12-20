@@ -1,0 +1,55 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Project documents | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card project-setup-hero">
+    <div class="panel-head">
+        <div>
+            <p class="eyebrow">Institution project library</p>
+            <h2>Project documents</h2>
+            <p class="muted-note">View or download project submissions and active department guidelines in your institution.</p>
+        </div>
+    </div>
+</section>
+
+<section class="panel-card">
+    <div class="panel-head"><div><h2>Student project submissions</h2><p class="muted-note">All submitted project versions available in this institution.</p></div><span class="status-pill">{{ project_documents|length }} documents</span></div>
+    <div class="table-wrap project-table-scroll" tabindex="0" role="region" aria-label="Project table. Scroll horizontally to view all columns.">
+        <table>
+            <thead><tr><th>Student</th><th>Project</th><th>Document</th><th>Submitted</th><th>Actions</th></tr></thead>
+            <tbody>
+            {% for submission in project_documents %}
+                <tr>
+                    <td><strong>{{ submission.enrollment.student.full_name }}</strong><span class="table-cell-subtext">{{ submission.enrollment.student.id_number|default:submission.enrollment.student.username }}</span></td>
+                    <td>{{ submission.enrollment.department.name }}<span class="table-cell-subtext">{{ submission.enrollment.project_course.code }} · {{ submission.enrollment.session.name }}</span></td>
+                    <td>{{ submission.get_kind_display }}{% if submission.chapter_name %} · {{ submission.chapter_name }}{% endif %}<span class="table-cell-subtext">Version {{ submission.version }} · {{ submission.original_filename }}</span></td>
+                    <td>{{ submission.submitted_at|date:"M j, Y H:i" }}</td>
+                    <td><a class="ghost-btn small" href="{% url 'portal:project-submission-view' submission.id %}" target="_blank" rel="noopener">View</a> <a class="ghost-btn small" href="{% url 'portal:project-submission-download' submission.id %}">Download</a></td>
+                </tr>
+            {% empty %}<tr><td colspan="5">No project submissions have been uploaded.</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+
+<section class="panel-card project-management-card">
+    <div class="panel-head"><div><h2>Department project guidelines</h2><p class="muted-note">Active guidelines uploaded by department HODs.</p></div></div>
+    <div class="table-wrap project-table-scroll" tabindex="0" role="region" aria-label="Project table. Scroll horizontally to view all columns.">
+        <table>
+            <thead><tr><th>Department</th><th>Guideline</th><th>Session</th><th>Uploaded by</th><th>Actions</th></tr></thead>
+            <tbody>
+            {% for guideline in project_guidelines %}
+                <tr>
+                    <td>{{ guideline.department.name }}</td>
+                    <td>{{ guideline.title }}</td>
+                    <td>{{ guideline.session.name|default:"All sessions" }}</td>
+                    <td>{{ guideline.uploaded_by.full_name }}</td>
+                    <td><a class="ghost-btn small" href="{% url 'portal:project-guideline-view' guideline.id %}" target="_blank" rel="noopener">View</a> <a class="ghost-btn small" href="{% url 'portal:project-guideline-download' guideline.id %}">Download</a></td>
+                </tr>
+            {% empty %}<tr><td colspan="5">No active project guidelines have been uploaded.</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endblock %}

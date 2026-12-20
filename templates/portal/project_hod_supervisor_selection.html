@@ -1,0 +1,48 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Select project supervisors | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card project-setup-hero">
+    <div class="panel-head">
+        <div>
+            <p class="eyebrow">Department appointments</p>
+            <h2>Select project supervisors</h2>
+            <p class="muted-note">Choose lecturers assigned to {{ project_department.name }}. Selected lecturers appear on the allocation page and can receive new project students.</p>
+        </div>
+        <a class="ghost-btn small" href="{% url 'portal:project-hod-coordinator' %}?department={{ project_department.id }}">Back to project setup</a>
+    </div>
+    <div class="card-grid metrics">
+        <article class="metric-card"><span>Department lecturers</span><strong>{{ project_lecturer_rows|length }}</strong></article>
+        <article class="metric-card"><span>Selected supervisors</span><strong>{{ project_selected_count }}</strong></article>
+    </div>
+</section>
+
+<form method="post" class="panel-card form-stack">
+    {% csrf_token %}
+    <input type="hidden" name="action" value="save-supervisors">
+    <input type="hidden" name="department_id" value="{{ project_department.id }}">
+    <div class="panel-head">
+        <div><h2>Department lecturer list</h2><p class="muted-note">Select or clear a lecturer, then save your changes.</p></div>
+        <button class="primary-btn small" type="submit">Save supervisor selections</button>
+    </div>
+    <div class="project-lecturer-list">
+        {% for row in project_lecturer_rows %}
+            <label class="project-lecturer-option" for="lecturer-{{ row.lecturer.id }}">
+                <input id="lecturer-{{ row.lecturer.id }}" type="checkbox" name="lecturer_ids" value="{{ row.lecturer.id }}" {% if row.selected %}checked{% endif %}>
+                <span class="project-lecturer-info">
+                    <strong>{{ row.lecturer.full_name }}</strong>
+                    <span>{{ row.lecturer.id_number|default:row.lecturer.username }} · {{ row.lecturer.department.name|default:project_department.name }}</span>
+                </span>
+                {% if row.selected %}<span class="status-pill success">Selected</span>{% else %}<span class="status-pill">Lecturer</span>{% endif %}
+            </label>
+        {% empty %}
+            <p class="empty-text">No eligible lecturers are assigned to this department yet.</p>
+        {% endfor %}
+    </div>
+    <div class="button-row">
+        <button class="primary-btn small" type="submit">Save supervisor selections</button>
+        <a class="ghost-btn small" href="{% url 'portal:project-hod-coordinator' %}?department={{ project_department.id }}">Cancel</a>
+    </div>
+</form>
+{% endblock %}

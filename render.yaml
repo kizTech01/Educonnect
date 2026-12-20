@@ -80,14 +80,6 @@ services:
         sync: false
       - key: PROJECT_SCREENING_CALLBACK_SECRET
         sync: false
-      - key: PROJECT_SCREENING_TIMEOUT_SECONDS
-        value: "90"
-      - key: PROJECT_SCREENING_MAX_RETRIES
-        value: "3"
-      - key: PROJECT_SCREENING_MAX_DOCUMENT_SIZE_MB
-        value: "25"
-      - key: PROJECT_SCREENING_MAX_RESCANS
-        value: "3"
 
   - type: worker
     name: educonnect-project-screening-worker
@@ -154,26 +146,6 @@ services:
           type: web
           name: educonnect-web
           envVarKey: PROJECT_SCREENING_CALLBACK_SECRET
-      - key: PROJECT_SCREENING_TIMEOUT_SECONDS
-        fromService:
-          type: web
-          name: educonnect-web
-          envVarKey: PROJECT_SCREENING_TIMEOUT_SECONDS
-      - key: PROJECT_SCREENING_MAX_RETRIES
-        fromService:
-          type: web
-          name: educonnect-web
-          envVarKey: PROJECT_SCREENING_MAX_RETRIES
-      - key: PROJECT_SCREENING_MAX_DOCUMENT_SIZE_MB
-        fromService:
-          type: web
-          name: educonnect-web
-          envVarKey: PROJECT_SCREENING_MAX_DOCUMENT_SIZE_MB
-      - key: PROJECT_SCREENING_MAX_RESCANS
-        fromService:
-          type: web
-          name: educonnect-web
-          envVarKey: PROJECT_SCREENING_MAX_RESCANS
       - key: AWS_ACCESS_KEY_ID
         fromService:
           type: web

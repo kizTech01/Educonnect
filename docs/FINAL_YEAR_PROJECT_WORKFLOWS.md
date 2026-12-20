@@ -24,9 +24,9 @@ Project documents are private and are streamed through authenticated, tenant-sco
 
 Copyleaks is the active provider for plagiarism and AI screening. The two results remain independent. AI scores guide academic review and are not proof of misconduct. Missing scores, provider errors, disabled screening, or incomplete required results cannot satisfy defence verification.
 
-Institution administrators configure screening switches, thresholds, and permitted formats. They do not grant a separate external-data authorization, and the project settings page does not display provider usage or reported cost. Provider credentials and callback settings stay in server environment configuration.
+Institution administrators configure screening switches, permitted formats, and a separate 90-day approval for sending project documents to Copyleaks. This purpose-specific tenant approval is required before both sandbox and live requests. Provider credentials and callback settings stay in server environment configuration.
 
-The screening worker checks deployment configuration before sending a scan. Failed or incomplete scans do not pass. Historical runs that were waiting on the retired authorization gate are requeued without requiring a new approval. HOD-initiated manual screening rescans remain separately bounded by PROJECT_SCREENING_MAX_RESCANS; this does not limit student document versions.
+The screening worker checks institution approval and deployment configuration before sending a scan. Failed or incomplete scans do not pass. Historical provider records remain available and are not selected for new scans. HOD-initiated rescans have no configured count ceiling; only one scan may be active for a submission at a time. Provider requests use an internal timeout and retry schedule. Hosting and provider constraints may still apply to submitted documents.
 
 ## Environment configuration
 
@@ -38,8 +38,8 @@ Use the deployment secret manager for real credentials. The repository’s .env.
 - PROJECT_SCREENING_ENABLED for the overall screening switch.
 - PROJECT_SCREENING_WEBHOOK_BASE_URL as the public HTTPS origin of the EduConnect web service.
 - PROJECT_SCREENING_CALLBACK_SECRET as an optional stable HMAC key for callbacks.
-- PROJECT_SCREENING_TIMEOUT_SECONDS and PROJECT_SCREENING_MAX_RETRIES for bounded requests and retries.
-- PROJECT_SCREENING_MAX_RESCANS for the separate HOD manual rescan limit.
+
+The public deployment callback pattern is `https://educonnect.devs.surf/project/webhooks/copyleaks/{STATUS}/{scan_id}/{token}/`. Copyleaks replaces `{STATUS}` with its lowercase event name. Detailed plagiarism exports use `/project/webhooks/copyleaks/export/{scan_id}/{export_id}/{artifact}/{index}/{token}/`.
 
 ## Defence verification
 

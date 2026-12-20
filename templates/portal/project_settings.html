@@ -4,22 +4,21 @@
 
 {% block dashboard_content %}
 <section class="panel-card">
-    <div class="panel-head"><div><h2>Final-year project screening</h2><p class="muted-note">These screening thresholds apply to new submissions. Supervisor and project coordinator approvals are part of the fixed final-version workflow.</p></div></div>
+    <div class="panel-head"><div><h2>Final-year project screening</h2><p class="muted-note">Every submitted project is checked for plagiarism and AI writing. The two detector scores are added into one result.</p></div></div>
     <form method="post" class="form-stack">
         {% csrf_token %}<input type="hidden" name="action" value="save-policy">
         <div class="split-layout">
             <div class="form-stack">
                 <label class="checkbox-row"><input type="checkbox" name="enabled" {% if project_policy.enabled %}checked{% endif %}> Enable project supervision</label>
                 <label class="checkbox-row"><input type="checkbox" name="copyleaks_enabled" {% if project_policy.copyleaks_enabled %}checked{% endif %}> Enable Copyleaks for this institution</label>
-                <label class="checkbox-row"><input type="checkbox" name="plagiarism_enabled" {% if project_policy.plagiarism_enabled %}checked{% endif %}> Require plagiarism and similarity screening</label>
-                <label class="checkbox-row"><input type="checkbox" name="ai_screening_enabled" {% if project_policy.ai_screening_enabled %}checked{% endif %}> Require AI screening</label>
-                <label class="checkbox-row"><input type="checkbox" name="copyleaks_ai_required" {% if project_policy.copyleaks_ai_required %}checked{% endif %}> Require Copyleaks AI detection</label>
-                <p class="muted-note">AI scores guide academic review and are not proof of misconduct.</p>
+                <p class="muted-note">Both detector results are required. If either result is unavailable, the screening remains incomplete and cannot pass.</p>
+                <label class="checkbox-row"><input type="checkbox" name="external_screening_approved" {% if project_egress_approved %}checked{% endif %}> Approve sending project documents to Copyleaks</label>
+                <p class="muted-note">This institution approval covers plagiarism and AI-writing checks for 90 days. It is required before any document is sent, including sandbox requests. Live scans may consume Copyleaks credits.</p>
+                {% if project_egress_approval and project_egress_approval.expires_at %}<p class="muted-note">Approval expires: {{ project_egress_approval.expires_at|date:"M j, Y, g:i a" }}{% if not project_egress_approved %} · inactive{% endif %}</p>{% endif %}
             </div>
             <div class="form-stack">
-                <label for="plagiarism-threshold">Plagiarism threshold (%)</label><input id="plagiarism-threshold" type="number" name="plagiarism_threshold" min="0" max="20" step="0.01" value="{{ project_policy.plagiarism_threshold|default:'20.00' }}" required>
-                <label for="ai-threshold">AI detection threshold (%) per provider</label><input id="ai-threshold" type="number" name="ai_threshold" min="0" max="20" step="0.01" value="{{ project_policy.ai_threshold|default:'20.00' }}" required>
-                <p class="muted-note">Both thresholds are capped at 20%. A score above the threshold is held for academic review.</p>
+                <label for="combined-threshold">Combined plagiarism and AI limit</label><input id="combined-threshold" type="text" value="20%" readonly aria-readonly="true">
+                <p class="muted-note">The project passes only when plagiarism + AI writing scores total 20% or less. Academic review cannot override a combined score above 20%.</p>
                 <fieldset><legend>Permitted upload formats</legend>
                     <label class="checkbox-row"><input type="checkbox" name="allowed_file_types" value="pdf" {% if not project_policy.allowed_file_types or 'pdf' in project_policy.allowed_file_types %}checked{% endif %}> PDF</label>
                     <label class="checkbox-row"><input type="checkbox" name="allowed_file_types" value="docx" {% if not project_policy.allowed_file_types or 'docx' in project_policy.allowed_file_types %}checked{% endif %}> DOCX</label>

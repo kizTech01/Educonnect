@@ -22,7 +22,7 @@
 {% if project_guidelines %}
 <section class="panel-card">
     <div class="panel-head"><h2>Project guidelines</h2></div>
-    <div class="table-wrap">
+    <div class="table-wrap project-table-scroll" tabindex="0" role="region" aria-label="Project table. Scroll horizontally to view all columns.">
         <table>
             <thead><tr><th>Guideline</th><th>Session</th><th>Actions</th></tr></thead>
             <tbody>
@@ -50,7 +50,7 @@
                 <h2>{{ enrollment.project_course.code }} · {{ enrollment.project_course.title }}</h2>
                 <p class="muted-note">{{ enrollment.department.name }}{% if enrollment.programme %} · {{ enrollment.programme.name }}{% endif %} · {{ enrollment.session.name }}</p>
             </div>
-            {% if item.defence_cleared %}<span class="status-pill success">Cleared for defence</span>{% elif item.clearance_eligible %}<span class="status-pill success">Requirements met · awaiting HOD clearance</span>{% else %}<span class="status-pill warning">Defence requirements pending</span>{% endif %}
+            {% if item.defence_cleared %}<span class="status-pill success">Ready for defence</span>{% else %}<span class="status-pill warning">Defence requirements pending</span>{% endif %}
         </div>
         <div class="card-grid metrics">
             <article class="metric-card"><span>Supervisor</span><strong>{{ assignment.supervisor.full_name|default:"Awaiting allocation" }}</strong></article>
@@ -98,7 +98,7 @@
         {% endif %}
 
         {% if item.topic_versions %}
-        <div class="table-wrap">
+        <div class="table-wrap project-table-scroll" tabindex="0" role="region" aria-label="Project table. Scroll horizontally to view all columns.">
             <h3>Topic history</h3>
             <table>
                 <thead><tr><th>Version</th><th>Topic</th><th>Status</th><th>Feedback</th><th>Date</th></tr></thead>
@@ -107,7 +107,7 @@
         </div>
         {% endif %}
 
-        <div class="table-wrap">
+        <div class="table-wrap project-table-scroll" tabindex="0" role="region" aria-label="Project table. Scroll horizontally to view all columns.">
             <h3>Submission and screening history</h3>
             <table>
                 <thead><tr><th>Document</th><th>Version</th><th>Submitted</th><th>Screening</th><th>Actions</th></tr></thead>
@@ -117,13 +117,14 @@
                         <td>{{ submission.get_kind_display }}{% if submission.chapter_name %} · {{ submission.chapter_name }}{% endif %}</td>
                         <td>{{ submission.version }}</td>
                         <td>{{ submission.submitted_at|date:"M j, Y H:i" }}</td>
-                        <td>{% if submission.screening_run %}{{ submission.screening_run.get_status_display }}{% else %}Pending{% endif %}</td>
-                        <td><a class="ghost-btn small" href="{% url 'portal:project-submission-download' submission.id %}">Download</a></td>
+                        <td>{% if submission.screening_run %}{{ submission.screening_run.get_status_display }}{% if submission.screening_run.combined_percent != None %}<span class="table-cell-subtext">Combined: {{ submission.screening_run.combined_percent }}%</span>{% endif %}{% else %}Pending{% endif %}</td>
+                        <td><a class="ghost-btn small" href="{% url 'portal:project-submission-view' submission.id %}" target="_blank" rel="noopener">View</a> <a class="ghost-btn small" href="{% url 'portal:project-submission-download' submission.id %}">Download</a></td>
                     </tr>
                     {% if submission.screening_run %}
                     <tr><td colspan="5">
                         <details class="project-report-details">
-                            <summary>View screening report</summary>
+                            <summary>Combined result: {% if submission.screening_run.combined_percent != None %}{{ submission.screening_run.combined_percent }}%{% else %}waiting for both checks{% endif %} · {{ submission.screening_run.get_status_display }}</summary>
+                            <div class="notice-card"><strong>One combined screening result</strong><p>Plagiarism similarity + AI writing score must total 20% or less to pass. The detector details below explain the combined result.</p></div>
                             <div class="project-provider-grid">
                                 {% for result in submission.screening_run.provider_results.all %}
                                     {% if result.provider == "copyleaks_plagiarism" or result.provider == "copyleaks_ai" %}

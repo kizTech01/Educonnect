@@ -3704,3 +3704,152 @@ body {
         grid-template-columns: minmax(0, 1fr);
     }
 }
+
+.project-setup-hero {
+    background: linear-gradient(135deg, rgba(15, 118, 110, 0.08), rgba(37, 99, 235, 0.06)), var(--surface, #fff);
+}
+
+.project-setup-hero .panel-head,
+.project-management-card .panel-head {
+    align-items: flex-start;
+    gap: 1rem;
+}
+
+.project-setup-hero .panel-head h2,
+.project-management-card .panel-head h2 {
+    margin-block: 0.2rem;
+}
+
+.project-management-card,
+.project-management-card .split-layout {
+    display: grid;
+    gap: 1.25rem;
+}
+
+.project-management-card .split-layout {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+    align-items: start;
+}
+
+.project-management-card .notice-card {
+    height: 100%;
+}
+
+.project-lecturer-list {
+    display: grid;
+    gap: 0.75rem;
+}
+
+.project-lecturer-option {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.9rem;
+    padding: 1rem;
+    border: 1px solid var(--border, rgba(15, 23, 42, 0.12));
+    border-radius: 0.9rem;
+    background: var(--surface, #fff);
+    cursor: pointer;
+}
+
+.project-lecturer-option:hover {
+    border-color: var(--primary, #0f766e);
+    background: color-mix(in srgb, var(--primary, #0f766e) 4%, var(--surface, #fff));
+}
+
+.project-lecturer-option input {
+    width: 1.15rem;
+    height: 1.15rem;
+}
+
+.project-lecturer-info {
+    display: grid;
+    gap: 0.2rem;
+    min-width: 0;
+}
+
+.project-lecturer-info span {
+    color: var(--muted, #64748b);
+    font-size: 0.88rem;
+    overflow-wrap: anywhere;
+}
+
+.project-history-details {
+    margin-top: 1rem;
+    border-top: 1px solid var(--border, rgba(15, 23, 42, 0.12));
+    padding-top: 1rem;
+}
+
+.project-history-details summary {
+    cursor: pointer;
+    font-weight: 700;
+}
+
+.project-filter-form input[type="search"] {
+    min-width: 0;
+}
+
+.project-filter-form {
+    display: grid;
+    grid-template-columns: minmax(0, 1.5fr) minmax(12rem, 1fr) auto;
+    align-items: end;
+    gap: 0.75rem;
+    min-width: 0;
+}
+
+.project-filter-field {
+    display: grid;
+    gap: 0.35rem;
+    min-width: 0;
+    color: var(--text, #0f172a);
+    font-size: 0.9rem;
+    font-weight: 700;
+}
+
+.project-filter-field input,
+.project-filter-field select {
+    width: 100%;
+    min-width: 0;
+}
+
+.dashboard-page .project-submission-card,
+.dashboard-page .project-review-card,
+.dashboard-page .project-report-details,
+.dashboard-page .project-provider-grid {
+    min-width: 0;
+}
+
+.dashboard-page .table-wrap {
+    max-width: 100%;
+    overscroll-behavior-x: contain;
+    scrollbar-width: thin;
+}
+
+.dashboard-page .table-wrap:focus-visible {
+    outline: 2px solid var(--primary, #0f766e);
+    outline-offset: 2px;
+}
+
+@media (max-width: 700px) {
+    .project-setup-hero .panel-head,
+    .project-management-card .panel-head,
+    .project-lecturer-option {
+        align-items: flex-start;
+        grid-template-columns: auto minmax(0, 1fr);
+    }
+
+    .project-setup-hero .panel-head,
+    .project-management-card .panel-head {
+        flex-direction: column;
+    }
+
+    .project-lecturer-option .status-pill {
+        grid-column: 2;
+        justify-self: start;
+    }
+
+    .project-filter-form {
+        grid-template-columns: minmax(0, 1fr);
+        align-items: stretch;
+    }
+}

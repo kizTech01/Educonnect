@@ -2888,6 +2888,41 @@ class ProjectCoordinatorAssignment(TimeStampedModel):
         return super().save(*args, **kwargs)
 
 
+class ProjectSupervisorAppointment(TimeStampedModel):
+    """HOD-selected lecturer eligible for new project allocations."""
+
+    department = models.ForeignKey(Department, on_delete=models.CASCADE, related_name="project_supervisor_appointments")
+    lecturer = models.ForeignKey("User", on_delete=models.PROTECT, related_name="project_supervisor_appointments")
+    selected_by = models.ForeignKey("User", on_delete=models.PROTECT, related_name="project_supervisors_selected")
+    selected_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["lecturer__last_name", "lecturer__first_name", "lecturer__username"]
+        constraints = [
+            models.UniqueConstraint(fields=["institution", "department", "lecturer"], name="uniq_proj_supervisor_appointment"),
+        ]
+
+    def clean(self):
+        if self.department_id and self.department.institution_id != self.institution_id:
+            raise ValidationError({"department": "The department must belong to this institution."})
+        if self.lecturer_id and self.lecturer.institution_id != self.institution_id:
+            raise ValidationError({"lecturer": "The lecturer must belong to this institution."})
+        if self.selected_by_id and self.selected_by.institution_id != self.institution_id:
+            raise ValidationError({"selected_by": "The HOD must belong to this institution."})
+        if self.lecturer_id and not self.lecturer.has_role(User.Role.LECTURER):
+            raise ValidationError({"lecturer": "Choose an active lecturer for project supervision."})
+        if self.lecturer_id and self.department_id:
+            has_department_appointment = self.lecturer.department_id == self.department_id or self.lecturer.role_assignments.filter(
+                department_id=self.department_id, is_active=True, role__in=[User.Role.LECTURER, User.Role.HOD]
+            ).exists() or self.department.head_of_department_id == self.lecturer_id
+            if not has_department_appointment:
+                raise ValidationError({"lecturer": "The supervisor must have an appointment in this department."})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+
 class ProjectSubmissionDeadline(TimeStampedModel):
     """Submission cutoff selected by the HOD for a department/session."""
 
@@ -3131,6 +3166,7 @@ class ProjectScreeningRun(TimeStampedModel):
     status = models.CharField(max_length=24, choices=Status.choices, default=Status.QUEUED)
     decision = models.CharField(max_length=40, blank=True)
     plagiarism_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    combined_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
     policy_snapshot = models.JSONField(default=dict, blank=True)
     queued_at = models.DateTimeField(default=timezone.now)
     started_at = models.DateTimeField(null=True, blank=True)
@@ -3234,9 +3270,15 @@ class ProjectApproval(TimeStampedModel):
         DEPARTMENT = "department", "Department approval (historical)"
         DEFENCE = "defence", "Defence clearance (historical)"
 
+    class Decision(models.TextChoices):
+        REJECTED = "rejected", "Reject"
+        INCOMPLETE = "incomplete", "Approval but incomplete"
+        COMPLETE = "complete", "Approve and complete"
+
     enrollment = models.ForeignKey(ProjectEnrollment, on_delete=models.PROTECT, related_name="approvals")
     submission = models.ForeignKey(ProjectSubmission, on_delete=models.PROTECT, related_name="approvals")
     kind = models.CharField(max_length=16, choices=Kind.choices)
+    decision = models.CharField(max_length=12, choices=Decision.choices, default=Decision.REJECTED)
     approved = models.BooleanField(default=False)
     approved_by = models.ForeignKey("User", on_delete=models.PROTECT, related_name="project_approvals")
     reason = models.TextField()
@@ -3265,6 +3307,7 @@ class ProjectTopicVersion(TimeStampedModel):
     title = models.CharField(max_length=255)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
     submitted_by = models.ForeignKey("User", on_delete=models.PROTECT, related_name="submitted_project_topics")
+    supervisor_seen_at = models.DateTimeField(null=True, blank=True)
     reviewed_by = models.ForeignKey("User", null=True, blank=True, on_delete=models.SET_NULL, related_name="reviewed_project_topic_versions")
     feedback = models.TextField(blank=True)
     submitted_at = models.DateTimeField(default=timezone.now)

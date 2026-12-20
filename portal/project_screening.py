@@ -30,8 +30,10 @@ from django.utils import timezone
 from pypdf import PdfReader
 
 from .models import (
+    AIDataEgressApproval,
     AuditLog,
     Department,
+    Institution,
     ProjectPolicy,
     ProjectAssignment,
     ProjectProviderResult,
@@ -47,6 +49,8 @@ from .services import create_alert
 LOGGER = logging.getLogger(__name__)
 MAX_PROVIDER_TEXT_CHARACTERS = 100_000
 MAX_WEBHOOK_BYTES = 2 * 1024 * 1024
+PROVIDER_TIMEOUT_SECONDS = 90
+MAX_PROVIDER_ATTEMPTS = 4
 _COPYLEAKS_ACCESS_TOKEN = ""
 _COPYLEAKS_ACCESS_TOKEN_EXPIRES_AT = 0
 _COPYLEAKS_CREDIT_BALANCE_CACHE = {}
@@ -191,20 +195,36 @@ def project_provider_configuration_status():
     }
 
 
+def project_screening_egress_approved(institution_id):
+    """Return whether this tenant has one current, purpose-specific grant."""
+    if not institution_id:
+        return False
+    institution = Institution.objects.filter(pk=institution_id).only("status").first()
+    if not institution or institution.status != Institution.Status.ACTIVE:
+        return False
+    grants = list(AIDataEgressApproval.all_objects.filter(
+        institution_id=institution_id,
+        purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
+    ).select_related("approved_by")[:2])
+    return len(grants) == 1 and grants[0].authorizes(
+        institution_id, AIDataEgressApproval.Purpose.PROJECT_SCREENING,
+    )
+
+
+def _require_project_screening_egress_approval(institution_id):
+    if not project_screening_egress_approved(institution_id):
+        raise ProviderFailure(
+            "institutional_egress_approval_required",
+            "An active institution approval is required before project documents can be sent to Copyleaks.",
+        )
+
+
 def _provider_timeout_seconds():
-    try:
-        configured = int(os.getenv("PROJECT_SCREENING_TIMEOUT_SECONDS", "90"))
-    except (TypeError, ValueError):
-        configured = 90
-    return max(5, min(180, configured))
+    return PROVIDER_TIMEOUT_SECONDS
 
 
 def _max_provider_attempts():
-    try:
-        retries = int(os.getenv("PROJECT_SCREENING_MAX_RETRIES", "3"))
-    except (TypeError, ValueError):
-        retries = 3
-    return 1 + max(0, min(8, retries))
+    return MAX_PROVIDER_ATTEMPTS
 
 
 def _open_json(url, *, method="POST", body=None, headers=None, timeout=None):
@@ -230,7 +250,8 @@ def _open_json(url, *, method="POST", body=None, headers=None, timeout=None):
         if status in {408, 425, 429} or status >= 500:
             raise ProviderFailure("rate_limited" if status == 429 else "provider_unavailable",
                                   f"Provider returned HTTP {status}.", retryable=True) from exc
-        raise ProviderFailure("invalid_credentials" if status in {401, 403} else "provider_rejected",
+        code = "authentication_expired" if status == 401 else "provider_forbidden" if status == 403 else "provider_rejected"
+        raise ProviderFailure(code,
                               f"Provider returned HTTP {status}.") from exc
     except (TimeoutError, URLError, OSError) as exc:
         raise ProviderFailure("network_timeout", "Provider connection failed or timed out.", retryable=True) from exc
@@ -257,19 +278,50 @@ def _copyleaks_token():
     return token
 
 
+def _copyleaks_authenticated_json(url, *, method="POST", body=None, timeout=None, institution_id=None):
+    """Reuse a cached token, renewing once if Copyleaks rejects it as expired."""
+    global _COPYLEAKS_ACCESS_TOKEN, _COPYLEAKS_ACCESS_TOKEN_EXPIRES_AT
+    if institution_id is not None:
+        _require_project_screening_egress_approval(institution_id)
+    token = _copyleaks_token()
+    try:
+        return _open_json(
+            url,
+            method=method,
+            body=body,
+            timeout=timeout,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    except ProviderFailure as exc:
+        if exc.code != "authentication_expired":
+            raise
+        if _COPYLEAKS_ACCESS_TOKEN == token:
+            _COPYLEAKS_ACCESS_TOKEN = ""
+            _COPYLEAKS_ACCESS_TOKEN_EXPIRES_AT = 0
+        renewed_token = _copyleaks_token()
+        if institution_id is not None:
+            _require_project_screening_egress_approval(institution_id)
+        return _open_json(
+            url,
+            method=method,
+            body=body,
+            timeout=timeout,
+            headers={"Authorization": f"Bearer {renewed_token}"},
+        )
+
+
 def _copyleaks_credit_balance(product):
     """Read the documented balance endpoint; cache briefly to respect rate limits."""
     now = time.time()
     cached = _COPYLEAKS_CREDIT_BALANCE_CACHE.get(product)
     if cached and cached[0] > now:
         return cached[1]
-    token = _copyleaks_token()
     endpoint = (
         "https://api.copyleaks.com/v2/writer-detector/credits"
         if product == "ai"
         else "https://api.copyleaks.com/v3/scans/credits"
     )
-    payload, _ = _open_json(endpoint, method="GET", headers={"Authorization": f"Bearer {token}"})
+    payload, _ = _copyleaks_authenticated_json(endpoint, method="GET")
     raw_balance = payload.get("credits") if product == "ai" else payload.get("Amount")
     if isinstance(raw_balance, bool) or not isinstance(raw_balance, (int, float)) or raw_balance < 0:
         raise ProviderFailure("credit_balance_unavailable", "Copyleaks did not return a valid credit balance.", retryable=True)
@@ -370,13 +422,12 @@ def _copyleaks_ai(text, result):
         raise ProviderFailure("ai_text_length_invalid", "Copyleaks AI detection requires 255 to 100,000 extracted characters.")
     required_credits = max(1, math.ceil(len(text.split()) / 250))
     _require_credit_balance("ai", required=required_credits)
-    token = _copyleaks_token()
     scan_id = f"ec{result.pk:x}ai"
     sandbox = os.getenv("COPYLEAKS_SANDBOX", "").strip().lower() in {"1", "true", "yes", "on"}
-    payload, _ = _open_json(
+    payload, _ = _copyleaks_authenticated_json(
         f"https://api.copyleaks.com/v2/writer-detector/{scan_id}/check",
         body={"text": text, "sandbox": sandbox},
-        headers={"Authorization": f"Bearer {token}"},
+        institution_id=result.institution_id,
     )
     summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
     score = _percent(summary.get("ai"), fraction=True)
@@ -472,7 +523,6 @@ def _export_callback_url(run, artifact, index, token):
 
 def _submit_copyleaks_plagiarism(content, filename, run, result):
     _require_credit_balance("plagiarism")
-    token = _copyleaks_token()
     if not run.copyleaks_scan_id:
         run.copyleaks_scan_id = uuid.uuid4().hex
     callback_token = run.copyleaks_webhook_token or _new_callback_token(run)
@@ -495,11 +545,11 @@ def _submit_copyleaks_plagiarism(content, filename, run, result):
             "developerPayload": f"educonnect:{run.institution_id}:{run.pk}",
         },
     }
-    _open_json(
+    _copyleaks_authenticated_json(
         f"https://api.copyleaks.com/v3/scans/submit/file/{run.copyleaks_scan_id}",
         method="PUT",
         body=payload,
-        headers={"Authorization": f"Bearer {token}"},
+        institution_id=run.institution_id,
     )
     result.status = ProjectProviderResult.Status.SUBMITTED
     result.external_scan_id = run.copyleaks_scan_id
@@ -522,6 +572,12 @@ def _handle_provider_call(result, function, *args):
     if result.status == ProjectProviderResult.Status.ERROR:
         if not result.next_attempt_at or result.next_attempt_at > timezone.now() or result.attempts >= _max_provider_attempts():
             return
+    if not project_screening_egress_approved(result.institution_id):
+        _save_provider_error(result, ProviderFailure(
+            "institutional_egress_approval_required",
+            "An active institution approval is required before project documents can be sent to Copyleaks.",
+        ))
+        return
     result.started_at = result.started_at or timezone.now()
     result.save(update_fields=["started_at", "updated_at"])
     try:
@@ -593,10 +649,10 @@ def _submit_copyleaks_export(run, result):
     result.error_code = "export_submitted"
     result.error_message = ""
     result.save(update_fields=["raw_response", "error_code", "error_message", "updated_at"])
-    _open_json(
+    _copyleaks_authenticated_json(
         f"https://api.copyleaks.com/v3/downloads/{run.copyleaks_scan_id}/export/{run.copyleaks_export_id}",
         body=body,
-        headers={"Authorization": f"Bearer {_copyleaks_token()}"},
+        institution_id=run.institution_id,
     )
 
 
@@ -736,15 +792,12 @@ def process_project_screening_run(run_id):
     run = ProjectScreeningRun.all_objects.select_related("submission").get(pk=run_id)
     _notify_screening_status(run)
     policy = _policy_for_run(run)
-    snapshot = run.policy_snapshot or {
-        "plagiarism_enabled": policy.plagiarism_enabled,
-        "ai_screening_enabled": policy.ai_screening_enabled,
-        "copyleaks_ai_required": policy.copyleaks_ai_required,
-        "copyleaks_enabled": policy.copyleaks_enabled,
-    }
-    plagiarism_enabled = snapshot.get("plagiarism_enabled", True)
-    ai_enabled = snapshot.get("ai_screening_enabled", True)
-    copyleaks_ai_required = snapshot.get("copyleaks_ai_required", True)
+    snapshot = run.policy_snapshot or {"copyleaks_enabled": policy.copyleaks_enabled}
+    # Both detector results are required for every current screening run. The
+    # older independent toggles remain in policy rows only for migration history.
+    plagiarism_enabled = True
+    ai_enabled = True
+    copyleaks_ai_required = True
     copyleaks_enabled = snapshot.get("copyleaks_enabled", True)
     required_results = list(run.provider_results.all())
     # Retire queued legacy operations without deleting their historical records.
@@ -805,6 +858,11 @@ def process_project_screening_run(run_id):
     config_error = None
     if not policy.enabled or not copyleaks_enabled:
         config_error = ProviderFailure("institution_provider_disabled", "The institution has disabled Copyleaks project screening.")
+    elif not project_screening_egress_approved(run.institution_id):
+        config_error = ProviderFailure(
+            "institutional_egress_approval_required",
+            "An active institution approval is required before project documents can be sent to Copyleaks.",
+        )
     elif not configuration["screening_enabled"] or not configuration["copyleaks_enabled"]:
         config_error = ProviderFailure("screening_disabled", "Project screening is disabled in deployment settings.")
     elif not configuration["copyleaks_configured"]:
@@ -826,6 +884,7 @@ def process_project_screening_run(run_id):
             "submitted_to_provider": not bool(config_error),
             "provider_enabled": bool(policy.copyleaks_enabled and copyleaks_enabled),
             "credentials_configured": configuration["copyleaks_configured"],
+            "institutional_egress_approved": project_screening_egress_approved(run.institution_id),
             "sandbox": configuration["copyleaks_sandbox"],
         },
     )
@@ -868,7 +927,6 @@ def process_project_screening_run(run_id):
         run.lease_until = None
         run.save(update_fields=["lease_until", "updated_at"])
         return evaluate_screening_run(run)
-
     text = ""
     ai_results = {
         ProjectProviderResult.Provider.COPYLEAKS_AI: run.provider_results.filter(provider=ProjectProviderResult.Provider.COPYLEAKS_AI).first(),
@@ -969,7 +1027,7 @@ def claim_next_project_screening_run():
 
 
 def receive_copyleaks_webhook(*, status, scan_id, token, header_token, raw_body):
-    if len(raw_body) > MAX_WEBHOOK_BYTES:
+    if len(raw_body) > MAX_WEBHOOK_BYTES or status not in {"completed", "error", "creditschecked", "indexed"}:
         return False
     if not hmac.compare_digest(token, header_token or ""):
         return False
@@ -977,12 +1035,20 @@ def receive_copyleaks_webhook(*, status, scan_id, token, header_token, raw_body)
         payload = json.loads(raw_body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         return False
+    if not isinstance(payload, dict):
+        return False
     with transaction.atomic():
         run = ProjectScreeningRun.all_objects.select_for_update().filter(copyleaks_scan_id=scan_id).first()
         if not run or not _callback_token_is_valid(run, token):
             return False
         if payload.get("developerPayload") != f"educonnect:{run.institution_id}:{run.pk}":
             return False
+        if status in {"creditschecked", "indexed"}:
+            # These informational events are valid but do not finish a scan.
+            # Acknowledge them so Copyleaks does not retry an event we ignore.
+            run.provider_event_payload = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            run.save(update_fields=["provider_event_payload", "updated_at"])
+            return True
         plagiarism = ProjectProviderResult.all_objects.select_for_update().filter(
             run_id=run.pk,
             provider=ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM,
@@ -1089,6 +1155,8 @@ def receive_copyleaks_export_webhook(*, scan_id, export_id, artifact, index, tok
     try:
         payload = json.loads(raw_body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict):
         return False
     with transaction.atomic():
         run = ProjectScreeningRun.all_objects.select_for_update().filter(

@@ -8,8 +8,8 @@
     <p><a class="ghost-btn small" href="{% url project_student_list_url %}?department={{ enrollment.department_id }}&session={{ enrollment.session_id }}">Back to project students</a></p>
     <p><strong>Topic:</strong> {{ enrollment.topic|default:"Not submitted" }} · {{ enrollment.get_topic_status_display }}</p>
     <p><strong>Current supervisor:</strong> {{ assignment.supervisor.full_name|default:"Unassigned" }}</p>
-    {% if clearance_eligible %}<div class="notice-card success"><strong>The latest final project passed screening and has both required approvals. It is verified for defence.</strong></div>{% else %}<div class="notice-card"><strong>Defence verification is pending.</strong><ul>{% for reason in clearance_reasons %}<li>{{ reason }}</li>{% endfor %}</ul></div>{% endif %}
-    {% if project_supervisor_approval and project_supervisor_approval.approved %}<p><strong>Supervisor approval:</strong> Approved by {{ project_supervisor_approval.approved_by.full_name }} on {{ project_supervisor_approval.approved_at|date:"M j, Y H:i" }}.</p>{% else %}<p><strong>Supervisor approval:</strong> Pending. Coordinator approval is available after the supervisor approves the final version.</p>{% endif %}
+    {% if clearance_eligible %}<div class="notice-card success"><strong>The latest final project passed both screening checks and the supervisor marked it approved and complete. The student is ready for defence.</strong></div>{% else %}<div class="notice-card"><strong>Defence readiness is pending.</strong><ul>{% for reason in clearance_reasons %}<li>{{ reason }}</li>{% endfor %}</ul></div>{% endif %}
+    {% if project_supervisor_approval %}<p><strong>Supervisor decision:</strong> {{ project_supervisor_approval.get_decision_display }} by {{ project_supervisor_approval.approved_by.full_name }} on {{ project_supervisor_approval.approved_at|date:"M j, Y H:i" }}{% if project_supervisor_approval.reason %} · {{ project_supervisor_approval.reason }}{% endif %}.</p>{% else %}<p><strong>Supervisor decision:</strong> Pending.</p>{% endif %}
     {% if project_coordinator_approval %}<p><strong>Coordinator decision:</strong> {% if project_coordinator_approval.approved %}Approved{% else %}Not approved{% endif %} by {{ project_coordinator_approval.approved_by.full_name }} · {{ project_coordinator_approval.reason }}</p>{% endif %}
 </section>
 
@@ -22,7 +22,7 @@
         <label for="coordinator-reason">Decision reason</label><textarea id="coordinator-reason" name="reason" minlength="8" required></textarea>
         <div class="button-row"><button class="primary-btn small" type="submit" name="approved" value="yes">Approve final version</button><button class="ghost-btn small" type="submit" name="approved" value="no">Return for changes</button></div>
     </form>
-    {% if final_submission.screening_run.status == "screening_passed" or final_submission.screening_run.status == "approved" %}
+    {% if final_submission.screening_run.status == "screening_passed" %}
     <form method="post" class="inline-form">
         {% csrf_token %}<input type="hidden" name="action" value="ai-coordinator-approval"><input type="hidden" name="submission_id" value="{{ final_submission.id }}"><input type="hidden" name="approved" value="yes">
         <button class="ghost-btn small" type="submit">Review with OpenAI and record its coordinator decision</button>
@@ -54,7 +54,9 @@
         {% if submission.screening_run %}
         <article class="project-submission-card">
             <h3>{{ submission.get_kind_display }}{% if submission.chapter_name %} · {{ submission.chapter_name }}{% endif %} · version {{ submission.version }} · {{ submission.screening_run.get_status_display }}</h3>
-            <p>{{ submission.submitted_at|date:"M j, Y H:i" }} · SHA-256 {{ submission.sha256 }} · <a href="{% url 'portal:project-submission-download' submission.id %}">Download document</a></p>
+            <p>{{ submission.submitted_at|date:"M j, Y H:i" }} · SHA-256 {{ submission.sha256 }} · <a href="{% url 'portal:project-submission-view' submission.id %}" target="_blank" rel="noopener">View document</a> · <a href="{% url 'portal:project-submission-download' submission.id %}">Download document</a></p>
+            <div class="notice-card"><strong>Combined plagiarism + AI result:</strong> {% if submission.screening_run.combined_percent != None %}{{ submission.screening_run.combined_percent }}%{% else %}Pending both detector results{% endif %}<p class="muted-note">Both provider results are required and the combined score must be 20% or less to pass.</p></div>
+            <details class="project-history-details"><summary>View detector details</summary>
             <div class="project-provider-grid">
             {% for result in submission.screening_run.provider_results.all %}
                 {% if result.provider == "copyleaks_plagiarism" or result.provider == "copyleaks_ai" %}
@@ -78,6 +80,7 @@
                 {% endif %}
             {% endfor %}
             </div>
+            </details>
             {% for previous_run in submission.screening_history %}
                 {% if not forloop.first %}
                 <details class="panel-card"><summary>Previous screening run · {{ previous_run.queued_at|date:"M j, Y H:i" }} · {{ previous_run.get_status_display }}</summary>
@@ -98,7 +101,7 @@
                 {% csrf_token %}<input type="hidden" name="action" value="human-review"><input type="hidden" name="submission_id" value="{{ submission.id }}"><input type="hidden" name="department_id" value="{{ project_department.id }}">
                 <label for="review-outcome-{{ submission.id }}">Academic review outcome</label>
                 <select id="review-outcome-{{ submission.id }}" name="outcome" required>
-                    <option value="cleared">Cleared after academic review</option><option value="false_positive">False positive suspected</option><option value="inconclusive">Inconclusive</option><option value="corrections">Corrections required</option><option value="investigation">Further investigation required</option><option value="rejected">Concern confirmed; not cleared</option>
+                    <option value="false_positive">False positive suspected</option><option value="inconclusive">Inconclusive</option><option value="corrections">Corrections required</option><option value="investigation">Further investigation required</option><option value="rejected">Concern confirmed</option>
                 </select>
                 <label for="review-explanation-{{ submission.id }}">Reason and evidence</label><textarea id="review-explanation-{{ submission.id }}" name="explanation" minlength="8" required></textarea>
                 <button class="primary-btn small" type="submit">Record academic review</button>
@@ -113,7 +116,7 @@
     {% for submission in submissions %}
         <article class="project-review-card">
             <h3>{{ submission.get_kind_display }}{% if submission.chapter_name %} · {{ submission.chapter_name }}{% endif %} · version {{ submission.version }}</h3>
-            <p>{{ submission.original_filename }} · {{ submission.submitted_at|date:"M j, Y H:i" }} · <a href="{% url 'portal:project-submission-download' submission.id %}">Download</a></p>
+            <p>{{ submission.original_filename }} · {{ submission.submitted_at|date:"M j, Y H:i" }} · <a href="{% url 'portal:project-submission-view' submission.id %}" target="_blank" rel="noopener">View</a> · <a href="{% url 'portal:project-submission-download' submission.id %}">Download</a></p>
             {% for review in submission.reviews.all %}<p><strong>{{ review.get_kind_display }} · {{ review.reviewer.full_name }}:</strong> {{ review.explanation }}</p>{% endfor %}
         </article>
     {% empty %}<p class="empty-text">No project submissions have been received.</p>{% endfor %}

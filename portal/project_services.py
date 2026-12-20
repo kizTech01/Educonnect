@@ -26,7 +26,10 @@ from .models import (
     ProjectScreeningRun,
     ProjectSubmission,
     ProjectSubmissionDeadline,
+    ProjectSupervisorAppointment,
     ProjectSupervisorSelection,
+    Notification,
+    NotificationRecipient,
     RoleAssignment,
     StudentCourseRegistration,
     User,
@@ -82,12 +85,13 @@ def project_policy(institution_id):
 def project_policy_snapshot(policy):
     return {
         "enabled": bool(policy.enabled),
-        "plagiarism_enabled": bool(policy.plagiarism_enabled),
-        "ai_screening_enabled": bool(policy.ai_screening_enabled),
+        "plagiarism_enabled": True,
+        "ai_screening_enabled": True,
         "plagiarism_threshold": str(_bounded_project_threshold(policy.plagiarism_threshold)),
         "ai_threshold": str(_bounded_project_threshold(policy.ai_threshold)),
+        "combined_threshold": "20.00",
         "copyleaks_enabled": bool(policy.copyleaks_enabled),
-        "copyleaks_ai_required": bool(policy.copyleaks_ai_required),
+        "copyleaks_ai_required": True,
         "allowed_file_types": list(policy.allowed_file_types or ["pdf", "docx"]),
         "policy_updated_at": policy.updated_at.isoformat() if policy.updated_at else None,
     }
@@ -164,6 +168,37 @@ def eligible_project_supervisors(department):
         Q(role=User.Role.LECTURER)
         | Q(role_assignments__role=User.Role.LECTURER, role_assignments__is_active=True)
     ).distinct().order_by("last_name", "first_name", "username")
+
+
+def selected_project_supervisors(department):
+    return eligible_project_supervisors(department).filter(
+        project_supervisor_appointments__department=department,
+    ).distinct()
+
+
+def notify_project_student(*, sender, enrollment, subject, body, target_url="/project/student/"):
+    """Put project feedback in the student's inbox and queue its email alert."""
+    if not enrollment or not sender or sender.institution_id != enrollment.institution_id:
+        return None
+    notification = Notification.objects.create(
+        institution_id=enrollment.institution_id,
+        sender=sender,
+        subject=(subject or "Project update")[:180],
+        body=body or "Your project supervisor has updated your project record.",
+    )
+    NotificationRecipient.objects.get_or_create(
+        institution_id=enrollment.institution_id,
+        notification=notification,
+        student=enrollment.student,
+    )
+    _notify(
+        enrollment.student,
+        title=(subject or "Project update")[:180],
+        body=body or "Your project supervisor has updated your project record.",
+        target=target_url,
+        dedupe_key=f"message:{notification.pk}:{enrollment.student_id}",
+    )
+    return notification
 
 
 def create_project_allocation_batch(*, user, department, course, session, capacities):
@@ -298,6 +333,106 @@ def _notify(recipient, *, title, body, target, dedupe_key):
         )
 
 
+def randomly_assign_project_supervisors(*, user, department, course, session):
+    """Randomly balance unassigned registered students across selected lecturers."""
+    require_hod_department(user, department.pk)
+    if course.institution_id != user.institution_id or course.department_id != department.pk:
+        raise PermissionDenied("Select a project course from your own department.")
+    if session.institution_id != user.institution_id:
+        raise PermissionDenied("Select an academic session from your institution.")
+    if not str(course.level).isdigit() or int(course.level) < 100:
+        raise ValidationError("Select a final-year project course.")
+
+    students = registered_final_year_students(course, session)
+    if not students:
+        raise ValidationError("There are no registered final-year students in this course and session.")
+    enrollments = [enrollment_for_registered_student(student, course, session) for student in students]
+    supervisors = list(selected_project_supervisors(department))
+    if not supervisors:
+        raise ValidationError("Select at least one department lecturer as a project supervisor first.")
+
+    with transaction.atomic():
+        locked_supervisors = list(User.all_objects.select_for_update().filter(
+            institution_id=user.institution_id,
+            pk__in=[supervisor.pk for supervisor in supervisors],
+        ).order_by("pk"))
+        selected_ids = set(selected_project_supervisors(department).values_list("pk", flat=True))
+        if {person.pk for person in locked_supervisors} != selected_ids:
+            raise ValidationError("The selected supervisor list changed. Refresh and try again.")
+        locked_enrollments = list(ProjectEnrollment.all_objects.select_for_update().filter(
+            institution_id=user.institution_id,
+            pk__in=[enrollment.pk for enrollment in enrollments],
+        ).select_related("student").order_by("pk"))
+        active_ids = set(ProjectAssignment.all_objects.filter(
+            institution_id=user.institution_id,
+            enrollment_id__in=[enrollment.pk for enrollment in locked_enrollments],
+            is_active=True,
+        ).values_list("enrollment_id", flat=True))
+        waiting = [enrollment for enrollment in locked_enrollments if enrollment.pk not in active_ids]
+        if not waiting:
+            raise ValidationError("Every eligible student in this course already has a supervisor.")
+
+        loads = {
+            supervisor.pk: ProjectAssignment.all_objects.filter(
+                institution_id=user.institution_id,
+                supervisor=supervisor,
+                is_active=True,
+                enrollment__department=department,
+                enrollment__session=session,
+            ).count()
+            for supervisor in locked_supervisors
+        }
+        randomizer = random.SystemRandom()
+        randomizer.shuffle(waiting)
+        assignments = []
+        now = timezone.now()
+        for enrollment in waiting:
+            minimum_load = min(loads.values())
+            candidates = [person for person in locked_supervisors if loads[person.pk] == minimum_load]
+            supervisor = randomizer.choice(candidates)
+            assignment = ProjectAssignment.all_objects.create(
+                institution_id=user.institution_id,
+                enrollment=enrollment,
+                supervisor=supervisor,
+                assigned_by=user,
+                is_active=True,
+                assigned_at=now,
+            )
+            loads[supervisor.pk] += 1
+            assignments.append(assignment)
+            AuditLog.objects.create(
+                institution_id=user.institution_id,
+                user=user,
+                action="project_supervisor_assigned_randomly",
+                description=f"Randomly assigned {enrollment.student.full_name} to {supervisor.full_name}.",
+                object_type="ProjectAssignment",
+                object_id=str(assignment.pk),
+                new_value={
+                    "department_id": department.pk,
+                    "course_id": course.pk,
+                    "session_id": session.pk,
+                    "enrollment_id": enrollment.pk,
+                    "supervisor_id": supervisor.pk,
+                    "allocation_method": "balanced_random",
+                },
+            )
+            _notify(
+                enrollment.student,
+                title="Project supervisor assigned",
+                body=f"Your project supervisor is {supervisor.full_name}.",
+                target="/project/student/",
+                dedupe_key=f"project-random-assignment:{assignment.pk}:student",
+            )
+            _notify(
+                supervisor,
+                title="Project student assigned",
+                body=f"{enrollment.student.full_name} has been assigned to you by the department HOD.",
+                target="/project/supervisor/",
+                dedupe_key=f"project-random-assignment:{assignment.pk}:supervisor",
+            )
+    return assignments
+
+
 def publish_project_allocation(*, user, batch_id):
     with transaction.atomic():
         batch = ProjectAllocationBatch.all_objects.select_for_update().select_related(
@@ -419,10 +554,10 @@ def reassign_project_student(*, user, enrollment_id, new_supervisor_id, reason):
             institution_id=user.institution_id,
         )
         require_hod_department(user, enrollment.department_id)
-        candidates = eligible_project_supervisors(enrollment.department)
+        candidates = selected_project_supervisors(enrollment.department)
         new_supervisor = candidates.filter(pk=new_supervisor_id).first()
         if not new_supervisor:
-            raise PermissionDenied("Select an eligible supervisor from this department.")
+            raise PermissionDenied("Select a lecturer appointed as a project supervisor in this department.")
         User.all_objects.select_for_update().get(
             pk=new_supervisor.pk,
             institution_id=user.institution_id,
@@ -436,23 +571,6 @@ def reassign_project_student(*, user, enrollment_id, new_supervisor_id, reason):
             raise ValidationError("The student has no active supervisor assignment to reassign.")
         if previous.supervisor_id == new_supervisor.pk:
             raise ValidationError("Choose a different supervisor for reassignment.")
-        capacity_selection = ProjectSupervisorSelection.all_objects.filter(
-            institution_id=user.institution_id,
-            lecturer=new_supervisor,
-            batch__department_id=enrollment.department_id,
-            batch__session_id=enrollment.session_id,
-            batch__status=ProjectAllocationBatch.Status.PUBLISHED,
-        ).order_by("-batch__published_at", "-id").first()
-        capacity = capacity_selection.capacity if capacity_selection else 10
-        current_load = ProjectAssignment.all_objects.filter(
-            institution_id=user.institution_id,
-            supervisor=new_supervisor,
-            is_active=True,
-            enrollment__department_id=enrollment.department_id,
-            enrollment__session_id=enrollment.session_id,
-        ).exclude(enrollment=enrollment).count()
-        if current_load >= capacity:
-            raise ValidationError("The selected supervisor has reached the recorded supervision capacity for this session.")
         now = timezone.now()
         previous_supervisor = previous.supervisor
         previous.is_active = False
@@ -490,34 +608,22 @@ def reassign_project_student(*, user, enrollment_id, new_supervisor_id, reason):
 def assign_project_supervisor_manually(*, user, enrollment_id, supervisor_id, reason):
     """Assign one student directly; only an HOD can create this assignment."""
     reason = (reason or "").strip()
-    if len(reason) < 8:
-        raise ValidationError("Provide a reason of at least 8 characters for the manual allocation.")
     with transaction.atomic():
         enrollment = ProjectEnrollment.all_objects.select_for_update().select_related("department", "student").get(
             pk=enrollment_id, institution_id=user.institution_id
         )
         require_hod_department(user, enrollment.department_id)
-        supervisor = eligible_project_supervisors(enrollment.department).filter(pk=supervisor_id).first()
+        supervisor = selected_project_supervisors(enrollment.department).filter(pk=supervisor_id).first()
         if not supervisor:
-            raise PermissionDenied("Select an eligible lecturer from this department.")
+            raise PermissionDenied("Select a lecturer appointed as a project supervisor for this department.")
         User.all_objects.select_for_update().get(pk=supervisor.pk, institution_id=user.institution_id)
         previous = ProjectAssignment.all_objects.select_for_update().filter(
             institution_id=user.institution_id, enrollment=enrollment, is_active=True
         ).first()
         if previous and previous.supervisor_id == supervisor.pk:
             raise ValidationError("This lecturer is already assigned to the student.")
-        capacity_selection = ProjectSupervisorSelection.all_objects.filter(
-            institution_id=user.institution_id, lecturer=supervisor,
-            batch__department_id=enrollment.department_id, batch__session_id=enrollment.session_id,
-            batch__status=ProjectAllocationBatch.Status.PUBLISHED,
-        ).order_by("-batch__published_at", "-id").first()
-        capacity = capacity_selection.capacity if capacity_selection else 10
-        current_load = ProjectAssignment.all_objects.filter(
-            institution_id=user.institution_id, supervisor=supervisor, is_active=True,
-            enrollment__department_id=enrollment.department_id, enrollment__session_id=enrollment.session_id,
-        ).exclude(enrollment=enrollment).count()
-        if current_load >= capacity:
-            raise ValidationError("The selected lecturer has reached the recorded supervision capacity for this session.")
+        if previous and len(reason) < 8:
+            raise ValidationError("Provide a reason of at least 8 characters when changing an existing supervisor.")
         now = timezone.now()
         old_supervisor = previous.supervisor if previous else None
         if previous:
@@ -562,22 +668,16 @@ def create_project_screening_rescan(*, user, submission):
     policy = project_policy(user.institution_id) or ProjectPolicy(institution_id=user.institution_id)
     if not policy.enabled or not policy.copyleaks_enabled:
         raise ValidationError("Project screening or the Copyleaks provider is disabled by the institution.")
-    if not (policy.plagiarism_enabled or policy.ai_screening_enabled):
-        raise ValidationError("The project policy has no active screening checks.")
-    from .project_screening import project_provider_configuration_status
+    from .project_screening import project_provider_configuration_status, project_screening_egress_approved
+    if not project_screening_egress_approved(user.institution_id):
+        raise ValidationError("A current institution approval is required before project documents can be sent to Copyleaks.")
     provider_status = project_provider_configuration_status()
     if not provider_status["screening_enabled"] or not provider_status["copyleaks_enabled"]:
         raise ValidationError("Copyleaks scanning is disabled in deployment settings.")
     if not provider_status["copyleaks_configured"]:
         raise ValidationError("Copyleaks credentials must be configured before requesting a rescan.")
-    if policy.plagiarism_enabled and not provider_status["webhook_configured"]:
+    if not provider_status["webhook_configured"]:
         raise ValidationError("A public HTTPS Copyleaks callback URL must be configured before requesting a rescan.")
-    max_rescans = 3
-    try:
-        import os
-        max_rescans = max(0, min(10, int(os.getenv("PROJECT_SCREENING_MAX_RESCANS", "3"))))
-    except (TypeError, ValueError):
-        pass
     active_statuses = {
         ProjectScreeningRun.Status.QUEUED,
         ProjectScreeningRun.Status.RUNNING,
@@ -594,8 +694,6 @@ def create_project_screening_rescan(*, user, submission):
         prior_run_count = existing_runs.count()
         if not prior_run_count:
             raise ValidationError("A first scan is created when the submission is received; only existing scans can be rescanned.")
-        if max(0, prior_run_count - 1) >= max_rescans:
-            raise ValidationError("The configured manual rescan limit has been reached for this submission.")
         if existing_runs.filter(status__in=active_statuses).exists():
             raise ValidationError("A screening run is still active or waiting for a retry.")
         run = ProjectScreeningRun.all_objects.create(
@@ -624,31 +722,24 @@ def create_project_screening_rescan(*, user, submission):
                 "submission_id": submission.pk,
                 "submission_version": submission.version,
                 "prior_run_count": prior_run_count,
-                "provider_selection": {
-                    "copyleaks_ai": policy.copyleaks_ai_required,
-                    "copyleaks_plagiarism": policy.plagiarism_enabled,
-                },
+                "provider_selection": {"copyleaks_ai": True, "copyleaks_plagiarism": True},
             },
         )
     return run
 
 
 def evaluate_screening_run(run):
-    """Apply independent provider thresholds without converting failures to zero."""
+    """Require both detector results and pass only when their sum is at most 20%."""
     policy = project_policy(run.institution_id)
     if not policy:
         policy = ProjectPolicy(institution_id=run.institution_id)
     snapshot = run.policy_snapshot or project_policy_snapshot(policy)
-    plagiarism_enabled = snapshot.get("plagiarism_enabled", True)
-    ai_enabled = snapshot.get("ai_screening_enabled", True)
-    plagiarism_threshold = _bounded_project_threshold(snapshot.get("plagiarism_threshold", "20.00"))
-    ai_threshold = _bounded_project_threshold(snapshot.get("ai_threshold", "20.00"))
     copyleaks_enabled = snapshot.get("copyleaks_enabled", True)
-    copyleaks_ai_required = snapshot.get("copyleaks_ai_required", policy.copyleaks_ai_required)
     results = {item.provider: item for item in run.provider_results.all()}
-    required_plagiarism = [ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM] if plagiarism_enabled else []
-    required_ai = [ProjectProviderResult.Provider.COPYLEAKS_AI] if ai_enabled and copyleaks_ai_required else []
-    required = required_plagiarism + required_ai
+    required = [
+        ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM,
+        ProjectProviderResult.Provider.COPYLEAKS_AI,
+    ]
     if required and not copyleaks_enabled:
         run.status = ProjectScreeningRun.Status.PROVIDER_ERROR
         run.decision = "copyleaks_disabled_by_institution"
@@ -698,30 +789,29 @@ def evaluate_screening_run(run):
                     run.decision = "required_provider_score_missing"
                     run.completed_at = timezone.now()
                 else:
-                    plagiarism_high = any(
-                        results[provider].score_percent > plagiarism_threshold
-                        for provider in required_plagiarism
+                    run.combined_percent = sum(
+                        (results[provider].score_percent for provider in required), Decimal("0.00")
                     )
-                    ai_high = any(results[provider].score_percent > ai_threshold for provider in required_ai)
-                    if plagiarism_high:
+                    if run.combined_percent > Decimal("20.00"):
                         run.status = ProjectScreeningRun.Status.FAILED
-                        run.decision = "plagiarism_threshold_exceeded_human_review_required"
-                    elif ai_high:
-                        run.status = ProjectScreeningRun.Status.FAILED
-                        run.decision = "ai_threshold_exceeded_human_review_required"
+                        run.decision = "combined_screening_threshold_exceeded"
                     else:
                         run.status = ProjectScreeningRun.Status.PASSED
-                        run.decision = "all_mandatory_thresholds_passed"
+                        run.decision = "combined_screening_threshold_passed"
                     run.completed_at = timezone.now()
 
-    completed_plagiarism_scores = [
-        results[provider].score_percent
-        for provider in required_plagiarism
-        if provider in results
-        and results[provider].status == ProjectProviderResult.Status.COMPLETE
-        and results[provider].score_percent is not None
-    ]
-    run.plagiarism_percent = completed_plagiarism_scores[0] if completed_plagiarism_scores else None
+    plagiarism_result = results.get(ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM)
+    ai_result = results.get(ProjectProviderResult.Provider.COPYLEAKS_AI)
+    run.plagiarism_percent = (
+        plagiarism_result.score_percent
+        if plagiarism_result and plagiarism_result.status == ProjectProviderResult.Status.COMPLETE
+        else None
+    )
+    if not all(
+        result and result.status == ProjectProviderResult.Status.COMPLETE and result.score_percent is not None
+        for result in (plagiarism_result, ai_result)
+    ):
+        run.combined_percent = None
 
     if run.submission_id:
         submission_status = (
@@ -741,7 +831,7 @@ def evaluate_screening_run(run):
     }:
         run.next_attempt_at = None
     run.save(update_fields=[
-        "status", "decision", "plagiarism_percent", "completed_at",
+        "status", "decision", "plagiarism_percent", "combined_percent", "completed_at",
         "next_attempt_at", "updated_at",
     ])
     from .project_screening import _notify_screening_status
@@ -778,49 +868,51 @@ def defence_eligibility(enrollment):
         reasons.append("The completed project document has not been submitted.")
         return False, reasons, None
     run = latest_screening_run(final_submission)
-    screening_snapshot = (run.policy_snapshot if run and run.policy_snapshot else project_policy_snapshot(policy))
-    plagiarism_enabled = screening_snapshot.get("plagiarism_enabled", policy.plagiarism_enabled)
-    ai_enabled = screening_snapshot.get("ai_screening_enabled", policy.ai_screening_enabled)
-    if plagiarism_enabled or ai_enabled:
-        if not run:
-            reasons.append("Mandatory screening has not completed.")
-        elif run.status not in {ProjectScreeningRun.Status.PASSED, ProjectScreeningRun.Status.APPROVED}:
-            reasons.append("The latest completed project version has not passed screening.")
-        else:
-            required_providers = []
-            if plagiarism_enabled:
-                required_providers.append(ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM)
-            if ai_enabled and screening_snapshot.get("copyleaks_ai_required", policy.copyleaks_ai_required):
-                required_providers.append(ProjectProviderResult.Provider.COPYLEAKS_AI)
-            available_results = {item.provider: item for item in run.provider_results.all()}
-            if any(
-                provider not in available_results
-                or available_results[provider].status != ProjectProviderResult.Status.COMPLETE
-                or available_results[provider].score_percent is None
-                for provider in required_providers
-            ):
-                reasons.append("A screening provider required by the active policy has not completed this version.")
+    if not run:
+        reasons.append("Combined plagiarism and AI screening has not completed.")
+    elif run.status != ProjectScreeningRun.Status.PASSED or run.combined_percent is None or run.combined_percent > Decimal("20.00"):
+        reasons.append("The latest completed project version must pass both detectors with a combined score of 20% or less.")
+    else:
+        available_results = {item.provider: item for item in run.provider_results.all()}
+        required_providers = [
+            ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM,
+            ProjectProviderResult.Provider.COPYLEAKS_AI,
+        ]
+        if any(
+            provider not in available_results
+            or available_results[provider].status != ProjectProviderResult.Status.COMPLETE
+            or available_results[provider].score_percent is None
+            for provider in required_providers
+        ):
+            reasons.append("Both screening providers must return a score for this version.")
     supervisor_approval = _latest_project_approval(final_submission, ProjectApproval.Kind.SUPERVISOR)
-    if not supervisor_approval or not supervisor_approval.approved:
-        reasons.append("The project supervisor has not approved this version.")
-    coordinator_approval = _latest_project_approval(final_submission, ProjectApproval.Kind.COORDINATOR)
-    if not coordinator_approval or not coordinator_approval.approved:
-        reasons.append("The project coordinator has not approved this version.")
+    if not supervisor_approval or supervisor_approval.decision != ProjectApproval.Decision.COMPLETE:
+        reasons.append("The project supervisor has not marked this version approved and complete.")
     return not reasons, reasons, final_submission
 
 
-def record_project_approval(*, user, enrollment, submission, kind, approved, reason):
+def record_project_approval(*, user, enrollment, submission, kind, approved=None, decision=None, reason=""):
     reason = (reason or "").strip()
-    if len(reason) < 8:
-        raise ValidationError("An approval or rejection must include a reason of at least 8 characters.")
     if submission.enrollment_id != enrollment.pk or submission.institution_id != user.institution_id:
         raise PermissionDenied("This submission does not belong to the selected project.")
     if submission.kind != ProjectSubmission.Kind.FINAL:
         raise ValidationError("Project approvals apply only to the completed project submission.")
-    if not isinstance(approved, bool):
-        raise ValidationError("Choose approve or reject for this project decision.")
     if kind not in {ProjectApproval.Kind.SUPERVISOR, ProjectApproval.Kind.COORDINATOR}:
         raise ValidationError("Choose a valid project approval type.")
+    if kind == ProjectApproval.Kind.SUPERVISOR:
+        if decision not in ProjectApproval.Decision.values:
+            raise ValidationError("Choose reject, approval but incomplete, or approve and complete.")
+        approved = decision == ProjectApproval.Decision.COMPLETE
+        if decision == ProjectApproval.Decision.COMPLETE:
+            run = latest_screening_run(submission)
+            if not run or run.status != ProjectScreeningRun.Status.PASSED or run.combined_percent is None or run.combined_percent > Decimal("20.00"):
+                raise ValidationError("Approve and complete is available only after both screening checks pass with a combined score of 20% or less.")
+    else:
+        if not isinstance(approved, bool):
+            raise ValidationError("Choose approve or reject for this coordinator decision.")
+        decision = ProjectApproval.Decision.COMPLETE if approved else ProjectApproval.Decision.REJECTED
+        if len(reason) < 8:
+            raise ValidationError("Add a decision reason of at least 8 characters.")
     latest_submission = ProjectSubmission.all_objects.filter(
         institution_id=enrollment.institution_id,
         enrollment=enrollment,
@@ -841,8 +933,8 @@ def record_project_approval(*, user, enrollment, submission, kind, approved, rea
             raise PermissionDenied("Only the currently assigned supervisor may approve this project.")
     elif kind == ProjectApproval.Kind.COORDINATOR:
         supervisor_approval = _latest_project_approval(submission, ProjectApproval.Kind.SUPERVISOR)
-        if not supervisor_approval or not supervisor_approval.approved:
-            raise ValidationError("The project supervisor must approve this version before coordinator review.")
+        if not supervisor_approval or supervisor_approval.decision != ProjectApproval.Decision.COMPLETE:
+            raise ValidationError("The project supervisor must approve and complete this version before coordinator review.")
         if user.has_role(User.Role.HOD):
             require_hod_department(user, enrollment.department_id)
         elif not ProjectCoordinatorAssignment.all_objects.filter(
@@ -856,6 +948,7 @@ def record_project_approval(*, user, enrollment, submission, kind, approved, rea
             enrollment=enrollment,
             submission=submission,
             kind=kind,
+            decision=decision,
             approved=approved,
             approved_by=user,
             reason=reason,
@@ -863,11 +956,11 @@ def record_project_approval(*, user, enrollment, submission, kind, approved, rea
         AuditLog.objects.create(
             institution_id=user.institution_id,
             user=user,
-            action=f"project_{kind}_approval_{'granted' if approved else 'rejected'}",
-            description=reason,
+            action=f"project_{kind}_approval_{decision}",
+            description=reason or decision,
             object_type="ProjectSubmission",
             object_id=str(submission.pk),
-            new_value={"enrollment_id": enrollment.pk, "submission_id": submission.pk, "kind": kind, "approved": approved},
+            new_value={"enrollment_id": enrollment.pk, "submission_id": submission.pk, "kind": kind, "decision": decision},
         )
         if approved and kind == ProjectApproval.Kind.SUPERVISOR:
             coordinator = ProjectCoordinatorAssignment.all_objects.filter(
@@ -880,20 +973,26 @@ def record_project_approval(*, user, enrollment, submission, kind, approved, rea
                     target="/project/coordinator/students/",
                     dedupe_key=f"project-coordinator-review:{submission.pk}:{coordinator.lecturer_id}",
                 )
-        if approved and kind == ProjectApproval.Kind.COORDINATOR:
-            _notify(enrollment.student, title="Project approved for defence",
-                    body="Your supervisor and project coordinator approved the latest completed project version.",
-                    target="/project/student/", dedupe_key=f"project-defence-clearance:{submission.pk}")
-        elif not approved:
-            _notify(enrollment.student, title="Project approval not granted", body=reason,
-                    target="/project/student/", dedupe_key=f"project-approval-rejected:{approval.pk}")
+        message_body = reason or {
+            ProjectApproval.Decision.REJECTED: "Your supervisor has rejected this project version. Review the project page for the decision.",
+            ProjectApproval.Decision.INCOMPLETE: "Your supervisor has marked this project as approved but incomplete. Continue working on it before defence.",
+            ProjectApproval.Decision.COMPLETE: "Your supervisor has approved and marked this project complete. You are ready for defence.",
+        }[decision]
+        notify_project_student(
+            sender=user,
+            enrollment=enrollment,
+            subject=f"{kind.title()} decision: {ProjectApproval.Decision(decision).label}",
+            body=message_body,
+        )
     return approval
 
 
 def create_project_review(*, user, enrollment, kind, outcome, explanation, submission=None, screening_run=None, flagged_passages=None):
     explanation = (explanation or "").strip()
-    if len(explanation) < 8:
+    if kind not in {ProjectReview.Kind.SUPERVISOR_FEEDBACK, ProjectReview.Kind.CORRECTIONS} and len(explanation) < 8:
         raise ValidationError("Explain the review decision in at least 8 characters.")
+    if kind in {ProjectReview.Kind.SUPERVISOR_FEEDBACK, ProjectReview.Kind.CORRECTIONS} and not explanation:
+        explanation = "Your supervisor has updated this project review. Open the project page for the latest status."
     if user.institution_id != enrollment.institution_id:
         raise PermissionDenied("Project reviews cannot cross institution boundaries.")
     if kind not in ProjectReview.Kind.values or outcome not in ProjectReview.Outcome.values:
@@ -928,12 +1027,10 @@ def create_project_review(*, user, enrollment, kind, outcome, explanation, submi
             ProjectScreeningRun.Status.DETECTOR_DISAGREEMENT,
         }:
             raise ValidationError("Only a completed screening hold can be cleared after academic review.")
-        snapshot = screening_run.policy_snapshot or {}
-        required_providers = []
-        if snapshot.get("plagiarism_enabled", True):
-            required_providers.append(ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM)
-        if snapshot.get("ai_screening_enabled", True) and snapshot.get("copyleaks_ai_required", True):
-            required_providers.append(ProjectProviderResult.Provider.COPYLEAKS_AI)
+        required_providers = [
+            ProjectProviderResult.Provider.COPYLEAKS_PLAGIARISM,
+            ProjectProviderResult.Provider.COPYLEAKS_AI,
+        ]
         provider_results = {item.provider: item for item in screening_run.provider_results.all()}
         if any(
             provider not in provider_results
@@ -942,6 +1039,11 @@ def create_project_review(*, user, enrollment, kind, outcome, explanation, submi
             for provider in required_providers
         ):
             raise ValidationError("A screening hold cannot be cleared while a required provider result is incomplete.")
+        combined_percent = sum(
+            (provider_results[provider].score_percent for provider in required_providers), Decimal("0.00")
+        ) if required_providers else None
+        if combined_percent is None or combined_percent > Decimal("20.00"):
+            raise ValidationError("A review cannot override the 20% combined screening limit. The student must submit a revised document.")
     review = ProjectReview.all_objects.create(
         institution_id=user.institution_id,
         enrollment=enrollment,
@@ -962,6 +1064,13 @@ def create_project_review(*, user, enrollment, kind, outcome, explanation, submi
         object_id=str(review.pk),
         new_value={"enrollment_id": enrollment.pk, "submission_id": submission.pk, "kind": kind, "outcome": outcome},
     )
+    if user.pk != enrollment.student_id:
+        notify_project_student(
+            sender=user,
+            enrollment=enrollment,
+            subject=f"{kind.replace('_', ' ').title()} update",
+            body=explanation or f"Your project review was marked {outcome.replace('_', ' ')}.",
+        )
     if kind == ProjectReview.Kind.HUMAN_SCREENING_REVIEW and screening_run and outcome == ProjectReview.Outcome.CLEARED:
         screening_run.status = ProjectScreeningRun.Status.APPROVED
         screening_run.decision = f"human_review:{outcome}"
