@@ -2237,7 +2237,7 @@ class DashboardAndCourseFlowTests(TestCase):
 
         self.assertRedirects(response, reverse("portal:dashboard"), fetch_redirect_response=False)
         page = self.client.get(reverse("portal:hod-api-and-document"))
-        self.assertContains(page, "Payment Link and Document")
+        self.assertContains(page, "Departmental Document")
         self.assertContains(page, "Set Fee")
 
     def test_student_must_select_a_programme_when_the_department_offers_one(self):
@@ -2312,7 +2312,7 @@ class DashboardAndCourseFlowTests(TestCase):
         self.assertEqual(
             [item["label"] for item in departmental_menu["children"]],
             [
-                "Payment Link and Document",
+                "Departmental Document",
                 "Practical manual",
                 "Department Report",
                 "Set Fee",
@@ -2322,6 +2322,49 @@ class DashboardAndCourseFlowTests(TestCase):
             ],
         )
         self.assertIn("Timetable and Handbook", labels)
+
+    def test_role_login_uses_student_and_lecturer_id_labels(self):
+        student_page = self.client.get(reverse("portal:role-login", kwargs={"role": User.Role.STUDENT}))
+        lecturer_page = self.client.get(reverse("portal:role-login", kwargs={"role": User.Role.LECTURER}))
+        self.assertContains(student_page, "Student ID")
+        self.assertNotContains(student_page, "Username")
+        self.assertContains(lecturer_page, "Lecturer ID")
+        self.assertNotContains(lecturer_page, "Username")
+
+    def test_hod_departmental_menu_and_gateway_follow_institution_fee_switches(self):
+        self.department.head_of_department = self.lecturer
+        self.department.save(update_fields=["head_of_department", "updated_at"])
+        self.client.force_login(self.lecturer)
+        institution = self.lecturer.institution
+        request = self.factory.get(reverse("portal:lecturer-dashboard"))
+        request.user = self.lecturer
+        request.resolver_match = None
+        request.session = {"active_role": User.Role.HOD}
+
+        institution.departmental_payment_enabled = False
+        institution.paid_courses_enabled = True
+        institution.save(update_fields=["departmental_payment_enabled", "paid_courses_enabled"])
+        menu = next(item for item in sidebar_links(request) if item["label"] == "Departmental")
+        labels = [item["label"] for item in menu["children"]]
+        self.assertIn("Departmental Document", labels)
+        self.assertIn("Practical manual", labels)
+        self.assertNotIn("Set Fee", labels)
+        self.assertNotIn("Department Report", labels)
+        self.assertContains(self.client.get(reverse("portal:hod-api-and-document")), "Save Department Gateway")
+
+        institution.departmental_payment_enabled = False
+        institution.paid_courses_enabled = False
+        institution.save(update_fields=["departmental_payment_enabled", "paid_courses_enabled"])
+        menu = next(item for item in sidebar_links(request) if item["label"] == "Departmental")
+        labels = [item["label"] for item in menu["children"]]
+        self.assertNotIn("Practical manual", labels)
+        self.assertFalse(any(item["label"].lower() == "paid courses" for item in sidebar_links(request)))
+        page = self.client.get(reverse("portal:hod-api-and-document"))
+        self.assertContains(page, "Departmental Document")
+        self.assertNotContains(page, "Save Department Gateway")
+        self.assertRedirects(self.client.get(reverse("portal:hod-departmental-fees")), reverse("portal:lecturer-dashboard"))
+        self.assertRedirects(self.client.get(reverse("portal:hod-department-report")), reverse("portal:lecturer-dashboard"))
+        self.assertRedirects(self.client.get(reverse("portal:hod-practical-manual")), reverse("portal:lecturer-dashboard"))
 
     def test_only_assigned_hod_can_update_its_departmental_api_and_fees(self):
         self.department.head_of_department = self.lecturer

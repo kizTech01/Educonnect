@@ -1,10 +1,10 @@
 {% extends 'portal/dashboard_base.html' %}
 
-{% block title %}Payment Link and Document | Educonnect{% endblock %}
+{% block title %}Departmental Document | Educonnect{% endblock %}
 
 {% block dashboard_content %}
 <section class="split-layout">
-<section class="panel-card">
+{% if gateway_enabled %}<section class="panel-card">
     <div class="panel-head"><h2>{{ department.name }} Gateway Setup</h2></div>
     <form method="post" class="stack-form">
         {% csrf_token %}
@@ -15,6 +15,7 @@
         <button type="submit" class="primary-btn">Save Department Gateway</button>
     </form>
 </section>
+{% endif %}
 <section class="panel-card">
     <div class="panel-head"><h2>Course Allocation Document</h2></div>
     <form method="post" enctype="multipart/form-data" class="stack-form">

@@ -61,7 +61,7 @@ SEMESTER_FILTER_CHOICES = tuple([("", "All semesters")] + list(Course.Semester.c
 
 
 class PortalAuthenticationForm(forms.Form):
-    username = forms.CharField(max_length=150)
+    username = forms.CharField(max_length=150, label="Username")
     password = forms.CharField(widget=forms.PasswordInput)
     # Route-specific pages still submit a role, while /login/ is the secure
     # institution login that determines a permitted dashboard after auth.

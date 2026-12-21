@@ -29,7 +29,7 @@
                 <form method="post" action="{{ login_action }}" class="stack-form">
                     {% csrf_token %}
                     {{ login_form.role }}
-                    <label>Username {{ login_form.username }} {{ login_form.username.errors }}</label>
+                    <label>{{ login_form.username.label }} {{ login_form.username }} {{ login_form.username.errors }}</label>
                     <label>
                         <span>Password</span>
                         <div class="password-control">

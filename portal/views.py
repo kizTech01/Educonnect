@@ -707,6 +707,11 @@ def auth_page_context(role, login_form=None, signup_form=None, *, is_super_admin
     role_label = "Super Administrator" if is_super_admin else User.Role(role).label if role else "Institution"
     signup_available = not is_super_admin and role in {User.Role.STUDENT, User.Role.LECTURER}
     signup_form = signup_form if signup_form is not None else signup_form_for_role(role)
+    login_form = login_form or login_form_for_role(role)
+    if role == User.Role.STUDENT:
+        login_form.fields["username"].label = "Student ID"
+    elif role == User.Role.LECTURER:
+        login_form.fields["username"].label = "Lecturer ID"
     return {
         "auth_role": role,
         "role_label": role_label,
@@ -718,7 +723,7 @@ def auth_page_context(role, login_form=None, signup_form=None, *, is_super_admin
             if role == User.Role.ADMIN
             else f"Use your {role_label.lower()} credentials to enter your dashboard."
         ),
-        "login_form": login_form or login_form_for_role(role),
+        "login_form": login_form,
         "login_action": reverse("portal:super-admin-login") if is_super_admin else reverse("portal:role-login", kwargs={"role": role}) if role else reverse("portal:login"),
         "login_button_label": "Sign in securely" if not role else f"Enter {role_label} Dashboard",
         "signup_available": signup_available,
@@ -1006,6 +1011,24 @@ def pending_exam_card_count_for_user(user):
 def sidebar_links(request):
     current = request.resolver_match.url_name if request.resolver_match else ""
     selected_role = active_role(request)
+    institution = getattr(request.user, "institution", None)
+    departmental_payment_enabled = getattr(institution, "departmental_payment_enabled", True)
+    paid_courses_enabled = getattr(institution, "paid_courses_enabled", True)
+    hod_departmental_links = [
+        {"label": "Departmental Document", "url_name": "portal:hod-api-and-document"},
+    ]
+    if paid_courses_enabled:
+        hod_departmental_links.append({"label": "Practical manual", "url_name": "portal:hod-practical-manual"})
+    if departmental_payment_enabled:
+        hod_departmental_links.extend([
+            {"label": "Department Report", "url_name": "portal:hod-department-report"},
+            {"label": "Set Fee", "url_name": "portal:hod-departmental-fees"},
+        ])
+    hod_departmental_links.extend([
+        {"label": "Students", "url_name": "portal:hod-department-students"},
+        {"label": "Lecturers", "url_name": "portal:hod-department-lecturers"},
+        {"label": "Assign Exam Officer", "url_name": "portal:hod-exam-officer"},
+    ])
     unread_message_count = 0
     pending_exam_card_count = pending_exam_card_count_for_user(request.user)
 
@@ -1115,15 +1138,7 @@ def sidebar_links(request):
             {"label": "Project", "children": project_children},
             {
                 "label": "Departmental",
-                "children": [
-                    {"label": "Payment Link and Document", "url_name": "portal:hod-api-and-document"},
-                    {"label": "Practical manual", "url_name": "portal:hod-practical-manual"},
-                    {"label": "Department Report", "url_name": "portal:hod-department-report"},
-                    {"label": "Set Fee", "url_name": "portal:hod-departmental-fees"},
-                    {"label": "Students", "url_name": "portal:hod-department-students"},
-                    {"label": "Lecturers", "url_name": "portal:hod-department-lecturers"},
-                    {"label": "Assign Exam Officer", "url_name": "portal:hod-exam-officer"},
-                ],
+                "children": hod_departmental_links,
             },
         ]
     elif selected_role == User.Role.EXAM_OFFICER:
@@ -1151,11 +1166,6 @@ def sidebar_links(request):
         links = [
             {"label": "Dashboard", "url_name": "portal:lecturer-dashboard"},
             {
-                "label": "Paid courses",
-                "url": f'{reverse("portal:lecturer-courses")}?fee_type=paid',
-                "active": current == "lecturer-courses" and request.GET.get("fee_type") == "paid",
-            },
-            {
                 "label": "Departmental",
                 "children": departmental_links,
             },
@@ -1164,17 +1174,15 @@ def sidebar_links(request):
             {"label": "Timetable and Handbook", "url_name": "portal:lecturer-documents"},
             {"label": "Profile", "url_name": "portal:profile"},
         ]
+        if paid_courses_enabled:
+            links.insert(1, {
+                "label": "Paid courses",
+                "url": f'{reverse("portal:lecturer-courses")}?fee_type=paid',
+                "active": current == "lecturer-courses" and request.GET.get("fee_type") == "paid",
+            })
         if getattr(request.user, "headed_department", None) or request.user.has_role(User.Role.HOD):
             links.insert(1, {"label": "Programmes", "url_name": "portal:hod-programmes"})
-            departmental_links[:] = [
-                {"label": "Payment Link and Document", "url_name": "portal:hod-api-and-document"},
-                {"label": "Practical manual", "url_name": "portal:hod-practical-manual"},
-                {"label": "Department Report", "url_name": "portal:hod-department-report"},
-                {"label": "Set Fee", "url_name": "portal:hod-departmental-fees"},
-                {"label": "Students", "url_name": "portal:hod-department-students"},
-                {"label": "Lecturers", "url_name": "portal:hod-department-lecturers"},
-                {"label": "Assign Exam Officer", "url_name": "portal:hod-exam-officer"},
-            ]
+            departmental_links[:] = hod_departmental_links
         supervised_unread_count = supervisor_project_message_count(request.user)
         project_children = []
         if request.user.has_role(User.Role.HOD):
@@ -5014,6 +5022,9 @@ def lecturer_courses(request):
         is_available=True,
     )
     paid_courses_only = request.GET.get("fee_type") == "paid"
+    if paid_courses_only and not request.user.institution.paid_courses_enabled:
+        messages.info(request, "Paid courses are disabled by your institution administrator.")
+        return redirect("portal:lecturer-dashboard")
     catalog_is_filtered = False
     if filter_form.is_valid():
         faculty = filter_form.cleaned_data.get("faculty")
@@ -5809,6 +5820,9 @@ def hod_department_for(request):
 @role_required(User.Role.LECTURER, User.Role.HOD)
 def hod_practical_manual(request):
     """Let an HOD manage paid-course pricing in their department only."""
+    if not request.user.institution.paid_courses_enabled:
+        messages.info(request, "Paid courses are disabled by your institution administrator.")
+        return redirect("portal:lecturer-dashboard")
     department = hod_department_for(request)
     search = request.GET.get("search", "").strip()
     courses = Course.objects.filter(department=department).select_related("lecturer")
@@ -6072,6 +6086,9 @@ def hod_department_students(request):
 @role_required(User.Role.LECTURER, User.Role.HOD)
 def hod_department_report(request):
     """Summarize current-session student and departmental-fee activity for one HOD."""
+    if not request.user.institution.departmental_payment_enabled:
+        messages.info(request, "Departmental payments are disabled by your institution administrator.")
+        return redirect("portal:lecturer-dashboard")
     department = hod_department_for(request)
     session = current_departmental_session()
     students = User.objects.filter(
@@ -6254,8 +6271,10 @@ def hod_exam_officer(request):
 @role_required(User.Role.LECTURER, User.Role.HOD)
 def hod_departmental_apis(request):
     department = hod_department_for(request)
-    gateway = ensure_department_gateway_credentials(department)
-    form = DepartmentPaymentGatewayForm(instance=gateway)
+    institution = request.user.institution
+    gateway_enabled = institution.departmental_payment_enabled or institution.paid_courses_enabled
+    gateway = ensure_department_gateway_credentials(department) if gateway_enabled else None
+    form = DepartmentPaymentGatewayForm(instance=gateway) if gateway_enabled else None
     allocation_form = CourseAllocationUploadForm(department=department)
     handbook_form = HandbookForm(initial={"department": department})
     if request.method == "POST" and request.POST.get("action") == "upload-allocations":
@@ -6296,6 +6315,9 @@ def hod_departmental_apis(request):
             return redirect("portal:hod-api-and-document")
             messages.error(request, f"Choose a valid handbook file. {' '.join(handbook_form.errors.get('file', []))}")
     elif request.method == "POST" and request.POST.get("action", "") in {"", "save-department-gateway"}:
+        if not gateway_enabled:
+            messages.error(request, "Departmental and paid-course payments are disabled by your institution administrator.")
+            return redirect("portal:hod-api-and-document")
         form = DepartmentPaymentGatewayForm(request.POST, instance=gateway)
         if form.is_valid():
             form.save()
@@ -6308,9 +6330,10 @@ def hod_departmental_apis(request):
 
     return render(request, "portal/hod_departmental_apis.html", dashboard_context(
         request,
-        "Payment Link and Document",
+        "Departmental Document",
         department=department,
         gateway_form=form,
+        gateway_enabled=gateway_enabled,
         allocation_form=allocation_form,
         handbook_form=handbook_form,
     ))
@@ -6359,6 +6382,9 @@ def admin_departmental_fees(request):
 
 @role_required(User.Role.LECTURER, User.Role.HOD)
 def hod_departmental_fees(request):
+    if not request.user.institution.departmental_payment_enabled:
+        messages.info(request, "Departmental payments are disabled by your institution administrator.")
+        return redirect("portal:lecturer-dashboard")
     department = hod_department_for(request)
     ensure_departmental_defaults()
     session = current_departmental_session()
