@@ -100,6 +100,8 @@ class Institution(models.Model):
     country = models.CharField(max_length=100, default="Nigeria")
     timezone = models.CharField(max_length=64, default="Africa/Lagos", blank=True)
     academic_configuration = models.JSONField(default=dict, blank=True)
+    departmental_payment_enabled = models.BooleanField(default=True)
+    paid_courses_enabled = models.BooleanField(default=True)
     logo = models.FileField(upload_to=institution_logo_upload_path, blank=True)
     # Keep the authoritative copy with the tenant record.  Render's mounted
     # media disk remains useful for uploaded files, but older files can be
@@ -1331,6 +1333,11 @@ class Course(TimeStampedModel):
             session = self.academic_session
             if session:
                 self.curriculum = curriculum_for_department(self.department, session)
+        if self.institution_id and not Institution.objects.filter(
+            pk=self.institution_id, paid_courses_enabled=True,
+        ).exists():
+            self.is_free = True
+            self.amount = Decimal("0.00")
         self.full_clean()
         super().save(*args, **kwargs)
 
@@ -2362,6 +2369,7 @@ class DepartmentalPayment(TimeStampedModel):
     class Status(models.TextChoices):
         PENDING = "pending", "Pending"
         PAID = "paid", "Paid"
+        WAIVED = "waived", "No payment required"
         FAILED = "failed", "Failed"
 
     class ExamCardApprovalStatus(models.TextChoices):
@@ -2445,8 +2453,12 @@ class DepartmentalPayment(TimeStampedModel):
         return self.status == self.Status.PAID
 
     @property
+    def is_complete(self):
+        return self.status in {self.Status.PAID, self.Status.WAIVED}
+
+    @property
     def exam_card_is_approved(self):
-        return self.is_paid and self.exam_card_approval_status == self.ExamCardApprovalStatus.APPROVED
+        return self.is_complete and self.exam_card_approval_status == self.ExamCardApprovalStatus.APPROVED
 
     @property
     def semester_label(self):

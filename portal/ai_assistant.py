@@ -290,7 +290,9 @@ def ai_answer(user, role, question, *, institution=None, department_id=None):
             course__department__institution_id=institution_id,
         )
         if "pending" in question or "outstanding" in question or "failed" in question:
-            count = departmental_payments.exclude(status=DepartmentalPayment.Status.PAID).count()
+            count = departmental_payments.exclude(
+                status__in=(DepartmentalPayment.Status.PAID, DepartmentalPayment.Status.WAIVED)
+            ).count()
             count += course_payments.exclude(status=CoursePayment.Status.PAID).count()
             return f"There are {count} non-paid departmental or course-payment record(s) requiring authorised follow-up."
         total = (

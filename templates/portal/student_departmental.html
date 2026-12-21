@@ -21,11 +21,11 @@
         {% if not request.user.department %}
             <div class="flash error">Your account does not have a department yet. Update your profile or ask the admin to assign your department before paying departmental fees.</div>
             <a href="{% url 'portal:profile' %}" class="ghost-btn small">Open Profile</a>
-        {% elif departmental_payment and departmental_payment.is_paid %}
+        {% elif departmental_payment and departmental_payment.is_complete %}
             <div class="reader-body">
-                <p><strong>Payment completed.</strong></p>
+                {% if departmental_payment.is_paid %}<p><strong>Payment completed.</strong></p>{% else %}<p><strong>Documents submitted. No payment was required.</strong></p>{% endif %}
                 <p>{{ departmental_payment.association_summary }}</p>
-                <p>Reference: {{ departmental_payment.paystack_reference }}</p>
+                {% if departmental_payment.is_paid %}<p>Reference: {{ departmental_payment.paystack_reference }}</p>{% endif %}
                 {% if departmental_payment.exam_card_is_approved %}
                     <p><span class="status-pill success">Exam card approved</span></p>
                     <a href="{% url 'portal:download-exam-card' departmental_payment.id %}" class="ghost-btn small file-action-btn" target="_blank" rel="noopener">View Exam Card</a>
@@ -35,7 +35,7 @@
                     <p class="muted-note">{{ departmental_payment.exam_card_rejection_reason|default:"Please upload the requested documents and await a new review." }}</p>
                 {% else %}
                     <p><span class="status-pill warning">Exam card pending approval</span></p>
-                    <p class="muted-note">Your payment and submitted documents are awaiting review by the department's Exam Officer.</p>
+                    <p class="muted-note">Your submitted documents are awaiting review by the department's Exam Officer.</p>
                 {% endif %}
                 <form method="post" enctype="multipart/form-data" class="stack-form">
                     {% csrf_token %}
@@ -75,7 +75,7 @@
                     {{ departmental_form.supporting_documents.errors }}
                 </label>
 
-                <div class="detail-card">
+                {% if departmental_payment_enabled %}<div class="detail-card">
                     <h3>Fee Breakdown</h3>
                     <div class="message-list">
                         <strong>Required Associations</strong>
@@ -115,9 +115,10 @@
                         {% endfor %}
                     }
                 </script>
+                {% else %}<p class="notice-card">Departmental Association payment is disabled by your institution. Submit the required documents below without payment.</p>{% endif %}
 
-                <button type="submit" class="primary-btn">Pay</button>
-                <p class="muted-note">You will be redirected to Paystack to complete payment and then returned to this site automatically.</p>
+                <button type="submit" class="primary-btn">{% if departmental_payment_enabled %}Pay{% else %}Submit documents{% endif %}</button>
+                {% if departmental_payment_enabled %}<p class="muted-note">You will be redirected to Paystack to complete payment and then returned to this site automatically.</p>{% endif %}
             </form>
         {% endif %}
     </div>
@@ -143,7 +144,7 @@
                             <td>{{ payment.session.name }}</td>
                             <td>
                                 {{ payment.get_status_display }}
-                                {% if payment.is_paid %}
+                                {% if payment.is_complete %}
                                     <br><span class="status-pill {% if payment.exam_card_is_approved %}success{% elif payment.exam_card_approval_status == 'rejected' %}danger{% else %}warning{% endif %}">{{ payment.get_exam_card_approval_status_display }}</span>
                                 {% endif %}
                             </td>
@@ -152,7 +153,7 @@
                                 {% if payment.exam_card_is_approved %}
                                     <a href="{% url 'portal:download-exam-card' payment.id %}" class="ghost-btn small file-action-btn" target="_blank" rel="noopener">View</a>
                                     <a href="{% url 'portal:download-exam-card' payment.id %}?download=1" class="ghost-btn small file-action-btn">Download</a>
-                                {% elif payment.is_paid %}
+                                {% elif payment.is_complete %}
                                     <span class="muted-note">Awaiting approval</span>
                                 {% else %}
                                     -

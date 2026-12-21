@@ -998,7 +998,7 @@ def pending_exam_card_count_for_user(user):
     ).values("department_id")
     return DepartmentalPayment.objects.filter(
         department_id__in=assigned_department_ids,
-        status=DepartmentalPayment.Status.PAID,
+        status__in=(DepartmentalPayment.Status.PAID, DepartmentalPayment.Status.WAIVED),
         exam_card_approval_status=DepartmentalPayment.ExamCardApprovalStatus.PENDING,
     ).count()
 
@@ -1066,11 +1066,7 @@ def sidebar_links(request):
             {"label": "Dashboard", "url_name": "portal:admin-dashboard"},
             {
                 "label": "Departmental",
-                "children": [
-                    {"label": "View APIs", "url_name": "portal:admin-departmental-apis"},
-                    {"label": "View Fees", "url_name": "portal:admin-departmental-fees"},
-                    {"label": "Students", "url_name": "portal:admin-departmental-download"},
-                ],
+                "url_name": "portal:admin-departmental",
             },
             {"label": "Departments", "url_name": "portal:admin-departments"},
             {"label": "HODs", "url_name": "portal:admin-hods"},
@@ -1760,7 +1756,7 @@ def _auto_process_pending_exam_cards(configuration):
     pending_payments = DepartmentalPayment.objects.filter(
         department=configuration.department,
         session=configuration.academic_session,
-        status=DepartmentalPayment.Status.PAID,
+        status__in=(DepartmentalPayment.Status.PAID, DepartmentalPayment.Status.WAIVED),
         exam_card_approval_status=DepartmentalPayment.ExamCardApprovalStatus.PENDING,
     )
     return sum(_automatically_process_exam_card(payment) for payment in pending_payments)
@@ -1869,7 +1865,7 @@ def departmental_payment_queryset():
     return (
         DepartmentalPayment.objects.select_related("student", "department", "session", "student__department")
         .prefetch_related("items__association", "documents")
-        .filter(status=DepartmentalPayment.Status.PAID)
+        .filter(status__in=(DepartmentalPayment.Status.PAID, DepartmentalPayment.Status.WAIVED))
     )
 
 
@@ -4167,18 +4163,19 @@ def student_dashboard(request):
 def student_departmental(request):
     session = current_departmental_session()
     fee_map = fee_map_for_session(session, request.user.department) if request.user.department_id else {}
+    payment_enabled = request.user.institution.departmental_payment_enabled
     history = (
         DepartmentalPayment.objects.filter(student=request.user)
         .select_related("session", "department")
         .prefetch_related("items__association")
     )
     existing_payment = history.filter(session=session).first()
-    form = DepartmentalStudentPaymentForm(session=session, fee_map=fee_map)
+    form = DepartmentalStudentPaymentForm(session=session, fee_map=fee_map, payment_enabled=payment_enabled)
     additional_document_form = DepartmentalAdditionalDocumentForm()
 
     if request.method == "POST" and request.POST.get("action") == "add-documents":
         additional_document_form = DepartmentalAdditionalDocumentForm(request.POST, request.FILES)
-        if not existing_payment or not existing_payment.is_paid:
+        if not existing_payment or not existing_payment.is_complete:
             messages.error(request, "Complete departmental payment before adding extra documents.")
         elif additional_document_form.is_valid():
             for uploaded_file in additional_document_form.cleaned_data["additional_documents"]:
@@ -4196,7 +4193,41 @@ def student_departmental(request):
             messages.error(request, "Choose at least one document to upload.")
 
     if request.method == "POST" and request.POST.get("action") != "add-documents":
-        form = DepartmentalStudentPaymentForm(request.POST, request.FILES, session=session, fee_map=fee_map)
+        form = DepartmentalStudentPaymentForm(
+            request.POST, request.FILES, session=session, fee_map=fee_map,
+            payment_enabled=payment_enabled,
+        )
+        if not payment_enabled and request.user.department_id and form.is_valid():
+            payment = existing_payment or DepartmentalPayment(
+                student=request.user, department=request.user.department, session=session,
+            )
+            payment.department = request.user.department
+            payment.status = DepartmentalPayment.Status.WAIVED
+            payment.total_amount = Decimal("0.00")
+            payment.association_summary = "Payment disabled by institution"
+            payment.paystack_public_key_used = ""
+            payment.paystack_secret_key_used = ""
+            payment.save()
+            payment.documents.all().delete()
+            for field_name, category, title in (
+                ("white_form", DepartmentalPaymentDocument.Category.WHITE_FORM, "White Form"),
+                ("school_receipt", DepartmentalPaymentDocument.Category.SCHOOL_RECEIPT, "School Receipt"),
+                ("course_form", DepartmentalPaymentDocument.Category.COURSE_FORM, "Course Form"),
+            ):
+                DepartmentalPaymentDocument.objects.create(
+                    payment=payment, category=category, title=title,
+                    file=form.cleaned_data[field_name],
+                )
+            for uploaded_file in form.cleaned_data.get("supporting_documents", []):
+                DepartmentalPaymentDocument.objects.create(
+                    payment=payment,
+                    category=DepartmentalPaymentDocument.Category.MEDICAL_FITNESS,
+                    title=uploaded_file.name,
+                    file=uploaded_file,
+                )
+            _return_exam_card_to_pending_approval(payment)
+            messages.success(request, "Departmental documents submitted. No payment is required by your institution.")
+            return redirect("portal:student-departmental")
         gateway = department_payment_gateway_for_payment(request.user.department)
         if not request.user.department_id:
             logger.warning("paystack_checkout_not_started workflow=departmental failure_kind=student_department_missing")
@@ -4207,7 +4238,7 @@ def student_departmental(request):
                 request.user.department_id,
             )
             messages.error(request, "Your department payment gateway has not been configured by the admin yet.")
-        elif existing_payment and existing_payment.is_paid:
+        elif existing_payment and existing_payment.is_complete:
             messages.info(request, "You have already completed departmental payment for the current session.")
         elif form.is_valid():
             selected_codes = [
@@ -4347,6 +4378,7 @@ def student_departmental(request):
         additional_document_form=additional_document_form,
         departmental_payment=existing_payment,
         departmental_history=history,
+        departmental_payment_enabled=payment_enabled,
     )
     return render(request, "portal/student_departmental.html", context)
 
@@ -5711,7 +5743,25 @@ def admin_dashboard(request):
 
 @role_required(User.Role.ADMIN)
 def admin_departmental(request):
-    return redirect("portal:admin-departmental-apis")
+    institution = request.institution or request.user.institution
+    if institution is None:
+        raise PermissionDenied("An institution context is required to manage departmental settings.")
+    if request.method == "POST" and request.POST.get("action") == "save-fee-settings":
+        institution.departmental_payment_enabled = "departmental_payment_enabled" in request.POST
+        institution.paid_courses_enabled = "paid_courses_enabled" in request.POST
+        institution.save(update_fields=[
+            "departmental_payment_enabled", "paid_courses_enabled", "updated_at",
+        ])
+        if not institution.paid_courses_enabled:
+            Course.objects.filter(institution=institution).update(is_free=True, amount=Decimal("0.00"))
+        messages.success(request, "Institution-wide departmental and course payment settings were saved.")
+        return redirect("portal:admin-departmental")
+    return render(request, "portal/admin_departmental.html", dashboard_context(
+        request,
+        "Departmental Settings",
+        departmental_payment_enabled=institution.departmental_payment_enabled,
+        paid_courses_enabled=institution.paid_courses_enabled,
+    ))
 
 
 @role_required(User.Role.ADMIN)
@@ -7031,7 +7081,7 @@ def exam_card_approvals(request):
 
     payments = DepartmentalPayment.objects.filter(
         department_id__in=department_ids,
-        status=DepartmentalPayment.Status.PAID,
+        status__in=(DepartmentalPayment.Status.PAID, DepartmentalPayment.Status.WAIVED),
     ).select_related("student", "department", "session", "exam_card_approved_by").prefetch_related(
         "documents", "items__association"
     )
@@ -7291,7 +7341,7 @@ def download_exam_card(request, payment_id):
     payment = get_object_or_404(
         DepartmentalPayment.objects.select_related("student", "department", "session"),
         pk=payment_id,
-        status=DepartmentalPayment.Status.PAID,
+        status__in=(DepartmentalPayment.Status.PAID, DepartmentalPayment.Status.WAIVED),
     )
     if not request.user.has_role(User.Role.ADMIN):
         if not request.user.has_role(User.Role.STUDENT) or payment.student_id != request.user.id:

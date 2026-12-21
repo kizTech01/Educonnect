@@ -812,6 +812,67 @@ class DashboardAndCourseFlowTests(TestCase):
         self.assertContains(response, "Your account does not have a department yet.")
         self.assertContains(response, reverse("portal:profile"))
 
+    def test_institution_admin_departmental_settings_apply_to_all_departments(self):
+        institution = self.admin.institution
+        other_department = Department.objects.create(name="Mathematics", code="MTH", institution=institution)
+        other_course = Course.objects.create(
+            department=other_department,
+            code="MTH201",
+            title="Paid Mathematics",
+            level="200",
+            is_free=False,
+            amount=Decimal("1250.00"),
+        )
+        self.client.force_login(self.admin)
+
+        page = self.client.get(reverse("portal:admin-departmental"))
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "Departmental Association payment")
+        self.assertContains(page, "Paid courses")
+        self.assertNotContains(page, "Manage Departmental Payment APIs")
+
+        response = self.client.post(reverse("portal:admin-departmental"), {
+            "action": "save-fee-settings",
+            "departmental_payment_enabled": "on",
+        })
+        self.assertRedirects(response, reverse("portal:admin-departmental"))
+        institution.refresh_from_db()
+        other_course.refresh_from_db()
+        self.assertFalse(institution.paid_courses_enabled)
+        self.assertTrue(institution.departmental_payment_enabled)
+        self.assertTrue(other_course.is_free)
+        self.assertEqual(other_course.amount, Decimal("0.00"))
+
+        locked_paid_course = Course(
+            department=self.department,
+            code="CSC301",
+            title="Attempted paid course",
+            level="300",
+            is_free=False,
+            amount=Decimal("900.00"),
+        )
+        locked_paid_course.save()
+        self.assertTrue(locked_paid_course.is_free)
+        self.assertEqual(locked_paid_course.amount, Decimal("0.00"))
+
+    def test_student_can_submit_departmental_documents_without_payment_when_disabled(self):
+        self.admin.institution.departmental_payment_enabled = False
+        self.admin.institution.save(update_fields=["departmental_payment_enabled", "updated_at"])
+        self.client.force_login(self.student)
+        response = self.client.get(reverse("portal:student-departmental"))
+        self.assertContains(response, "Submit documents")
+        self.assertContains(response, "without payment")
+        response = self.client.post(reverse("portal:student-departmental"), {
+            "white_form": SimpleUploadedFile("white.pdf", b"white", content_type="application/pdf"),
+            "school_receipt": SimpleUploadedFile("receipt.pdf", b"receipt", content_type="application/pdf"),
+            "course_form": SimpleUploadedFile("course.pdf", b"course", content_type="application/pdf"),
+        })
+        self.assertRedirects(response, reverse("portal:student-departmental"))
+        payment = DepartmentalPayment.objects.get(student=self.student, session=self.session)
+        self.assertEqual(payment.status, DepartmentalPayment.Status.WAIVED)
+        self.assertEqual(payment.total_amount, Decimal("0.00"))
+        self.assertEqual(payment.documents.count(), 3)
+
     def test_student_signup_redirects_to_dashboard(self):
         student_identifier = "STU/NEW+ID!#?%&*()_{}-LONG-1234567890"
         response = self.client.post(
@@ -2084,10 +2145,8 @@ class DashboardAndCourseFlowTests(TestCase):
         self.assertNotIn("Course API", labels)
         self.assertIn("Departmental", labels)
         departmental_link = next(item for item in sidebar_links(request) if item["label"] == "Departmental")
-        self.assertEqual(
-            [child["label"] for child in departmental_link["children"]],
-            ["View APIs", "View Fees", "Students"],
-        )
+        self.assertEqual(departmental_link["url"], reverse("portal:admin-departmental"))
+        self.assertNotIn("children", departmental_link)
 
     def test_admin_can_manage_programmes_while_hod_has_its_department_workspace(self):
         self.department.head_of_department = self.lecturer

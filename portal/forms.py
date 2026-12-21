@@ -1908,23 +1908,27 @@ class DepartmentalStudentPaymentForm(forms.Form):
         widget=forms.RadioSelect,
     )
 
-    def __init__(self, *args, session=None, fee_map=None, **kwargs):
+    def __init__(self, *args, session=None, fee_map=None, payment_enabled=True, **kwargs):
         super().__init__(*args, **kwargs)
         self.session = session
         self.fee_map = fee_map or {}
-        acf = self.fee_map.get("acf")
-        mssn = self.fee_map.get("mssn")
-        self.fields["association_choice"].choices = [
-            ("acf", f"ACF Fee ({acf.amount})") if acf else None,
-            ("mssn", f"MSSN Fee ({mssn.amount})") if mssn else None,
-        ]
-        self.fields["association_choice"].choices = [choice for choice in self.fields["association_choice"].choices if choice]
-        if self.fields["association_choice"].choices:
-            default_association = self.fields["association_choice"].choices[0][0]
-            self.fields["association_choice"].initial = default_association
-            if self.is_bound and not self.data.get(self.add_prefix("association_choice")):
-                self.data = self.data.copy()
-                self.data[self.add_prefix("association_choice")] = default_association
+        self.payment_enabled = payment_enabled
+        if not payment_enabled:
+            self.fields.pop("association_choice")
+        else:
+            acf = self.fee_map.get("acf")
+            mssn = self.fee_map.get("mssn")
+            self.fields["association_choice"].choices = [
+                ("acf", f"ACF Fee ({acf.amount})") if acf else None,
+                ("mssn", f"MSSN Fee ({mssn.amount})") if mssn else None,
+            ]
+            self.fields["association_choice"].choices = [choice for choice in self.fields["association_choice"].choices if choice]
+            if self.fields["association_choice"].choices:
+                default_association = self.fields["association_choice"].choices[0][0]
+                self.fields["association_choice"].initial = default_association
+                if self.is_bound and not self.data.get(self.add_prefix("association_choice")):
+                    self.data = self.data.copy()
+                    self.data[self.add_prefix("association_choice")] = default_association
         for name, field in self.fields.items():
             widget = field.widget
             if isinstance(widget, (forms.RadioSelect, forms.CheckboxSelectMultiple)):
