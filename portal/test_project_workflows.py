@@ -473,6 +473,25 @@ class ProjectWorkflowTests(TestCase):
             dedupe_key=f"project-screening:{run.pk}:{ProjectScreeningRun.Status.PASSED}:{self.student.pk}",
         ).count(), 1)
 
+    def test_refreshing_student_project_page_keeps_existing_screening_result(self):
+        self.make_approved_topic_and_assignment()
+        submission = self.make_submission()
+        run = self.make_passed_screening(submission)
+        self.client.force_login(self.student)
+
+        for _ in range(2):
+            response = self.client.get(reverse("portal:student-project-home"))
+            self.assertEqual(response.status_code, 200)
+            visible_submission = response.context["project_enrollments"][0]["final_submission"]
+            self.assertEqual(visible_submission.pk, submission.pk)
+            self.assertEqual(visible_submission.screening_run.pk, run.pk)
+            self.assertEqual(visible_submission.screening_run.status, ProjectScreeningRun.Status.PASSED)
+
+        self.assertEqual(
+            ProjectScreeningRun.all_objects.filter(submission=submission).count(),
+            1,
+        )
+
     def test_project_alert_email_delivery_is_deduplicated_and_retries_failures(self):
         from unittest.mock import MagicMock
 
