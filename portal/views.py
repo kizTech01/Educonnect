@@ -174,6 +174,7 @@ from .forms import (
     LecturerCourseFilterForm,
     AdminProfileForm,
     InstitutionAdminPasswordChangeForm,
+    PortalPasswordChangeForm,
     UserPasswordResetForm,
     PasswordResetOTPRequestForm,
     PasswordResetOTPConfirmForm,
@@ -2483,6 +2484,15 @@ def portal_login(request, role=None):
         description="User signed in.",
         ip_address=request.META.get("REMOTE_ADDR") or None,
     )
+    lecturer_uses_default_password = (
+        user.has_role(User.Role.LECTURER)
+        and user.check_password(provisioned_password_for(user.institution))
+    )
+    if lecturer_uses_default_password:
+        request.session["lecturer_default_password_prompt"] = True
+        messages.info(request, "You are using a temporary password. Change it now from your profile, or skip and do it later.")
+        return redirect("portal:profile")
+    request.session.pop("lecturer_default_password_prompt", None)
     return redirect("portal:dashboard")
 
 
@@ -3695,6 +3705,8 @@ def profile(request):
         )
         else None
     )
+    if request.user.has_role(User.Role.LECTURER):
+        password_form = PortalPasswordChangeForm(request.user)
     if request.method == "POST":
         previous_level = request.user.level
         previous_department_id = request.user.department_id
@@ -3751,8 +3763,53 @@ def profile(request):
                 request.user.role == User.Role.ADMIN
                 and request.user.check_password(provisioned_password_for(request.user.institution))
             ),
+            profile_lecturer_uses_temporary_password=(
+                request.user.has_role(User.Role.LECTURER)
+                and request.user.check_password(provisioned_password_for(request.user.institution))
+            ),
         ),
     )
+
+
+@role_required(User.Role.LECTURER)
+@require_http_methods(["POST"])
+def lecturer_change_password(request):
+    form = PortalPasswordChangeForm(request.user, request.POST)
+    if form.is_valid():
+        user = form.save()
+        update_session_auth_hash(request, user)
+        AuditLog.objects.create(
+            user=user,
+            institution=user.institution,
+            action="lecturer_password_changed",
+            description="Lecturer changed their password.",
+            object_type="User",
+            object_id=str(user.pk),
+        )
+        messages.success(request, "Your password has been changed.")
+        return redirect("portal:profile")
+    messages.error(request, "Please correct the password form errors below.")
+    return render(request, "portal/profile.html", dashboard_context(
+        request,
+        "Profile",
+        form=LecturerProfileForm(instance=request.user),
+        password_form=form,
+        profile_can_receive_alerts=True,
+        profile_is_institution_admin=False,
+        profile_uses_temporary_password=False,
+        profile_lecturer_uses_temporary_password=request.user.check_password(
+            provisioned_password_for(request.user.institution)
+        ),
+        browser_alerts_enabled=request.user.browser_alerts_enabled,
+    ), status=400)
+
+
+@role_required(User.Role.LECTURER)
+@require_http_methods(["POST"])
+def skip_lecturer_password_change(request):
+    request.session.pop("lecturer_default_password_prompt", None)
+    messages.info(request, "You can change your password later from your profile.")
+    return redirect("portal:dashboard")
 
 
 @role_required(User.Role.ADMIN)

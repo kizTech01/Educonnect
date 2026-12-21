@@ -382,7 +382,11 @@ def student_project_home(request):
                 submission = _submit_project_document(request, enrollment)
                 messages.success(request, f"Submission version {submission.version} was saved. Screening will run in the background.")
             elif action == "appeal":
-                latest = enrollment.submissions.order_by("-submitted_at").first()
+                latest = ProjectSubmission.all_objects.filter(
+                    institution_id=user.institution_id,
+                    enrollment=enrollment,
+                    kind=ProjectSubmission.Kind.FINAL,
+                ).order_by("-version", "-submitted_at", "-pk").first()
                 explanation = (request.POST.get("explanation") or "").strip()
                 if not latest or latest.kind != ProjectSubmission.Kind.FINAL:
                     raise ValidationError("An appeal can be submitted after a completed project has been screened.")

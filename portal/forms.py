@@ -470,7 +470,15 @@ class SubscriptionPaymentGatewayForm(StyledModelForm):
 class PlatformAdminForm(forms.Form):
     username = forms.CharField(max_length=150)
     email = forms.EmailField()
-    password = forms.CharField(min_length=12, widget=forms.PasswordInput)
+    password = forms.CharField(min_length=7, widget=forms.PasswordInput)
+
+    def clean_password(self):
+        password = self.cleaned_data["password"]
+        try:
+            validate_password(password)
+        except forms.ValidationError as exc:
+            raise forms.ValidationError(exc.messages) from exc
+        return password
 
     def clean_username(self):
         username = self.cleaned_data["username"]
@@ -1293,6 +1301,15 @@ class InstitutionAdminPasswordChangeForm(PasswordChangeForm):
             field.widget.attrs["class"] = "input-field"
 
 
+class PortalPasswordChangeForm(PasswordChangeForm):
+    """Password change form for authenticated non-admin portal accounts."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for field in self.fields.values():
+            field.widget.attrs["class"] = "input-field"
+
+
 class UserPasswordResetForm(PasswordResetForm):
     """Send a reset link for one known account, even if legacy data has duplicate emails."""
 
@@ -1321,8 +1338,8 @@ class PasswordResetOTPRequestForm(forms.Form):
 
 class PasswordResetOTPConfirmForm(forms.Form):
     otp = forms.CharField(label="Email verification code", min_length=6, max_length=6)
-    password1 = forms.CharField(label="New password", min_length=12, widget=forms.PasswordInput)
-    password2 = forms.CharField(label="Confirm new password", min_length=12, widget=forms.PasswordInput)
+    password1 = forms.CharField(label="New password", min_length=7, widget=forms.PasswordInput)
+    password2 = forms.CharField(label="Confirm new password", min_length=7, widget=forms.PasswordInput)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1352,8 +1369,8 @@ class EmailOTPVerificationForm(forms.Form):
 
 class BaseUserForm(StyledModelForm):
     faculty = forms.ModelChoiceField(queryset=Faculty.objects.all(), required=False)
-    password1 = forms.CharField(min_length=12, widget=forms.PasswordInput)
-    password2 = forms.CharField(min_length=12, widget=forms.PasswordInput)
+    password1 = forms.CharField(min_length=7, widget=forms.PasswordInput)
+    password2 = forms.CharField(min_length=7, widget=forms.PasswordInput)
 
     class Meta:
         model = User

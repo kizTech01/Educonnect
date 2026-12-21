@@ -649,8 +649,8 @@ class CurriculumCohortTests(TestCase):
                 "department": self.department.id,
                 "level": "100",
                 "phone_number": "08000000000",
-                "password1": "student-password-123",
-                "password2": "student-password-123",
+                "password1": "V6r2Q8m4",
+                "password2": "V6r2Q8m4",
                 "accept_terms": "on",
             },
         )
@@ -699,8 +699,8 @@ class CurriculumCohortTests(TestCase):
                 "department": self.department.id,
                 "level": "100",
                 "phone_number": "08000000000",
-                "password1": "student-password-123",
-                "password2": "student-password-123",
+                "password1": "V6r2Q8m4",
+                "password2": "V6r2Q8m4",
                 "accept_terms": "on",
             },
         )
@@ -824,8 +824,8 @@ class DashboardAndCourseFlowTests(TestCase):
                 "department": self.department.id,
                 "level": "100",
                 "phone_number": "08000000000",
-                "password1": "student-password-123",
-                "password2": "student-password-123",
+                "password1": "V6r2Q8m4",
+                "password2": "V6r2Q8m4",
                 "accept_terms": "on",
             },
         )
@@ -834,14 +834,14 @@ class DashboardAndCourseFlowTests(TestCase):
         self.assertEqual(response.url, reverse("portal:student-dashboard"))
         student = User.objects.get(username=student_identifier)
         self.assertEqual(student.id_number, student_identifier)
-        self.assertTrue(student.check_password("student-password-123"))
+        self.assertTrue(student.check_password("V6r2Q8m4"))
         self.client.logout()
         login_response = self.client.post(
             reverse("portal:role-login", kwargs={"role": User.Role.STUDENT}),
             {
                 "role": User.Role.STUDENT,
                 "username": student_identifier,
-                "password": "student-password-123",
+                "password": "V6r2Q8m4",
             },
         )
         self.assertRedirects(login_response, reverse("portal:dashboard"), fetch_redirect_response=False)
@@ -858,8 +858,8 @@ class DashboardAndCourseFlowTests(TestCase):
                 "department": self.department.id,
                 "level": "100",
                 "phone_number": "08000000001",
-                "password1": "student-password-123",
-                "password2": "student-password-123",
+                "password1": "V6r2Q8m4",
+                "password2": "V6r2Q8m4",
                 "accept_terms": "on",
             },
         )
@@ -2196,8 +2196,8 @@ class DashboardAndCourseFlowTests(TestCase):
             "department": self.department.id,
             "level": "100",
             "phone_number": "08000000000",
-            "password1": "student-password-123",
-            "password2": "student-password-123",
+            "password1": "V6r2Q8m4",
+            "password2": "V6r2Q8m4",
             "accept_terms": "on",
         }
 
@@ -3750,12 +3750,12 @@ class DashboardAndCourseFlowTests(TestCase):
         code = re.search(r"\b(\d{6})\b", mail.outbox[0].body).group(1)
         response = self.client.post(
             reverse("portal:password-reset"),
-            {"otp": code, "password1": "changed-password-123", "password2": "changed-password-123"},
+            {"otp": code, "password1": "R8m3Z6v2", "password2": "R8m3Z6v2"},
         )
 
         self.assertRedirects(response, reverse("portal:password-reset-complete"))
         self.student.refresh_from_db()
-        self.assertTrue(self.student.check_password("changed-password-123"))
+        self.assertTrue(self.student.check_password("R8m3Z6v2"))
 
     def test_departmental_exam_card_download_is_pdf(self):
         StudentCourseRegistration.objects.create(student=self.student, course=self.free_course, registered_by=self.student)
@@ -5118,6 +5118,79 @@ class ProvisionedAccountTests(TestCase):
         self.assertEqual(self.client.session.get("_auth_user_id"), str(self.admin.pk))
         self.assertEqual(len(mail.outbox), 0)
 
+    def test_lecturer_default_password_login_opens_password_change_prompt(self):
+        lecturer = User.all_objects.create_user(
+            username="lecturer@otp.example",
+            email="lecturer@otp.example",
+            password="otp-unieduconnect",
+            first_name="Ada",
+            last_name="Lecturer",
+            role=User.Role.LECTURER,
+            institution=self.institution,
+            is_approved=True,
+        )
+        response = self.client.post(reverse("portal:role-login", kwargs={"role": User.Role.LECTURER}), {
+            "role": User.Role.LECTURER,
+            "username": lecturer.email,
+            "password": "otp-unieduconnect",
+        })
+        self.assertRedirects(response, reverse("portal:profile"), fetch_redirect_response=False)
+        self.assertTrue(self.client.session.get("lecturer_default_password_prompt"))
+        profile_response = self.client.get(reverse("portal:profile"))
+        self.assertContains(profile_response, "temporary password")
+        self.assertContains(profile_response, "Skip for now")
+
+    def test_lecturer_can_skip_prompt_and_change_password_later(self):
+        lecturer = User.all_objects.create_user(
+            username="lecturer2@otp.example",
+            email="lecturer2@otp.example",
+            password="otp-unieduconnect",
+            first_name="Grace",
+            last_name="Lecturer",
+            role=User.Role.LECTURER,
+            institution=self.institution,
+            is_approved=True,
+        )
+        self.client.force_login(lecturer)
+        response = self.client.post(reverse("portal:skip-lecturer-password-change"))
+        self.assertRedirects(response, reverse("portal:dashboard"), fetch_redirect_response=False)
+        self.assertIsNone(self.client.session.get("lecturer_default_password_prompt"))
+
+        response = self.client.post(reverse("portal:lecturer-change-password"), {
+            "old_password": "otp-unieduconnect",
+            "new_password1": "M7q4P9z2",
+            "new_password2": "M7q4P9z2",
+        })
+        self.assertRedirects(response, reverse("portal:profile"), fetch_redirect_response=False)
+        lecturer.refresh_from_db()
+        self.assertTrue(lecturer.check_password("M7q4P9z2"))
+
+    def test_lecturer_password_change_requires_alphanumeric_at_least_seven_characters(self):
+        lecturer = User.all_objects.create_user(
+            username="lecturer3@otp.example",
+            email="lecturer3@otp.example",
+            password="otp-unieduconnect",
+            first_name="Katherine",
+            last_name="Lecturer",
+            role=User.Role.LECTURER,
+            institution=self.institution,
+            is_approved=True,
+        )
+        self.client.force_login(lecturer)
+        for password in ("abc123", "lecturer-123"):
+            response = self.client.post(reverse("portal:lecturer-change-password"), {
+                "old_password": "otp-unieduconnect",
+                "new_password1": password,
+                "new_password2": password,
+            })
+            self.assertEqual(response.status_code, 400)
+        response = self.client.post(reverse("portal:lecturer-change-password"), {
+            "old_password": "otp-unieduconnect",
+            "new_password1": "M7q4P9z2",
+            "new_password2": "M7q4P9z2",
+        })
+        self.assertEqual(response.status_code, 302)
+
     def test_temporary_password_change_sends_an_email_otp_only_after_request(self):
         self.client.force_login(self.admin)
 
@@ -5208,8 +5281,8 @@ class ProvisionedAccountTests(TestCase):
                 "faculty": faculty.pk,
                 "department": department.pk,
                 "phone_number": "08000000001",
-                "password1": "lecturer-password-123",
-                "password2": "lecturer-password-123",
+                "password1": "A7q4P9z2",
+                "password2": "A7q4P9z2",
                 "accept_terms": "on",
             },
             institution=self.institution,
@@ -5219,4 +5292,4 @@ class ProvisionedAccountTests(TestCase):
         lecturer = form.save()
 
         self.assertEqual(lecturer.username, "LEC/SIGNUP+!#-ID-12345678901234567890")
-        self.assertTrue(lecturer.check_password("lecturer-password-123"))
+        self.assertTrue(lecturer.check_password("A7q4P9z2"))

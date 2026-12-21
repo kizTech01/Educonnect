@@ -880,7 +880,7 @@ def defence_eligibility(enrollment):
         institution_id=enrollment.institution_id,
         enrollment=enrollment,
         kind=ProjectSubmission.Kind.FINAL,
-    ).order_by("-version", "-submitted_at").first()
+    ).order_by("-version", "-submitted_at", "-pk").first()
     if not final_submission:
         reasons.append("The completed project document has not been submitted.")
         return False, reasons, None
@@ -936,7 +936,7 @@ def record_project_approval(*, user, enrollment, submission, kind, approved=None
         institution_id=enrollment.institution_id,
         enrollment=enrollment,
         kind=ProjectSubmission.Kind.FINAL,
-    ).order_by("-version", "-submitted_at").first()
+    ).order_by("-version", "-submitted_at", "-pk").first()
     if kind in {ProjectApproval.Kind.SUPERVISOR, ProjectApproval.Kind.COORDINATOR} and (
         not latest_submission or latest_submission.pk != submission.pk
     ):
