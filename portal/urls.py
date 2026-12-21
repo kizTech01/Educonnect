@@ -71,6 +71,7 @@ urlpatterns = [
     path("password-reset/complete/", views.password_reset_complete, name="password-reset-complete"),
     path("student/", views.student_dashboard, name="student-dashboard"),
     path("project/student/", project_views.student_project_home, name="student-project-home"),
+    path("project/student/submissions/<int:submission_id>/test-status/", project_views.student_project_test_status, name="project-test-status"),
     path("project/documents/", project_views.project_documents, name="project-documents"),
     path("project/supervisor/", project_views.project_supervisor_home, name="project-supervisor-home"),
     path("project/supervisor/students/<int:enrollment_id>/", project_views.project_supervisor_detail, name="project-supervisor-detail"),

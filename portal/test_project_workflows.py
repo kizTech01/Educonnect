@@ -492,6 +492,35 @@ class ProjectWorkflowTests(TestCase):
             1,
         )
 
+    def test_student_project_test_status_endpoint_returns_saved_result_without_page_reload(self):
+        submission = self.make_submission()
+        run = ProjectScreeningRun.all_objects.create(
+            institution=self.institution,
+            submission=submission,
+            status=ProjectScreeningRun.Status.QUEUED,
+            policy_snapshot={"combined_threshold": "12.50"},
+        )
+        self.client.force_login(self.student)
+        url = reverse("portal:project-test-status", args=[submission.pk])
+
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["result"], "Queued")
+        self.assertTrue(response.json()["active"])
+
+        run.status = ProjectScreeningRun.Status.PASSED
+        run.combined_percent = Decimal("8.25")
+        run.save(update_fields=["status", "combined_percent"])
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["result"], "Pass")
+        self.assertEqual(response.json()["combined_percent"], "8.25")
+        self.assertFalse(response.json()["active"])
+
+        other_student = self.make_student("other-project-student")
+        self.client.force_login(other_student)
+        self.assertEqual(self.client.get(url).status_code, 404)
+
     def test_project_alert_email_delivery_is_deduplicated_and_retries_failures(self):
         from unittest.mock import MagicMock
 

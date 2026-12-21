@@ -12,7 +12,7 @@ from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import Count, Q
-from django.http import FileResponse, Http404, HttpResponse, HttpResponseForbidden
+from django.http import FileResponse, Http404, HttpResponse, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
@@ -432,6 +432,39 @@ def student_project_home(request):
         project_disabled=False,
     )
     return render(request, "portal/project_student.html", context)
+
+
+@role_required(User.Role.STUDENT)
+def student_project_test_status(request, submission_id):
+    """Return one student's saved project-test state for in-place status updates."""
+    submission = get_object_or_404(
+        ProjectSubmission.all_objects.select_related("enrollment"),
+        pk=submission_id,
+        institution_id=request.user.institution_id,
+        enrollment__student=request.user,
+    )
+    run = latest_screening_run(submission)
+    if run is None:
+        return JsonResponse({"status": "not_started", "result": "Pending", "active": False})
+    active = run.status in {
+        ProjectScreeningRun.Status.QUEUED,
+        ProjectScreeningRun.Status.RUNNING,
+        ProjectScreeningRun.Status.AWAITING_PROVIDER,
+        ProjectScreeningRun.Status.PARTIALLY_COMPLETED,
+    }
+    if run.status == ProjectScreeningRun.Status.PASSED:
+        result = "Pass"
+    elif run.status == ProjectScreeningRun.Status.FAILED:
+        result = "Fail"
+    else:
+        result = run.get_status_display()
+    return JsonResponse({
+        "status": run.status,
+        "result": result,
+        "active": active,
+        "combined_percent": str(run.combined_percent) if run.combined_percent is not None else None,
+        "threshold": run.policy_snapshot.get("combined_threshold"),
+    })
 
 
 def project_documents(request):

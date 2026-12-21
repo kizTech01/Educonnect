@@ -490,6 +490,39 @@ if (alertRuntime && "Notification" in window) {
         }, 1200);
     }
 }
-if (document.querySelector("[data-project-test-active]")) {
-    window.setTimeout(() => window.location.reload(), 5000);
-}
+const projectTestStatusNodes = Array.from(document.querySelectorAll("[data-project-test-active][data-status-url]"));
+const projectTestStatusUrls = [...new Set(projectTestStatusNodes.map((node) => node.dataset.statusUrl))];
+projectTestStatusUrls.forEach((statusUrl) => {
+    const updateProjectTest = async () => {
+        try {
+            const response = await fetch(statusUrl, {
+                credentials: "same-origin",
+                headers: { Accept: "application/json" },
+                cache: "no-store",
+            });
+            if (!response.ok) {
+                throw new Error("Project-test status request failed.");
+            }
+            const result = await response.json();
+            document.querySelectorAll("[data-status-url]").forEach((node) => {
+                if (node.dataset.statusUrl !== statusUrl) return;
+                node.textContent = result.active ? "Project test running" : result.result;
+                if (!result.active) {
+                    node.parentElement?.querySelector(".project-test-spinner")?.remove();
+                }
+            });
+            document.querySelectorAll("[data-project-test-score]").forEach((node) => {
+                const rowStatus = node.parentElement?.querySelector(`[data-status-url="${CSS.escape(statusUrl)}"]`);
+                if (!rowStatus) return;
+                node.textContent = result.combined_percent === null
+                    ? ""
+                    : `Combined: ${result.combined_percent}% (limit ${result.threshold ?? "20.00"}%)`;
+            });
+            if (result.active) window.setTimeout(updateProjectTest, 4000);
+        } catch (_error) {
+            // Keep the displayed state intact and retry only this project's status.
+            window.setTimeout(updateProjectTest, 8000);
+        }
+    };
+    window.setTimeout(updateProjectTest, 4000);
+});
