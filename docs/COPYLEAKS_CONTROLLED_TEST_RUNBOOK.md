@@ -18,7 +18,7 @@ This procedure validates the EduConnect integration without scanning a real stud
 2. Prepare a synthetic PDF or DOCX with at least 255 extractable characters and no confidential or student-derived content. EduConnect does not apply a screening file-size ceiling; hosting and Copyleaks request constraints still apply.
 3. Submit the synthetic document once through the normal project workflow.
 4. Confirm the screening worker processes the run. AI detection is synchronous; plagiarism runs asynchronously and sends status and report-export callbacks.
-5. Confirm separate Copyleaks AI and plagiarism results reach `complete`, the combined score is their sum, and the run passes only when that sum is at most 20%. Sandbox results are mock data, so do not use them to judge detector accuracy.
+5. Confirm separate Copyleaks AI and plagiarism results reach `complete`, the combined score is their sum, and the run passes only when that sum is at or below the institution's configured project test limit (20% by default). Sandbox results are mock data, so do not use them to judge detector accuracy.
 6. Confirm status callbacks (`completed`, `error`, `creditschecked`, and `indexed`) and export callbacks receive HTTP 204. Resending an already accepted callback must not change the stored result or start a second export.
 7. Keep the run IDs for a test record. Do not submit another sandbox document unless a specific failure requires it; the file-submit sandbox endpoint documents a maximum of 100 sandbox submissions per hour.
 

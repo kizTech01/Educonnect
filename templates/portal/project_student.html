@@ -7,7 +7,7 @@
     <div class="panel-head">
         <div>
             <h2>Final-year project workspace</h2>
-            <p class="muted-note">Your project supervisor, submissions, screening progress, feedback, and defence status are collected here.</p>
+            <p class="muted-note">Your project supervisor, submissions, project test progress, feedback, and defence status are collected here.</p>
         </div>
         {% if academic_session %}<span class="status-pill">{{ academic_session.name }}</span>{% endif %}
     </div>
@@ -56,7 +56,7 @@
             <article class="metric-card"><span>Supervisor</span><strong>{{ assignment.supervisor.full_name|default:"Awaiting allocation" }}</strong></article>
             <article class="metric-card"><span>Topic status</span><strong>{{ enrollment.get_topic_status_display }}</strong></article>
             <article class="metric-card"><span>Project title</span><strong>{{ enrollment.topic|default:"Not submitted" }}</strong></article>
-            <article class="metric-card"><span>Latest screening</span><strong>{% if item.final_submission %}{{ item.final_submission.screening_run.get_status_display|default:"Queued" }}{% else %}Not submitted{% endif %}</strong></article>
+            <article class="metric-card"><span>Latest project test</span><strong class="project-summary-value">{% if item.final_submission %}{% if item.final_submission.screening_run.status == "queued" or item.final_submission.screening_run.status == "running" or item.final_submission.screening_run.status == "awaiting_provider" or item.final_submission.screening_run.status == "partially_completed" %}<span class="project-test-spinner" role="status" aria-label="Project test running"></span><span data-project-test-active>Project test running</span>{% elif item.final_submission.screening_run.status == "screening_passed" %}Pass{% elif item.final_submission.screening_run.status == "screening_failed" %}Fail{% else %}{{ item.final_submission.screening_run.get_status_display|default:"Queued" }}{% endif %}{% else %}Not submitted{% endif %}</strong></article>
         </div>
 
         {% if assignment %}
@@ -85,8 +85,8 @@
                 <input id="chapter-{{ enrollment.id }}" name="chapter_name" maxlength="120" placeholder="For example, Chapter One">
                 <label for="file-{{ enrollment.id }}">PDF or DOCX document</label>
                 <input id="file-{{ enrollment.id }}" name="document" type="file" accept=".pdf,.docx" required>
-                <p class="muted-note">Each upload is stored as a new version. Screening runs in the background; an unavailable provider never becomes a passing score.</p>
-                <button class="primary-btn small" type="submit">Submit for screening</button>
+                <p class="muted-note">Each upload is stored as a new version. The Copyleaks plagiarism and AI project test runs in the background; an unavailable provider never becomes a passing score.</p>
+                <button class="primary-btn small" type="submit">Submit for project test</button>
             </form>
         </div>
         {% elif not assignment %}
@@ -108,23 +108,23 @@
         {% endif %}
 
         <div class="table-wrap project-table-scroll" tabindex="0" role="region" aria-label="Project table. Scroll horizontally to view all columns.">
-            <h3>Submission and screening history</h3>
+            <h3>Submission and project test history</h3>
             <table>
-                <thead><tr><th>Document</th><th>Version</th><th>Submitted</th><th>Screening</th><th>Actions</th></tr></thead>
+                <thead><tr><th>Document</th><th>Version</th><th>Submitted</th><th>Project test</th><th>Actions</th></tr></thead>
                 <tbody>
                 {% for submission in item.submissions %}
                     <tr>
                         <td>{{ submission.get_kind_display }}{% if submission.chapter_name %} · {{ submission.chapter_name }}{% endif %}</td>
                         <td>{{ submission.version }}</td>
                         <td>{{ submission.submitted_at|date:"M j, Y H:i" }}</td>
-                        <td>{% if submission.screening_run %}{{ submission.screening_run.get_status_display }}{% if submission.screening_run.combined_percent != None %}<span class="table-cell-subtext">Combined: {{ submission.screening_run.combined_percent }}%</span>{% endif %}{% else %}Pending{% endif %}</td>
+                        <td>{% if submission.screening_run %}{% if submission.screening_run.status == "queued" or submission.screening_run.status == "running" or submission.screening_run.status == "awaiting_provider" or submission.screening_run.status == "partially_completed" %}<span class="project-test-spinner" role="status" aria-label="Project test running"></span><span data-project-test-active>Project test running</span>{% elif submission.screening_run.status == "screening_passed" %}Pass{% elif submission.screening_run.status == "screening_failed" %}Fail{% else %}{{ submission.screening_run.get_status_display }}{% endif %}{% if submission.screening_run.combined_percent != None %}<span class="table-cell-subtext">Combined: {{ submission.screening_run.combined_percent }}% (limit {{ submission.screening_run.policy_snapshot.combined_threshold|default:"20.00" }}%)</span>{% endif %}{% else %}Pending{% endif %}</td>
                         <td><a class="ghost-btn small" href="{% url 'portal:project-submission-view' submission.id %}" target="_blank" rel="noopener">View</a> <a class="ghost-btn small" href="{% url 'portal:project-submission-download' submission.id %}">Download</a></td>
                     </tr>
                     {% if submission.screening_run %}
                     <tr><td colspan="5">
                         <details class="project-report-details">
-                            <summary>Combined result: {% if submission.screening_run.combined_percent != None %}{{ submission.screening_run.combined_percent }}%{% else %}waiting for both checks{% endif %} · {{ submission.screening_run.get_status_display }}</summary>
-                            <div class="notice-card"><strong>One combined screening result</strong><p>Plagiarism similarity + AI writing score must total 20% or less to pass. The detector details below explain the combined result.</p></div>
+                            <summary>Project test result: {% if submission.screening_run.combined_percent != None %}{{ submission.screening_run.combined_percent }}%{% else %}waiting for both checks{% endif %} · {% if submission.screening_run.status == "screening_passed" %}Pass{% elif submission.screening_run.status == "screening_failed" %}Fail{% else %}{{ submission.screening_run.get_status_display }}{% endif %}</summary>
+                            <div class="notice-card"><strong>Combined project test result</strong><p>Plagiarism similarity + AI writing score must be at or below {{ submission.screening_run.policy_snapshot.combined_threshold|default:"20.00" }}% to pass. The detector details below explain the result.</p></div>
                             <div class="project-provider-grid">
                                 {% for result in submission.screening_run.provider_results.all %}
                                     {% if result.provider == "copyleaks_plagiarism" or result.provider == "copyleaks_ai" %}

@@ -1967,6 +1967,7 @@ class DashboardAndCourseFlowTests(TestCase):
         admin_request.resolver_match = None
 
         self.assertIn("Timetable and Handbook", [item["label"] for item in sidebar_links(student_request)])
+        self.assertIn("Departmental Association", [item["label"] for item in sidebar_links(student_request)])
         self.assertIn("Timetable and Handbook", [item["label"] for item in sidebar_links(lecturer_request)])
         self.assertNotIn("Timetable and Handbook", [item["label"] for item in sidebar_links(admin_request)])
         self.assertNotIn("Documents", [item["label"] for item in sidebar_links(student_request)])

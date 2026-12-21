@@ -38,7 +38,7 @@
         <article class="project-submission-card">
             <div class="panel-head"><div><h3>{{ submission.get_kind_display }}{% if submission.chapter_name %} · {{ submission.chapter_name }}{% endif %} · version {{ submission.version }}</h3><p class="muted-note">{{ submission.original_filename }} · {{ submission.submitted_at|date:"M j, Y H:i" }} · SHA-256 {{ submission.sha256 }}</p></div><div><a class="ghost-btn small" href="{% url 'portal:project-submission-view' submission.id %}" target="_blank" rel="noopener">View</a> <a class="ghost-btn small" href="{% url 'portal:project-submission-download' submission.id %}">Download</a></div></div>
             {% if submission.screening_run %}
-                <div class="notice-card"><strong>Combined plagiarism + AI result:</strong> {% if submission.screening_run.combined_percent != None %}{{ submission.screening_run.combined_percent }}%{% else %}Pending both detector results{% endif %} · {{ submission.screening_run.get_status_display }}<p class="muted-note">The combined result must be 20% or less to pass.</p></div>
+                <div class="notice-card"><strong>Combined project test result:</strong> {% if submission.screening_run.combined_percent != None %}{{ submission.screening_run.combined_percent }}%{% else %}Pending both detector results{% endif %} · {{ submission.screening_run.get_status_display }}<p class="muted-note">The combined result must be {{ submission.screening_run.policy_snapshot.combined_threshold|default:"20.00" }}% or less to pass.</p></div>
                 <details class="project-history-details"><summary>View detector details</summary>
                 <div class="project-provider-grid">
                 {% for result in submission.screening_run.provider_results.all %}
@@ -98,7 +98,7 @@
                     <option value="">Choose a decision</option>
                     <option value="rejected">Reject</option>
                     <option value="incomplete">Approval but incomplete</option>
-                    <option value="complete" {% if submission.screening_run.status != "screening_passed" or submission.screening_run.combined_percent == None or submission.screening_run.combined_percent > 20 %}disabled{% endif %}>Approve and complete</option>
+                    <option value="complete" {% if submission.screening_run.status != "screening_passed" or submission.screening_run.combined_percent == None or submission.screening_run.combined_percent > submission.screening_run.policy_snapshot.combined_threshold|default:20 %}disabled{% endif %}>Approve and complete</option>
                 </select>
                 <label for="approval-reason-{{ submission.id }}">Decision explanation (optional)</label><textarea id="approval-reason-{{ submission.id }}" name="reason" placeholder="Add an explanation for the student"></textarea>
                 <button class="primary-btn small" type="submit">Save supervisor decision</button>

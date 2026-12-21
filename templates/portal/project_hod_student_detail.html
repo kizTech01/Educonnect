@@ -8,7 +8,7 @@
     <p><a class="ghost-btn small" href="{% url project_student_list_url %}?department={{ enrollment.department_id }}&session={{ enrollment.session_id }}">Back to project students</a></p>
     <p><strong>Topic:</strong> {{ enrollment.topic|default:"Not submitted" }} · {{ enrollment.get_topic_status_display }}</p>
     <p><strong>Current supervisor:</strong> {{ assignment.supervisor.full_name|default:"Unassigned" }}</p>
-    {% if clearance_eligible %}<div class="notice-card success"><strong>The latest final project passed both screening checks and the supervisor marked it approved and complete. The student is ready for defence.</strong></div>{% else %}<div class="notice-card"><strong>Defence readiness is pending.</strong><ul>{% for reason in clearance_reasons %}<li>{{ reason }}</li>{% endfor %}</ul></div>{% endif %}
+    {% if clearance_eligible %}<div class="notice-card success"><strong>The latest final project passed both project test checks and the supervisor marked it approved and complete. The student is ready for defence.</strong></div>{% else %}<div class="notice-card"><strong>Defence readiness is pending.</strong><ul>{% for reason in clearance_reasons %}<li>{{ reason }}</li>{% endfor %}</ul></div>{% endif %}
     {% if project_supervisor_approval %}<p><strong>Supervisor decision:</strong> {{ project_supervisor_approval.get_decision_display }} by {{ project_supervisor_approval.approved_by.full_name }} on {{ project_supervisor_approval.approved_at|date:"M j, Y H:i" }}{% if project_supervisor_approval.reason %} · {{ project_supervisor_approval.reason }}{% endif %}.</p>{% else %}<p><strong>Supervisor decision:</strong> Pending.</p>{% endif %}
     {% if project_coordinator_approval %}<p><strong>Coordinator decision:</strong> {% if project_coordinator_approval.approved %}Approved{% else %}Not approved{% endif %} by {{ project_coordinator_approval.approved_by.full_name }} · {{ project_coordinator_approval.reason }}</p>{% endif %}
 </section>
@@ -49,13 +49,13 @@
 </section>
 
 <section class="panel-card">
-    <div class="panel-head"><h2>Academic screening review</h2><p class="muted-note">A provider result is an indicator for review, not a final misconduct finding.</p></div>
+    <div class="panel-head"><h2>Project test review</h2><p class="muted-note">A provider result is an indicator for review, not a final misconduct finding.</p></div>
     {% for submission in submissions %}
         {% if submission.screening_run %}
         <article class="project-submission-card">
             <h3>{{ submission.get_kind_display }}{% if submission.chapter_name %} · {{ submission.chapter_name }}{% endif %} · version {{ submission.version }} · {{ submission.screening_run.get_status_display }}</h3>
             <p>{{ submission.submitted_at|date:"M j, Y H:i" }} · SHA-256 {{ submission.sha256 }} · <a href="{% url 'portal:project-submission-view' submission.id %}" target="_blank" rel="noopener">View document</a> · <a href="{% url 'portal:project-submission-download' submission.id %}">Download document</a></p>
-            <div class="notice-card"><strong>Combined plagiarism + AI result:</strong> {% if submission.screening_run.combined_percent != None %}{{ submission.screening_run.combined_percent }}%{% else %}Pending both detector results{% endif %}<p class="muted-note">Both provider results are required and the combined score must be 20% or less to pass.</p></div>
+            <div class="notice-card"><strong>Combined project test result:</strong> {% if submission.screening_run.combined_percent != None %}{{ submission.screening_run.combined_percent }}%{% else %}Pending both detector results{% endif %}<p class="muted-note">Both provider results are required and the combined score must be {{ submission.screening_run.policy_snapshot.combined_threshold|default:"20.00" }}% or less to pass.</p></div>
             <details class="project-history-details"><summary>View detector details</summary>
             <div class="project-provider-grid">
             {% for result in submission.screening_run.provider_results.all %}

@@ -2763,6 +2763,10 @@ class ProjectPolicy(TimeStampedModel):
         max_digits=5, decimal_places=2, default=Decimal("20.00"),
         validators=[MinValueValidator(Decimal("0.00")), MaxValueValidator(Decimal("20.00"))],
     )
+    combined_threshold = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal("20.00"),
+        validators=[MinValueValidator(Decimal("0.00")), MaxValueValidator(Decimal("100.00"))],
+    )
     copyleaks_ai_required = models.BooleanField(default=True)
     copyleaks_enabled = models.BooleanField(default=True)
     # Kept for pre-provider-selection policy rows; new screening ignores these.
@@ -2787,6 +2791,8 @@ class ProjectPolicy(TimeStampedModel):
             value = getattr(self, field)
             if value is None or value < 0 or value > 20:
                 errors[field] = "Thresholds must be between 0 and 20 percent."
+        if self.combined_threshold is None or self.combined_threshold < 0 or self.combined_threshold > 100:
+            errors["combined_threshold"] = "The combined project test limit must be between 0 and 100 percent."
         if self.allowed_file_types and not set(self.allowed_file_types).issubset({"pdf", "docx"}):
             errors["allowed_file_types"] = "Only PDF and DOCX project documents are supported."
         if errors:

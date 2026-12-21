@@ -490,3 +490,6 @@ if (alertRuntime && "Notification" in window) {
         }, 1200);
     }
 }
+if (document.querySelector("[data-project-test-active]")) {
+    window.setTimeout(() => window.location.reload(), 5000);
+}

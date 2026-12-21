@@ -4,7 +4,7 @@
 
 {% block dashboard_content %}
 <section class="panel-card">
-    <div class="panel-head"><div><h2>Final-year project screening</h2><p class="muted-note">Every submitted project is checked for plagiarism and AI writing. The two detector scores are added into one result.</p></div></div>
+    <div class="panel-head"><div><h2>Final-year project test</h2><p class="muted-note">Every submitted project is checked for plagiarism and AI writing. The two detector scores are added into one result.</p></div></div>
     <form method="post" class="form-stack">
         {% csrf_token %}<input type="hidden" name="action" value="save-policy">
         <div class="split-layout">
@@ -17,15 +17,15 @@
                 {% if project_egress_approval and project_egress_approval.expires_at %}<p class="muted-note">Approval expires: {{ project_egress_approval.expires_at|date:"M j, Y, g:i a" }}{% if not project_egress_approved %} · inactive{% endif %}</p>{% endif %}
             </div>
             <div class="form-stack">
-                <label for="combined-threshold">Combined plagiarism and AI limit</label><input id="combined-threshold" type="text" value="20%" readonly aria-readonly="true">
-                <p class="muted-note">The project passes only when plagiarism + AI writing scores total 20% or less. Academic review cannot override a combined score above 20%.</p>
+                <label for="combined-threshold">Project test pass limit (%)</label><input id="combined-threshold" name="combined_threshold" type="number" min="0" max="100" step="0.01" value="{{ project_policy.combined_threshold }}" required>
+                <p class="muted-note">The project passes when the combined plagiarism and AI score is at or below this limit. This applies to new tests; each test keeps the limit saved when it started.</p>
                 <fieldset><legend>Permitted upload formats</legend>
                     <label class="checkbox-row"><input type="checkbox" name="allowed_file_types" value="pdf" {% if not project_policy.allowed_file_types or 'pdf' in project_policy.allowed_file_types %}checked{% endif %}> PDF</label>
                     <label class="checkbox-row"><input type="checkbox" name="allowed_file_types" value="docx" {% if not project_policy.allowed_file_types or 'docx' in project_policy.allowed_file_types %}checked{% endif %}> DOCX</label>
                 </fieldset>
             </div>
         </div>
-        <button class="primary-btn small" type="submit">Save screening settings</button>
+        <button class="primary-btn small" type="submit">Save project test settings</button>
     </form>
 </section>
 

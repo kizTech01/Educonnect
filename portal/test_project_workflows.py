@@ -405,6 +405,35 @@ class ProjectWorkflowTests(TestCase):
         ).update(score_percent=Decimal("10.01"))
         self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.FAILED)
 
+    def test_screening_uses_combined_threshold_saved_with_the_run(self):
+        submission = self.make_submission()
+        run = ProjectScreeningRun.all_objects.create(
+            institution=self.institution,
+            submission=submission,
+            status=ProjectScreeningRun.Status.RUNNING,
+            policy_snapshot={"combined_threshold": "35.00", "copyleaks_enabled": True},
+        )
+        for provider in ProjectProviderResult.Provider.values:
+            ProjectProviderResult.all_objects.create(
+                institution=self.institution,
+                run=run,
+                provider=provider,
+                status=ProjectProviderResult.Status.COMPLETE,
+                score_percent=Decimal("17.00"),
+            )
+        self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.PASSED)
+        run.refresh_from_db()
+        self.assertEqual(run.combined_percent, Decimal("34.00"))
+        self.assertEqual(run.policy_snapshot["combined_threshold"], "35.00")
+
+        ai_result = ProjectProviderResult.all_objects.get(
+            run=run,
+            provider=ProjectProviderResult.Provider.COPYLEAKS_AI,
+        )
+        ai_result.score_percent = Decimal("18.01")
+        ai_result.save(update_fields=["score_percent"])
+        self.assertEqual(evaluate_screening_run(run), ProjectScreeningRun.Status.FAILED)
+
     def test_project_policy_rejects_thresholds_above_twenty_percent(self):
         for field in ("plagiarism_threshold", "ai_threshold"):
             with self.subTest(field=field):
@@ -412,6 +441,10 @@ class ProjectWorkflowTests(TestCase):
                 setattr(policy, field, Decimal("20.01"))
                 with self.assertRaises(ValidationError):
                     policy.save()
+
+        policy = ProjectPolicy(institution=self.institution, combined_threshold=Decimal("100.01"))
+        with self.assertRaises(ValidationError):
+            policy.save()
 
     def test_screening_notifications_are_deduplicated(self):
         submission = self.make_submission()
@@ -528,7 +561,7 @@ class ProjectWorkflowTests(TestCase):
             run.refresh_from_db()
             self.assertEqual(run.status, ProjectScreeningRun.Status.FAILED)
 
-        with self.assertRaisesMessage(ValidationError, "cannot override the 20% combined screening limit"):
+        with self.assertRaisesMessage(ValidationError, "cannot override the 20.00% combined project test limit"):
             create_project_review(
                 user=self.hod,
                 enrollment=self.enrollment,
@@ -638,9 +671,10 @@ class ProjectWorkflowTests(TestCase):
         self.client.force_login(administrator)
         response = self.client.post(reverse("portal:project-settings"), {
             "action": "save-policy", "enabled": "on", "copyleaks_enabled": "on",
-            "external_screening_approved": "on", "allowed_file_types": ["pdf", "docx"],
+            "combined_threshold": "37.50", "external_screening_approved": "on", "allowed_file_types": ["pdf", "docx"],
         })
         self.assertEqual(response.status_code, 302)
+        self.assertEqual(ProjectPolicy.all_objects.get(institution=self.institution).combined_threshold, Decimal("37.50"))
         approval = AIDataEgressApproval.all_objects.get(
             institution=self.institution,
             purpose=AIDataEgressApproval.Purpose.PROJECT_SCREENING,
@@ -652,6 +686,7 @@ class ProjectWorkflowTests(TestCase):
 
         response = self.client.post(reverse("portal:project-settings"), {
             "action": "save-policy", "enabled": "on", "copyleaks_enabled": "on",
+            "combined_threshold": "42.00",
             "allowed_file_types": ["pdf", "docx"],
         })
         self.assertEqual(response.status_code, 302)

@@ -1227,7 +1227,7 @@ def sidebar_links(request):
     else:
         links = [
             {"label": "Dashboard", "url_name": "portal:student-dashboard"},
-            {"label": "Departmental", "url_name": "portal:student-departmental"},
+            {"label": "Departmental Association", "url_name": "portal:student-departmental"},
             {"label": "Course Registration", "url_name": "portal:student-courses"},
             {
                 "label": "Messages",

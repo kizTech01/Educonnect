@@ -38,10 +38,15 @@ from .services import create_alert
 
 
 MAX_PROJECT_SCREENING_THRESHOLD = Decimal("20.00")
+MAX_COMBINED_PROJECT_THRESHOLD = Decimal("100.00")
 
 
 def _bounded_project_threshold(value):
     return min(MAX_PROJECT_SCREENING_THRESHOLD, max(Decimal("0.00"), Decimal(str(value))))
+
+
+def _bounded_combined_project_threshold(value):
+    return min(MAX_COMBINED_PROJECT_THRESHOLD, max(Decimal("0.00"), Decimal(str(value))))
 
 
 def departments_for_hod(user):
@@ -89,12 +94,23 @@ def project_policy_snapshot(policy):
         "ai_screening_enabled": True,
         "plagiarism_threshold": str(_bounded_project_threshold(policy.plagiarism_threshold)),
         "ai_threshold": str(_bounded_project_threshold(policy.ai_threshold)),
-        "combined_threshold": "20.00",
+        "combined_threshold": str(_bounded_combined_project_threshold(policy.combined_threshold)),
         "copyleaks_enabled": bool(policy.copyleaks_enabled),
         "copyleaks_ai_required": True,
         "allowed_file_types": list(policy.allowed_file_types or ["pdf", "docx"]),
         "policy_updated_at": policy.updated_at.isoformat() if policy.updated_at else None,
     }
+
+
+def _run_combined_threshold(run, policy=None):
+    value = (run.policy_snapshot or {}).get("combined_threshold")
+    if value is None:
+        policy = policy or project_policy(run.institution_id)
+        value = policy.combined_threshold if policy else Decimal("20.00")
+    try:
+        return _bounded_combined_project_threshold(value)
+    except (InvalidOperation, TypeError, ValueError):
+        return Decimal("20.00")
 
 
 def project_session(institution_id, policy=None):
@@ -729,11 +745,12 @@ def create_project_screening_rescan(*, user, submission):
 
 
 def evaluate_screening_run(run):
-    """Require both detector results and pass only when their sum is at most 20%."""
+    """Require both detector results and apply the saved combined threshold."""
     policy = project_policy(run.institution_id)
     if not policy:
         policy = ProjectPolicy(institution_id=run.institution_id)
     snapshot = run.policy_snapshot or project_policy_snapshot(policy)
+    combined_threshold = _run_combined_threshold(run, policy)
     copyleaks_enabled = snapshot.get("copyleaks_enabled", True)
     results = {item.provider: item for item in run.provider_results.all()}
     required = [
@@ -792,7 +809,7 @@ def evaluate_screening_run(run):
                     run.combined_percent = sum(
                         (results[provider].score_percent for provider in required), Decimal("0.00")
                     )
-                    if run.combined_percent > Decimal("20.00"):
+                    if run.combined_percent > combined_threshold:
                         run.status = ProjectScreeningRun.Status.FAILED
                         run.decision = "combined_screening_threshold_exceeded"
                     else:
@@ -870,8 +887,8 @@ def defence_eligibility(enrollment):
     run = latest_screening_run(final_submission)
     if not run:
         reasons.append("Combined plagiarism and AI screening has not completed.")
-    elif run.status != ProjectScreeningRun.Status.PASSED or run.combined_percent is None or run.combined_percent > Decimal("20.00"):
-        reasons.append("The latest completed project version must pass both detectors with a combined score of 20% or less.")
+    elif run.status != ProjectScreeningRun.Status.PASSED or run.combined_percent is None or run.combined_percent > _run_combined_threshold(run, policy):
+        reasons.append(f"The latest completed project version must pass both detectors with a combined score of {_run_combined_threshold(run, policy)}% or less.")
     else:
         available_results = {item.provider: item for item in run.provider_results.all()}
         required_providers = [
@@ -905,8 +922,10 @@ def record_project_approval(*, user, enrollment, submission, kind, approved=None
         approved = decision == ProjectApproval.Decision.COMPLETE
         if decision == ProjectApproval.Decision.COMPLETE:
             run = latest_screening_run(submission)
-            if not run or run.status != ProjectScreeningRun.Status.PASSED or run.combined_percent is None or run.combined_percent > Decimal("20.00"):
-                raise ValidationError("Approve and complete is available only after both screening checks pass with a combined score of 20% or less.")
+            policy = project_policy(enrollment.institution_id)
+            threshold = _run_combined_threshold(run, policy) if run else Decimal("20.00")
+            if not run or run.status != ProjectScreeningRun.Status.PASSED or run.combined_percent is None or run.combined_percent > threshold:
+                raise ValidationError(f"Approve and complete is available only after both project test checks pass with a combined score of {threshold}% or less.")
     else:
         if not isinstance(approved, bool):
             raise ValidationError("Choose approve or reject for this coordinator decision.")
@@ -1042,8 +1061,9 @@ def create_project_review(*, user, enrollment, kind, outcome, explanation, submi
         combined_percent = sum(
             (provider_results[provider].score_percent for provider in required_providers), Decimal("0.00")
         ) if required_providers else None
-        if combined_percent is None or combined_percent > Decimal("20.00"):
-            raise ValidationError("A review cannot override the 20% combined screening limit. The student must submit a revised document.")
+        threshold = _run_combined_threshold(screening_run)
+        if combined_percent is None or combined_percent > threshold:
+            raise ValidationError(f"A review cannot override the {threshold}% combined project test limit. The student must submit a revised document.")
     review = ProjectReview.all_objects.create(
         institution_id=user.institution_id,
         enrollment=enrollment,

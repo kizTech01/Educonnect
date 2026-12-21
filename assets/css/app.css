@@ -3666,6 +3666,25 @@ body {
 
 .project-card .metric-card strong {
     overflow-wrap: anywhere;
+    font-size: 0.9rem;
+    line-height: 1.35;
+    font-weight: 600;
+}
+
+.project-test-spinner {
+    display: inline-block;
+    width: 0.85rem;
+    height: 0.85rem;
+    margin-right: 0.45rem;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    vertical-align: -0.08rem;
+    animation: project-test-spin 0.75s linear infinite;
+}
+
+@keyframes project-test-spin {
+    to { transform: rotate(360deg); }
 }
 
 .project-card .notice-card,

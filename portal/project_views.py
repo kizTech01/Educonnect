@@ -1263,6 +1263,7 @@ def project_settings(request):
             policy.copyleaks_ai_required = True
             policy.plagiarism_threshold = Decimal("20.00")
             policy.ai_threshold = Decimal("20.00")
+            policy.combined_threshold = Decimal(request.POST.get("combined_threshold", "20"))
             policy.allowed_file_types = [
                 value for value in request.POST.getlist("allowed_file_types") if value in {"pdf", "docx"}
             ]
@@ -1319,7 +1320,7 @@ def project_settings(request):
                 new_value={
                     "enabled": policy.enabled,
                     "copyleaks_enabled": policy.copyleaks_enabled,
-                    "combined_threshold": "20.00",
+                    "combined_threshold": str(policy.combined_threshold),
                 },
             )
             messages.success(request, "Project screening settings saved.")
