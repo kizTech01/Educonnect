@@ -1,0 +1,30 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}EXAM TIMETABLE | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card">
+    <div class="panel-head"><h2>EXAM TIMETABLE</h2>{% if can_export %}<a class="ghost-btn" href="{{ export_url }}">Export CSV</a>{% endif %}</div>
+    {% if department %}<p class="muted-note">Scope: {{ department.name }}. Only its examination arrangements are shown.</p>{% endif %}
+    <form method="get" class="form-grid exam-filter-grid">
+        <label>Search<input type="search" name="search" value="{{ search }}" placeholder="Course, hall, department, or faculty"></label>
+        <label>Course<input type="search" name="course" value="{{ filters.course }}" placeholder="CSC102"></label>
+        <label>Venue<input type="search" name="venue" value="{{ filters.venue }}" placeholder="MPH"></label>
+        <label>Department<input type="search" name="department" value="{{ filters.department }}"></label>
+        <label>Faculty<input type="search" name="faculty" value="{{ filters.faculty }}"></label>
+        <label>Date<input type="date" name="date" value="{{ selected_date }}"></label>
+        <label>Start time<input type="time" name="time" value="{{ filters.time }}"></label>
+        <label>Group<input type="number" min="1" max="5" name="group" value="{{ filters.group }}"></label>
+        <label>Allocation status<select name="status"><option value="">All statuses</option><option value="draft" {% if filters.status == "draft" %}selected{% endif %}>Draft</option><option value="approved" {% if filters.status == "approved" %}selected{% endif %}>Approved</option><option value="published" {% if filters.status == "published" %}selected{% endif %}>Published</option></select></label>
+        <div><button type="submit" class="primary-btn">Search</button> <a class="ghost-btn" href="{% url 'portal:exam-timetable' %}">Clear</a></div>
+    </form>
+    {% if periods %}<div class="table-wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Session</th><th>Courses</th><th>Allocated</th><th>Status</th><th></th></tr></thead><tbody>
+        {% for period in periods %}<tr>
+            <td>{{ period.exam_date|date:"D, d M Y" }}</td><td>{{ period.starts_at|time:"g:i A" }} – {{ period.ends_at|time:"g:i A" }}</td>
+            <td>{{ period.academic_session.name }}</td><td>{{ period.course_count }}</td><td>{{ period.allocation_count }}</td>
+            <td><span class="status-pill">{{ period.get_status_display }}</span></td><td><a class="ghost-btn small" href="{% url 'portal:exam-period-detail' period.id %}">Open</a></td>
+        </tr>{% endfor %}
+    </tbody></table></div>{% else %}<p class="muted-note">No examination periods match these filters.</p>{% endif %}
+</section>
+<style>.exam-filter-grid{grid-template-columns:repeat(auto-fit,minmax(180px,1fr));align-items:end}.exam-filter-grid label{display:flex;flex-direction:column;gap:.25rem}</style>
+{% endblock %}

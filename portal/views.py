@@ -373,13 +373,16 @@ def internal_lecture_reminders(request):
 
     try:
         summary = dispatch_due_course_reminders()
+        from .examination_services import dispatch_due_exam_reminders
+        examination_summary = dispatch_due_exam_reminders()
     except Exception:
         logger.exception("Lecture reminder cron execution failed.")
         return JsonResponse({"detail": "Reminder processing failed."}, status=500)
+    summary["examinations"] = examination_summary
     delivery_failures = sum(
         int((summary.get(channel) or {}).get("failed") or 0)
         for channel in ("email", "browser_push")
-    )
+    ) + int(examination_summary.get("failed", 0))
     status = "completed_with_failures" if delivery_failures else "completed"
     return JsonResponse({"status": status, **summary})
 
@@ -955,7 +958,7 @@ ROLE_MODULES = {
     # day-to-day workspace. The HOD-specific navigation is assembled with the
     # lecturer menu in ``sidebar_links`` below.
     User.Role.HOD: (("Lecturers", "lecturers"),),
-    User.Role.EXAM_OFFICER: (("Exam Eligibility", "eligibility"), ("Course Registrations", "registrations"), ("Exam Cards", "exam-cards"), ("All Results", "results"), ("Reports", "reports")),
+    User.Role.EXAM_OFFICER: (("EXAM TIMETABLE", "exam-timetable"), ("Exam Eligibility", "eligibility"), ("Course Registrations", "registrations"), ("Exam Cards", "exam-cards"), ("All Results", "results"), ("Reports", "reports")),
     User.Role.SENATE_MEMBER: (("Academic Reports", "reports"), ("Course Catalogue", "courses")),
     User.Role.PARENT_GUARDIAN: (("Linked Students", "linked-students"), ("Academic Progress", "progress"), ("Payments", "payments")),
 }
@@ -1096,6 +1099,11 @@ def sidebar_links(request):
             {"label": "Faculty", "url_name": "portal:admin-faculties"},
             {"label": "Programmes", "url_name": "portal:admin-programmes"},
             {"label": "Academic Sessions", "url_name": "portal:admin-about"},
+            {"label": "Examination Management", "children": [
+                {"label": "Lecture Halls", "url_name": "portal:exam-halls"},
+                {"label": "Seating Rules", "url_name": "portal:exam-seating-rules"},
+                {"label": "Upload Examination Timetable", "url_name": "portal:exam-timetables"},
+            ]},
             {"label": "Courses", "url_name": "portal:admin-courses"},
             {
                 "label": "Paid Courses",
@@ -1134,6 +1142,7 @@ def sidebar_links(request):
             })
         links = [
             {"label": "Dashboard", "url_name": "portal:lecturer-dashboard"},
+            {"label": "EXAM TIMETABLE", "url_name": "portal:exam-timetable"},
             {"label": "Programmes", "url_name": "portal:hod-programmes"},
             {"label": "Project", "children": project_children},
             {
@@ -1151,6 +1160,8 @@ def sidebar_links(request):
                 "badge_label": "unapproved exam card",
             }
             if slug == "exam-cards"
+            else {"label": label, "url_name": "portal:exam-timetable"}
+            if slug == "exam-timetable"
             else
             {"label": label, "url_name": "portal:department-all-results"}
             if slug == "results"
@@ -1209,6 +1220,8 @@ def sidebar_links(request):
             })
         if project_children:
             links.insert(1, {"label": "Project", "children": project_children})
+        if request.user.has_role(User.Role.EXAM_OFFICER, User.Role.HOD):
+            links.insert(1, {"label": "EXAM TIMETABLE", "url_name": "portal:exam-timetable"})
         if request.user.has_role(User.Role.EXAM_OFFICER):
             links.insert(-1, {
                 "label": "Exam Cards",
@@ -1248,6 +1261,7 @@ def sidebar_links(request):
                 "label": "Project",
                 "url_name": "portal:student-project-home",
             })
+        links.insert(1, {"label": "EXAMINATION SEAT", "url_name": "portal:exam-seat-dashboard"})
         links.insert(-1, {"label": "EduConnect AI", "url_name": "portal:ai-assistant"})
     if selected_role in {User.Role.HOD, User.Role.EXAM_OFFICER}:
         links.append({"label": "Profile", "url_name": "portal:profile"})

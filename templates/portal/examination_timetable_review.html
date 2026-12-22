@@ -1,0 +1,28 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Review Examination Timetable | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card">
+    <div class="panel-head"><h2>Review timetable extraction</h2><span class="status-pill">{{ upload.academic_session.name }}</span></div>
+    <p class="muted-note">Review each record’s ISO date, 24 hour start and end time, course code, title and registered venue names. To assign one course to several halls, list each exact hall name in its venues array.</p>
+    {% if upload.ai_extraction_used %}<p class="muted-note">External AI provided the extraction proposal. Administrator review is still required.</p>{% endif %}
+    {% if conflicts %}<div class="notice-box warning"><strong>Items to resolve</strong><ul>{% for conflict in conflicts %}<li>{{ conflict }}</li>{% endfor %}</ul></div>{% endif %}
+    <form method="post">{% csrf_token %}
+        <label for="{{ form.records.id_for_label }}">Extracted records</label>
+        {{ form.records }}
+        {% if form.records.errors %}<p class="form-error">{{ form.records.errors }}</p>{% endif %}
+        <div class="form-actions">
+            <button type="submit" name="action" value="save" class="ghost-btn">Save corrections</button>
+            <button type="submit" name="action" value="approve" class="primary-btn">Approve timetable</button>
+            <button type="submit" name="action" value="reject" class="ghost-btn" formnovalidate>Reject upload</button>
+            <a href="{% url 'portal:exam-timetables' %}" class="ghost-btn">Cancel</a>
+        </div>
+    </form>
+</section>
+<section class="panel-card">
+    <div class="panel-head"><h2>Original upload</h2></div>
+    <p>{{ upload.file.name|cut:"examination/timetables/" }}</p>
+    <a class="ghost-btn small" href="{% url 'portal:exam-timetable-file' upload.id %}">Download original timetable</a>
+</section>
+{% endblock %}

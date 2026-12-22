@@ -1,0 +1,105 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Lecture Halls | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card">
+    <div class="panel-head"><h2>Lecture Halls</h2><span class="status-pill">Institution examination venues</span></div>
+    <p class="muted-note">Configure each hall once. Rows and seating blocks can have different seat counts and positions.</p>
+    <form method="post" class="form-grid">
+        {% csrf_token %}
+        {% if editing_hall %}<input type="hidden" name="hall_id" value="{{ editing_hall.id }}">{% endif %}
+        <input type="hidden" name="action" value="save">
+        <label>Hall name {{ form.name }}</label>
+        <label>Notes {{ form.notes }}</label>
+        <label class="inline-check">{{ form.is_active }} Hall is active</label>
+        <div class="exam-layout-editor">
+            <div class="panel-head"><h3>Seating arrangement</h3><span class="muted-note">Changes are saved with the hall.</span></div>
+            <div class="exam-layout-tools">
+                <button type="button" class="ghost-btn small" data-layout-action="add-row">Add row</button>
+                <button type="button" class="ghost-btn small" data-layout-action="remove-row">Remove last row</button>
+                <button type="button" class="ghost-btn small" data-layout-action="add-block">Add block</button>
+                <button type="button" class="ghost-btn small" data-layout-action="remove-block">Remove last block</button>
+                <button type="button" class="ghost-btn small" data-layout-action="add-seat">Add seat</button>
+                <button type="button" class="ghost-btn small" data-layout-action="remove-seat">Remove last seat</button>
+                <button type="button" class="ghost-btn small" data-layout-action="move-block-left">Move last block left</button>
+                <button type="button" class="ghost-btn small" data-layout-action="move-block-right">Move last block right</button>
+                <button type="button" class="ghost-btn small" data-layout-action="move-seat-left">Move selected seat left</button>
+                <button type="button" class="ghost-btn small" data-layout-action="move-seat-right">Move selected seat right</button>
+                <button type="button" class="ghost-btn small" data-layout-action="toggle-seat">Toggle selected seat</button>
+            </div>
+            <p class="muted-note">Select a seat in the preview to toggle its availability. Use “Move last block” to shift its horizontal position.</p>
+            <div id="hall-layout-preview" class="hall-layout-preview" aria-live="polite"></div>
+            <details><summary>Edit the layout data</summary>{{ form.layout }}<small>{{ form.layout.help_text }}</small></details>
+            {% if form.layout.errors %}<p class="form-error">{{ form.layout.errors }}</p>{% endif %}
+        </div>
+        <button type="submit" class="primary-btn">Save hall and layout</button>
+        {% if editing_hall %}<a class="ghost-btn" href="{% url 'portal:exam-halls' %}">Cancel editing</a>{% endif %}
+    </form>
+</section>
+
+<section class="panel-card">
+    <div class="panel-head"><h2>Registered halls</h2></div>
+    {% if halls %}<div class="table-wrap"><table>
+        <thead><tr><th>Hall</th><th>Total seats</th><th>Available seats</th><th>Unavailable</th><th>Occupied today</th><th>Configuration</th><th>Status</th><th>Actions</th></tr></thead>
+        <tbody>{% for hall in halls %}
+            <tr>
+                <td><strong>{{ hall.name }}</strong>{% if hall.notes %}<br><span class="muted-note">{{ hall.notes|truncatechars:100 }}</span>{% endif %}</td>
+                <td>{{ hall.total_seats }}</td><td>{{ hall.active_seats }}</td><td>{{ hall.inactive_seats }}</td><td>{{ hall.occupied_seats }}</td>
+                <td>{% if hall.active_seats and hall.row_count %}<span class="status-pill success">Configured</span>{% else %}<span class="status-pill warning">Needs seating layout</span>{% endif %}</td>
+                <td>{% if hall.is_active %}<span class="status-pill success">Active</span>{% else %}<span class="status-pill warning">Inactive</span>{% endif %}</td>
+                <td><a class="ghost-btn small" href="?edit={{ hall.id }}">Edit layout</a>
+                    <form method="post" class="inline-form">{% csrf_token %}<input type="hidden" name="hall_id" value="{{ hall.id }}"><input type="hidden" name="action" value="toggle"><button class="ghost-btn small" type="submit">{% if hall.is_active %}Deactivate{% else %}Activate{% endif %}</button></form>
+                </td>
+            </tr>
+        {% endfor %}</tbody>
+    </table></div>{% else %}<p class="muted-note">No examination halls have been registered.</p>{% endif %}
+</section>
+
+<style>
+.exam-layout-editor{grid-column:1/-1;border:1px solid #d9e2dc;border-radius:12px;padding:1rem}.exam-layout-tools{display:flex;flex-wrap:wrap;gap:.45rem;margin:.8rem 0}.hall-layout-preview{display:flex;flex-direction:column;gap:.8rem;overflow-x:auto}.hall-preview-row{display:flex;gap:1rem;align-items:center;padding:.6rem;border-bottom:1px solid #e4e9e6}.hall-preview-row>strong{min-width:5rem}.hall-preview-block{display:flex;gap:.35rem;align-items:center;padding:.45rem;border:1px dashed #9aaa9f;border-radius:8px}.hall-preview-seat{min-width:2.6rem;padding:.45rem .3rem;border:1px solid #28734c;border-radius:6px;background:#e9f4ed;color:#163e28;cursor:pointer}.hall-preview-seat.unavailable{background:#f6eded;border-color:#a66;color:#855}.hall-preview-seat.selected{outline:3px solid #d69b27}.inline-form{display:inline}.form-error{color:#a21d1d}
+</style>
+<script>
+(() => {
+  const input = document.getElementById("{{ form.layout.id_for_label }}");
+  const preview = document.getElementById("hall-layout-preview");
+  if (!input || !preview) return;
+  let selectedSeat = null;
+  const parse = () => { try { const value = JSON.parse(input.value || "[]"); return Array.isArray(value) ? value : []; } catch (_) { return []; } };
+  const save = value => { input.value = JSON.stringify(value, null, 2); render(); };
+  const render = () => {
+    preview.replaceChildren(); const rows = parse();
+    rows.forEach((row, ri) => {
+      const rowBox = document.createElement("div"); rowBox.className = "hall-preview-row";
+      const title = document.createElement("strong"); title.textContent = row.label || `Row ${ri + 1}`; rowBox.append(title);
+      (row.blocks || []).forEach((block, bi) => {
+        const blockBox = document.createElement("div"); blockBox.className = "hall-preview-block"; blockBox.style.marginLeft = `${Math.max(0, Number(block.offset || 0) * 3)}px`;
+        const label = document.createElement("small"); label.textContent = block.name || `Block ${bi + 1}`; blockBox.append(label);
+        (block.seats || []).forEach((seat, si) => {
+          const data = typeof seat === "string" ? {number: seat, active: true} : seat;
+          const button = document.createElement("button"); button.type = "button"; button.className = `hall-preview-seat${data.active === false ? " unavailable" : ""}${selectedSeat && selectedSeat.ri === ri && selectedSeat.bi === bi && selectedSeat.si === si ? " selected" : ""}`; button.textContent = data.number || "?";
+          button.title = data.active === false ? "Unavailable seat (click to activate)" : "Available seat (click to deactivate)";
+          button.addEventListener("click", () => { selectedSeat = {ri, bi, si}; render(); });
+          blockBox.append(button);
+        }); rowBox.append(blockBox);
+      }); preview.append(rowBox);
+    });
+    if (!rows.length) { const note = document.createElement("p"); note.className = "muted-note"; note.textContent = "Add a row and seats to preview the hall."; preview.append(note); }
+  };
+  document.querySelectorAll("[data-layout-action]").forEach(button => button.addEventListener("click", () => {
+    const rows = parse(); let row = rows[rows.length - 1];
+    if (button.dataset.layoutAction === "add-row") rows.push({label:`Row ${rows.length + 1}`, blocks:[{name:"A", offset:0, seats:[]}]});
+    if (button.dataset.layoutAction === "remove-row" && rows.length) rows.pop();
+    if (button.dataset.layoutAction === "add-block") { if (!row) { row={label:"Row 1",blocks:[]}; rows.push(row); } row.blocks.push({name:String.fromCharCode(65 + row.blocks.length),offset:row.blocks.length * 5,seats:[]}); }
+    if (button.dataset.layoutAction === "remove-block" && row && row.blocks.length) row.blocks.pop();
+    if (button.dataset.layoutAction === "add-seat") { if (!row) { row={label:"Row 1",blocks:[{name:"A",offset:0,seats:[]}]}; rows.push(row); } if (!row.blocks.length) row.blocks.push({name:"A",offset:0,seats:[]}); const block=row.blocks[row.blocks.length-1]; let max=0; rows.forEach(r=>(r.blocks||[]).forEach(b=>(b.seats||[]).forEach(s=>{const n=Number(String(typeof s==="string"?s:s.number).match(/\d+/)?.[0]||0);max=Math.max(max,n)}))); block.seats.push({number:String(max+1).padStart(3,"0"),column:block.seats.length+1,active:true}); }
+    if (button.dataset.layoutAction === "remove-seat" && row && row.blocks.length) row.blocks[row.blocks.length-1].seats.pop();
+    if ((button.dataset.layoutAction === "move-block-left" || button.dataset.layoutAction === "move-block-right") && row && row.blocks.length) { const block=row.blocks[row.blocks.length-1]; block.offset=Number(block.offset||0)+(button.dataset.layoutAction === "move-block-right" ? 1 : -1); }
+    if (button.dataset.layoutAction === "toggle-seat" && selectedSeat) { const entry=rows[selectedSeat.ri].blocks[selectedSeat.bi].seats[selectedSeat.si]; if(typeof entry==="string") rows[selectedSeat.ri].blocks[selectedSeat.bi].seats[selectedSeat.si]={number:entry,column:selectedSeat.si+1,active:false}; else entry.active=entry.active===false; }
+    if ((button.dataset.layoutAction === "move-seat-left" || button.dataset.layoutAction === "move-seat-right") && selectedSeat) { const block=rows[selectedSeat.ri].blocks[selectedSeat.bi]; const seats=block.seats; const current=seats[selectedSeat.si]; const currentData=typeof current==="string"?{number:current,column:selectedSeat.si+1,active:true}:current; const delta=button.dataset.layoutAction==="move-seat-right"?1:-1; const targetColumn=Math.max(1,Number(currentData.column||selectedSeat.si+1)+delta); const peerIndex=seats.findIndex((item,index)=>index!==selectedSeat.si&&Number((typeof item==="string"?index+1:item.column)||index+1)===targetColumn); const peer=peerIndex>=0?seats[peerIndex]:null; if(peerIndex>=0){const peerData=typeof peer==="string"?{number:peer,column:peerIndex+1,active:true}:peer; peerData.column=currentData.column||selectedSeat.si+1; seats[peerIndex]=peerData;} currentData.column=targetColumn; seats[selectedSeat.si]=currentData; }
+    save(rows);
+  }));
+  input.addEventListener("input", render); render();
+})();
+</script>
+{% endblock %}

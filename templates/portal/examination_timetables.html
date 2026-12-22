@@ -1,0 +1,38 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Upload Examination Timetable | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card">
+    <div class="panel-head"><h2>Upload examination timetable</h2></div>
+    <p class="muted-note">Upload the official timetable for an academic session. Extraction produces a review draft; nothing becomes an approved schedule until an Institution Admin approves it.</p>
+    <form method="post" enctype="multipart/form-data" class="form-grid">{% csrf_token %}<input type="hidden" name="action" value="upload">
+        {{ form.as_p }}<button type="submit" class="primary-btn">Upload and interpret</button>
+    </form>
+    <p class="muted-note">Supported formats: PDF, JPG, JPEG, PNG, XLSX, DOCX, CSV and TXT. Image extraction requires the institution’s explicit AI approval and the configured provider. Scanned PDFs or unsupported legacy Word/Excel formats can be entered in the review form.</p>
+</section>
+
+<section class="panel-card">
+    <div class="panel-head"><h2>External AI extraction</h2>{% if ai_approved %}<span class="status-pill success">Approved</span>{% elif ai_available %}<span class="status-pill warning">Not approved</span>{% else %}<span class="status-pill">Provider unavailable</span>{% endif %}</div>
+    <p class="muted-note">Text extraction runs locally first. External AI is used only when the service setting is enabled and an Institution Admin grants this tenant a 90 day timetable purpose approval.</p>
+    <form method="post">{% csrf_token %}<input type="hidden" name="action" value="ai-approval">
+        {% if ai_available %}<label class="inline-check"><input type="checkbox" name="external_ai" {% if ai_approved %}checked{% endif %}> Approve external AI timetable extraction for this institution</label><button type="submit" class="ghost-btn">Save AI approval</button>
+        {% else %}<p class="muted-note">Set OPENAI_API_KEY and OPENAI_DOCUMENT_EXTRACTION_ENABLED in the existing AI configuration to enable this option.</p>{% endif %}
+    </form>
+    {% if egress and egress.revoked_at %}<p class="muted-note">Last approval was revoked {{ egress.revoked_at|date:"d M Y H:i" }}.</p>{% elif egress and egress.expires_at %}<p class="muted-note">Approval expires {{ egress.expires_at|date:"d M Y H:i" }}.</p>{% endif %}
+</section>
+
+<section class="panel-card">
+    <div class="panel-head"><h2>Timetable uploads</h2></div>
+    {% if uploads %}<div class="table-wrap"><table><thead><tr><th>Uploaded</th><th>Session</th><th>Uploaded by</th><th>Entries</th><th>Status</th><th>Action</th></tr></thead><tbody>
+        {% for upload in uploads %}<tr><td>{{ upload.created_at|date:"d M Y H:i" }}</td><td>{{ upload.academic_session.name }}</td><td>{{ upload.uploaded_by.full_name }}</td><td>{{ upload.extracted_records|length }}</td><td>{{ upload.get_status_display }}</td><td>{% if upload.status == "review" %}<a class="ghost-btn small" href="{% url 'portal:exam-timetable-review' upload.id %}">Review</a>{% else %}—{% endif %}</td></tr>{% endfor %}
+    </tbody></table></div>{% else %}<p class="muted-note">No timetables uploaded yet.</p>{% endif %}
+</section>
+
+<section class="panel-card">
+    <div class="panel-head"><h2>Approved examination periods</h2><a class="ghost-btn small" href="{% url 'portal:exam-timetable' %}">Open EXAM TIMETABLE</a></div>
+    {% if periods %}<div class="table-wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Session</th><th>Courses</th><th>Status</th><th></th></tr></thead><tbody>
+        {% for period in periods %}<tr><td>{{ period.exam_date|date:"d M Y" }}</td><td>{{ period.starts_at|time:"g:i A" }} – {{ period.ends_at|time:"g:i A" }}</td><td>{{ period.academic_session.name }}</td><td>{{ period.course_count }}</td><td>{{ period.get_status_display }}</td><td><a class="ghost-btn small" href="{% url 'portal:exam-period-detail' period.id %}">Review allocation</a></td></tr>{% endfor %}
+    </tbody></table></div>{% else %}<p class="muted-note">No examination periods have been approved.</p>{% endif %}
+</section>
+{% endblock %}

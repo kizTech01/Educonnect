@@ -1,0 +1,68 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Examination Period | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card">
+    <div class="panel-head"><h2>{{ period.exam_date|date:"l, d F Y" }}</h2><span class="status-pill">{{ period.get_status_display }}</span></div>
+    <p><strong>{{ period.starts_at|time:"g:i A" }} – {{ period.ends_at|time:"g:i A" }}</strong> · {{ period.academic_session.name }}</p>
+    {% if period.grouping_calculation %}
+    <div class="detail-grid">
+        <p><strong>Distinct courses in period:</strong> {{ period.grouping_calculation.course_count }}</p>
+        <p><strong>Course limit per group:</strong> {{ period.grouping_calculation.courses_per_group }}</p>
+        <p><strong>Calculated groups:</strong> {{ period.grouping_calculation.number_of_groups }}</p>
+        <p><strong>Approved halls available:</strong> {{ period.grouping_calculation.available_venue_count }}</p>
+        <p><strong>Courses in each group:</strong>
+            {% for course_count in period.grouping_calculation.group_course_counts %}Group {{ forloop.counter }}: {{ course_count }}{% if not forloop.last %}; {% endif %}{% empty %}Not calculated{% endfor %}
+        </p>
+    </div>
+    {% endif %}
+    {% if can_manage %}
+    <form method="post" class="form-grid">{% csrf_token %}
+        <label>Reason for regeneration or publication note<input type="text" name="reason" maxlength="1000" placeholder="Required to revise published allocations"></label>
+        {% if period.status == "approved" %}<button class="primary-btn" type="submit" name="action" value="generate">Generate allocations</button>{% endif %}
+        {% if period.status != "published" and period.allocations.exists %}<button class="ghost-btn" type="submit" name="action" value="regenerate">Regenerate draft</button>{% endif %}
+        {% if period.status != "published" and period.allocations.exists %}<button class="primary-btn" type="submit" name="action" value="publish">Publish allocations</button>{% endif %}
+        {% if period.status == "published" %}<button class="ghost-btn" type="submit" name="action" value="revise-published">Revise published allocations</button><p class="muted-note">A post-publication revision requires a reason. Changed students receive updated in-app and email reminders, and their previous daily cards are superseded.</p>{% endif %}
+    </form>
+    {% endif %}
+</section>
+
+<section class="panel-card">
+    <div class="panel-head"><h2>Courses and assigned halls</h2></div>
+    {% for examination in examinations %}
+        <article class="exam-course-card">
+            <h3>{{ examination.course.code }} — {{ examination.title }}</h3>
+            <p class="muted-note">{{ examination.course.department.name }} · {{ examination.candidate_count }} allocated candidates</p>
+            {% if examination.hall_assignments.all %}<div class="table-wrap"><table><thead><tr><th>Group</th><th>Hall</th><th>Planned candidates</th></tr></thead><tbody>
+                {% for assignment in examination.hall_assignments.all %}<tr><td>Group {{ assignment.group.number }}</td><td>{{ assignment.hall.name }}</td><td>{{ assignment.planned_candidates }}</td></tr>{% endfor %}
+            </tbody></table></div>{% else %}<p class="muted-note">No allocation has been generated for this course.</p>{% endif %}
+        </article>
+    {% empty %}<p class="muted-note">No courses are available in this period.</p>{% endfor %}
+</section>
+
+{% if hall_layouts %}<section class="panel-card">
+    <div class="panel-head"><h2>Hall seating arrangements</h2><span class="muted-note">Occupied seats for other courses are shown without student details.</span></div>
+    {% for layout in hall_layouts %}
+        <article class="exam-course-card">
+            <h3>{{ layout.assignment.examination.course.code }} · Group {{ layout.assignment.group.number }} · {{ layout.assignment.hall.name }}</h3>
+            {% for row in layout.rows %}<div class="exam-seatmap-row"><strong>{{ row.label }}</strong>
+                {% for block in row.blocks %}<div class="exam-seatmap-block" style="margin-left:{{ block.offset|add:0 }}px"><small>{{ block.name }}</small>
+                    {% for seat in block.seats %}<span class="exam-seatmap-seat {% if not seat.active %}unavailable{% elif seat.occupied %}occupied{% else %}available{% endif %}">{{ seat.number }}{% if seat.student_label %}<small>{{ seat.student_label }}</small>{% endif %}</span>{% endfor %}
+                </div>{% endfor %}
+            </div>{% empty %}<p class="muted-note">No seat layout has been registered for this hall.</p>{% endfor %}
+        </article>
+    {% endfor %}
+    <p class="muted-note">Green seats are available; gold seats are occupied; grey seats are unavailable.</p>
+</section>{% endif %}
+
+{% if allocations %}<section class="panel-card">
+    <div class="panel-head"><h2>Student allocations</h2></div>
+    <div class="table-wrap"><table><thead><tr><th>Student</th><th>Course</th><th>Group</th><th>Venue</th><th>Seat</th><th>Status</th></tr></thead><tbody>
+        {% for allocation in allocations %}<tr><td>{{ allocation.student.full_name }} <span class="muted-note">{{ allocation.student.id_number|default:allocation.student.username }}</span></td><td>{{ allocation.examination.course.code }}</td><td>{{ allocation.hall_assignment.group.number }}</td><td>{{ allocation.hall_assignment.hall.name }}</td><td>{% if allocation.seat %}{{ allocation.seat.seat_number }}{% else %}No physical seat allocation{% endif %}</td><td>{% if allocation.is_published %}Published{% else %}Draft{% endif %}</td></tr>{% endfor %}
+    </tbody></table></div>
+</section>{% endif %}
+
+{% if audits %}<section class="panel-card"><div class="panel-head"><h2>Allocation history</h2></div><ul>{% for event in audits %}<li>{{ event.created_at|date:"d M Y H:i" }} — {{ event.get_action_display|default:event.action }}{% if event.actor %} by {{ event.actor.full_name }}{% endif %}{% if event.reason %}: {{ event.reason }}{% endif %}</li>{% endfor %}</ul></section>{% endif %}
+<style>.exam-course-card{padding:1rem 0;border-bottom:1px solid #e2e8e3}.exam-course-card:last-child{border-bottom:0}.exam-seatmap-row{display:flex;align-items:flex-start;gap:.7rem;overflow-x:auto;padding:.55rem 0;border-top:1px solid #edf0ed}.exam-seatmap-row>strong{min-width:4.5rem}.exam-seatmap-block{display:flex;align-items:center;gap:.25rem;padding:.35rem;border:1px dashed #a7b6aa;border-radius:8px}.exam-seatmap-block>small{margin-right:.2rem}.exam-seatmap-seat{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;min-width:2.8rem;min-height:2.1rem;padding:.25rem;border-radius:6px;font-size:.78rem}.exam-seatmap-seat small{font-size:.6rem;max-width:5rem;overflow:hidden;text-overflow:ellipsis}.exam-seatmap-seat.available{background:#e7f3ea;color:#17442a}.exam-seatmap-seat.occupied{background:#fff0c8;color:#6b4a00}.exam-seatmap-seat.unavailable{background:#eceeed;color:#6d7470}</style>
+{% endblock %}

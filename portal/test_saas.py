@@ -1097,14 +1097,14 @@ class ScreeningIntegrationTests(TestCase):
             reverse("portal:institution-admin-change-password"),
             {
                 "old_password": "initial-password",
-                "new_password1": "new-institution-admin-password-123",
-                "new_password2": "new-institution-admin-password-123",
+                "new_password1": "StrongEduConnectChoice2026",
+                "new_password2": "StrongEduConnectChoice2026",
             },
         )
 
         self.assertRedirects(response, reverse("portal:profile"))
         self.institution_admin.refresh_from_db()
-        self.assertTrue(self.institution_admin.check_password("new-institution-admin-password-123"))
+        self.assertTrue(self.institution_admin.check_password("StrongEduConnectChoice2026"))
 
     def test_super_admin_dashboard_uses_the_shared_fixed_sidebar_layout(self):
         self.client.force_login(self.super_admin)

@@ -755,6 +755,7 @@ class AIDataEgressApproval(TimeStampedModel):
     class Purpose(models.TextChoices):
         COURSE_CATALOGUE = "course_catalogue", "Course catalogue extraction"
         PROGRAMME_CATALOGUE = "programme_catalogue", "Programme catalogue extraction"
+        EXAM_TIMETABLE = "exam_timetable", "Examination timetable extraction"
         BRANDING_LOGO_PROCESSING = "branding_logo_processing", "Logo processing"
         BRANDING_LOGO_LOOKUP = "branding_logo_lookup", "Public logo lookup"
         PROJECT_SCREENING = "project_screening", "Final-year project screening"
@@ -2617,6 +2618,7 @@ class UserAlert(TimeStampedModel):
     class AlertType(models.TextChoices):
         MESSAGE = "message", "Message"
         CLASS_REMINDER = "class_reminder", "Class Reminder"
+        EXAMINATION = "examination", "Examination reminder"
         PROJECT = "project", "Final-year project"
 
     recipient = models.ForeignKey(User, on_delete=models.CASCADE, related_name="alerts")
@@ -3402,3 +3404,355 @@ def reset_project_workflow_for_academic_rollover(institution_id):
         new_value={"reset": True},
     )
     return counts
+
+
+class ExaminationHall(TimeStampedModel):
+    """A reusable, institution-owned examination venue."""
+
+    name = models.CharField(max_length=120)
+    is_active = models.BooleanField(default=True)
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(fields=["institution", "name"], name="unique_institution_exam_hall_name"),
+        ]
+
+    @property
+    def capacity(self):
+        return self.seats.filter(is_active=True).count()
+
+    def __str__(self):
+        return self.name
+
+
+class ExaminationHallRow(TimeStampedModel):
+    hall = models.ForeignKey(ExaminationHall, on_delete=models.CASCADE, related_name="rows")
+    row_number = models.PositiveSmallIntegerField()
+    label = models.CharField(max_length=40, blank=True)
+    display_order = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        ordering = ["display_order", "row_number"]
+        constraints = [
+            models.UniqueConstraint(fields=["hall", "row_number"], name="unique_exam_hall_row_number"),
+        ]
+
+    def __str__(self):
+        return self.label or f"Row {self.row_number}"
+
+    def clean(self):
+        if self.hall_id and self.institution_id and self.hall.institution_id != self.institution_id:
+            raise ValidationError({"hall": "The row hall must belong to the same institution."})
+
+
+class ExaminationSeatingBlock(TimeStampedModel):
+    row = models.ForeignKey(ExaminationHallRow, on_delete=models.CASCADE, related_name="blocks")
+    name = models.CharField(max_length=60, default="A")
+    display_order = models.PositiveSmallIntegerField(default=0)
+    horizontal_offset = models.SmallIntegerField(default=0)
+
+    class Meta:
+        ordering = ["display_order", "name"]
+        constraints = [
+            models.UniqueConstraint(fields=["row", "name"], name="unique_exam_row_block_name"),
+        ]
+
+    def __str__(self):
+        return f"{self.row} / {self.name}"
+
+    def clean(self):
+        if self.row_id and self.institution_id and self.row.institution_id != self.institution_id:
+            raise ValidationError({"row": "The seating row must belong to the same institution."})
+
+
+class ExaminationSeat(TimeStampedModel):
+    hall = models.ForeignKey(ExaminationHall, on_delete=models.CASCADE, related_name="seats")
+    block = models.ForeignKey(ExaminationSeatingBlock, on_delete=models.CASCADE, related_name="seats")
+    seat_number = models.CharField(max_length=20)
+    column_number = models.PositiveSmallIntegerField(default=1)
+    display_order = models.PositiveSmallIntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["block__row__display_order", "block__display_order", "display_order", "seat_number"]
+        constraints = [
+            models.UniqueConstraint(fields=["hall", "seat_number"], name="unique_exam_seat_number_per_hall"),
+            models.UniqueConstraint(fields=["block", "column_number"], name="unique_exam_seat_position_in_block"),
+        ]
+        indexes = [models.Index(fields=["institution", "hall", "is_active"]) ]
+
+    def clean(self):
+        if self.block_id and self.hall_id and self.block.row.hall_id != self.hall_id:
+            raise ValidationError({"block": "The seat block must belong to the selected hall."})
+        if self.block_id and self.institution_id and self.block.institution_id != self.institution_id:
+            raise ValidationError({"block": "The seat block must belong to the same institution."})
+
+    def __str__(self):
+        return f"{self.hall.name} {self.seat_number}"
+
+
+class ExaminationSeatingRules(TimeStampedModel):
+    """Institution defaults, optionally narrowed to a hall and session."""
+
+    class SeparationScope(models.TextChoices):
+        COURSE = "course", "Same course"
+        DEPARTMENT = "department", "Same department"
+        SESSION = "session", "All candidates in the session"
+
+    hall = models.ForeignKey(ExaminationHall, null=True, blank=True, on_delete=models.CASCADE, related_name="seating_rules")
+    academic_session = models.ForeignKey(AcademicSession, null=True, blank=True, on_delete=models.CASCADE, related_name="exam_seating_rules")
+    minimum_seat_number_interval = models.PositiveSmallIntegerField(default=3)
+    minimum_row_interval = models.PositiveSmallIntegerField(default=2)
+    prevent_adjacent_seats = models.BooleanField(default=True)
+    separation_scope = models.CharField(max_length=20, choices=SeparationScope.choices, default=SeparationScope.COURSE)
+
+    class Meta:
+        ordering = ["hall__name", "academic_session__name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["institution", "hall", "academic_session"],
+                condition=models.Q(hall__isnull=False, academic_session__isnull=False),
+                name="unique_exam_rules_hall_session",
+            ),
+            models.UniqueConstraint(
+                fields=["institution", "hall"],
+                condition=models.Q(hall__isnull=False, academic_session__isnull=True),
+                name="unique_exam_rules_hall_default",
+            ),
+            models.UniqueConstraint(
+                fields=["institution", "academic_session"],
+                condition=models.Q(hall__isnull=True, academic_session__isnull=False),
+                name="unique_exam_rules_session_default",
+            ),
+            models.UniqueConstraint(
+                fields=["institution"],
+                condition=models.Q(hall__isnull=True, academic_session__isnull=True),
+                name="unique_exam_rules_global_default",
+            ),
+        ]
+
+    def clean(self):
+        for related in (self.hall, self.academic_session):
+            if related and self.institution_id and related.institution_id != self.institution_id:
+                raise ValidationError("Seating rule scopes must belong to this institution.")
+
+
+class ExaminationConfiguration(TimeStampedModel):
+    """Institution-level grouping defaults for examination periods."""
+
+    courses_per_group = models.PositiveIntegerField(
+        default=6,
+        validators=[MinValueValidator(1)],
+        help_text="Maximum number of distinct courses assigned to one group in each examination period.",
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["institution"], name="unique_institution_exam_configuration"),
+        ]
+
+class ExaminationTimetableUpload(TimeStampedModel):
+    class Status(models.TextChoices):
+        REVIEW = "review", "Needs review"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+
+    file = models.FileField(upload_to="examination/timetables/%Y/%m/")
+    academic_session = models.ForeignKey(AcademicSession, on_delete=models.PROTECT, related_name="exam_timetable_uploads")
+    uploaded_by = models.ForeignKey(User, on_delete=models.PROTECT, related_name="exam_timetable_uploads")
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.REVIEW)
+    extracted_records = models.JSONField(default=list, blank=True)
+    conflicts = models.JSONField(default=list, blank=True)
+    approved_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.PROTECT, related_name="approved_exam_timetables")
+    approved_at = models.DateTimeField(null=True, blank=True)
+    ai_extraction_used = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        indexes = [models.Index(fields=["institution", "status", "created_at"]) ]
+
+    def clean(self):
+        if self.academic_session_id and self.institution_id and self.academic_session.institution_id != self.institution_id:
+            raise ValidationError({"academic_session": "The academic session must belong to this institution."})
+        if self.uploaded_by_id and self.institution_id and self.uploaded_by.institution_id != self.institution_id:
+            raise ValidationError({"uploaded_by": "The uploader must belong to this institution."})
+
+
+class ExaminationPeriod(TimeStampedModel):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        APPROVED = "approved", "Approved"
+        PUBLISHED = "published", "Published"
+
+    academic_session = models.ForeignKey(AcademicSession, on_delete=models.PROTECT, related_name="examination_periods")
+    timetable_upload = models.ForeignKey(ExaminationTimetableUpload, null=True, blank=True, on_delete=models.SET_NULL, related_name="periods")
+    exam_date = models.DateField()
+    starts_at = models.TimeField()
+    ends_at = models.TimeField()
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
+    grouping_calculation = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["exam_date", "starts_at", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["institution", "academic_session", "exam_date", "starts_at", "ends_at"], name="unique_exam_period_per_session"),
+        ]
+        indexes = [models.Index(fields=["institution", "exam_date", "status"]) ]
+
+    def clean(self):
+        if self.ends_at <= self.starts_at:
+            raise ValidationError({"ends_at": "The examination end time must be later than its start time."})
+        if self.academic_session_id and self.institution_id and self.academic_session.institution_id != self.institution_id:
+            raise ValidationError({"academic_session": "The academic session must belong to this institution."})
+
+
+class ScheduledExamination(TimeStampedModel):
+    period = models.ForeignKey(ExaminationPeriod, on_delete=models.CASCADE, related_name="examinations")
+    course = models.ForeignKey(Course, on_delete=models.PROTECT, related_name="scheduled_examinations")
+    venue_names = models.JSONField(default=list, blank=True)
+    course_title = models.CharField(max_length=200, blank=True)
+
+    class Meta:
+        ordering = ["course__code", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["period", "course"], name="unique_course_exam_period"),
+        ]
+        indexes = [models.Index(fields=["institution", "course"]) ]
+
+    def clean(self):
+        if self.period_id and self.course_id and self.period.institution_id != self.course.institution_id:
+            raise ValidationError("A scheduled course and its period must belong to the same institution.")
+
+    @property
+    def title(self):
+        return self.course_title or self.course.title
+
+
+class ExaminationGroup(TimeStampedModel):
+    period = models.ForeignKey(ExaminationPeriod, on_delete=models.CASCADE, related_name="groups")
+    number = models.PositiveIntegerField()
+
+    class Meta:
+        ordering = ["number"]
+        constraints = [
+            models.UniqueConstraint(fields=["period", "number"], name="unique_exam_group_number_per_period"),
+        ]
+
+    def clean(self):
+        if self.period_id and self.institution_id and self.period.institution_id != self.institution_id:
+            raise ValidationError({"period": "The examination group must belong to this institution."})
+
+
+class ExaminationHallAssignment(TimeStampedModel):
+    examination = models.ForeignKey(ScheduledExamination, on_delete=models.CASCADE, related_name="hall_assignments")
+    group = models.ForeignKey(ExaminationGroup, on_delete=models.CASCADE, related_name="hall_assignments")
+    hall = models.ForeignKey(ExaminationHall, on_delete=models.PROTECT, related_name="exam_assignments")
+    planned_candidates = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["group__number", "hall__name"]
+        constraints = [
+            models.UniqueConstraint(fields=["examination", "group", "hall"], name="unique_exam_group_hall_assignment"),
+        ]
+
+    def clean(self):
+        if self.examination_id and self.group_id and self.examination.period_id != self.group.period_id:
+            raise ValidationError("A hall assignment group must belong to the examination period.")
+        if self.examination_id and self.hall_id and self.examination.institution_id != self.hall.institution_id:
+            raise ValidationError("An examination hall must belong to the same institution.")
+
+
+class StudentExamAllocation(TimeStampedModel):
+    examination = models.ForeignKey(ScheduledExamination, on_delete=models.CASCADE, related_name="allocations")
+    period = models.ForeignKey(ExaminationPeriod, on_delete=models.CASCADE, related_name="allocations")
+    student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="exam_allocations")
+    hall_assignment = models.ForeignKey(ExaminationHallAssignment, on_delete=models.PROTECT, related_name="allocations")
+    seat = models.ForeignKey(ExaminationSeat, null=True, blank=True, on_delete=models.PROTECT, related_name="allocations")
+    position_snapshot = models.JSONField(default=dict, blank=True)
+    is_published = models.BooleanField(default=False)
+    published_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["student__id_number", "student__username"]
+        constraints = [
+            models.UniqueConstraint(fields=["examination", "student"], name="unique_student_exam_allocation"),
+            models.UniqueConstraint(fields=["period", "seat"], condition=models.Q(seat__isnull=False), name="unique_exam_period_seat_occupancy"),
+        ]
+        indexes = [models.Index(fields=["institution", "student", "period"]), models.Index(fields=["institution", "period", "is_published"]) ]
+
+    def clean(self):
+        if self.examination_id and self.period_id and self.examination.period_id != self.period_id:
+            raise ValidationError("The allocation period must match its examination.")
+        if self.examination_id and self.student_id and self.examination.institution_id != self.student.institution_id:
+            raise ValidationError("The student must belong to the examination institution.")
+        if self.seat_id and self.hall_assignment_id and self.seat.hall_id != self.hall_assignment.hall_id:
+            raise ValidationError("The seat must belong to the assigned examination hall.")
+        if self.seat_id and not self.seat.is_active:
+            raise ValidationError({"seat": "Inactive seats cannot be allocated."})
+        if self.hall_assignment_id and self.examination_id and self.hall_assignment.examination_id != self.examination_id:
+            raise ValidationError("The hall assignment must belong to this examination.")
+        if self.hall_assignment_id and self.period_id and self.hall_assignment.group.period_id != self.period_id:
+            raise ValidationError("The hall assignment must belong to this examination period.")
+
+
+class DailyExamCard(TimeStampedModel):
+    student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="daily_exam_cards")
+    academic_session = models.ForeignKey(AcademicSession, on_delete=models.PROTECT, related_name="daily_exam_cards")
+    exam_date = models.DateField()
+    version = models.PositiveSmallIntegerField(default=1)
+    is_superseded = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["-exam_date", "-version"]
+        constraints = [
+            models.UniqueConstraint(fields=["student", "academic_session", "exam_date", "version"], name="unique_student_daily_exam_card_version"),
+            models.UniqueConstraint(
+                fields=["student", "exam_date"],
+                condition=models.Q(is_superseded=False),
+                name="unique_active_daily_exam_card_per_student_day",
+            ),
+        ]
+
+
+class ExamReminderDispatch(TimeStampedModel):
+    class Channel(models.TextChoices):
+        IN_APP = "in_app", "In-app"
+        EMAIL = "email", "Email"
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        CLAIMED = "claimed", "Claimed for delivery"
+        SENT = "sent", "Sent"
+        FAILED = "failed", "Failed"
+
+    allocation = models.ForeignKey(StudentExamAllocation, on_delete=models.CASCADE, related_name="reminder_dispatches")
+    channel = models.CharField(max_length=16, choices=Channel.choices)
+    scheduled_for = models.DateTimeField()
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    claimed_at = models.DateTimeField(null=True, blank=True)
+    attempt_count = models.PositiveSmallIntegerField(default=0)
+    delivered_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.CharField(max_length=120, blank=True)
+
+    class Meta:
+        ordering = ["scheduled_for", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["allocation", "channel"], name="unique_exam_reminder_channel"),
+        ]
+        indexes = [models.Index(fields=["institution", "status", "scheduled_for"]) ]
+
+
+class ExamAllocationAudit(TimeStampedModel):
+    period = models.ForeignKey(ExaminationPeriod, null=True, blank=True, on_delete=models.SET_NULL, related_name="audit_events")
+    examination = models.ForeignKey(ScheduledExamination, null=True, blank=True, on_delete=models.SET_NULL, related_name="audit_events")
+    actor = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="exam_allocation_audit_events")
+    action = models.CharField(max_length=40)
+    reason = models.TextField(blank=True)
+    old_value = models.JSONField(default=dict, blank=True)
+    new_value = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        indexes = [models.Index(fields=["institution", "period", "action"]) ]

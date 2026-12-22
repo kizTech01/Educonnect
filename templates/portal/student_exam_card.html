@@ -1,0 +1,29 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Daily Examination Card | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card daily-exam-card-preview">
+    <div class="panel-head"><h2>{{ institution.name }}</h2><span class="status-pill success">Official daily examination card</span></div>
+    <h3>EDUCONNECT DAILY EXAMINATION CARD</h3>
+    <p><strong>Examination date:</strong> {{ exam_date|date:"l, d F Y" }}</p>
+    <div class="detail-grid">
+        <p><strong>Student:</strong> {{ request.user.full_name }}</p>
+        <p><strong>Matriculation number:</strong> {{ request.user.id_number|default:request.user.username }}</p>
+        <p><strong>Faculty:</strong> {{ request.user.department.faculty.name|default:"—" }}</p>
+        <p><strong>Department:</strong> {{ request.user.department.name|default:"—" }}</p>
+        <p><strong>Programme:</strong> {{ request.user.programme.name|default:"—" }}</p>
+    </div>
+    <div class="table-wrap"><table><thead><tr><th>Time</th><th>Course</th><th>Venue</th><th>Group</th><th>Seat number</th></tr></thead><tbody>
+        {% for allocation in allocations %}<tr>
+            <td>{{ allocation.period.starts_at|time:"g:i A" }} – {{ allocation.period.ends_at|time:"g:i A" }}</td>
+            <td><strong>{{ allocation.examination.course.code }}</strong><br>{{ allocation.examination.title }}</td>
+            <td>{{ allocation.hall_assignment.hall.name }}</td><td>{{ allocation.hall_assignment.group.number }}</td>
+            <td>{% if allocation.seat %}<strong class="exam-seat-number">{{ allocation.seat.seat_number }}</strong>{% else %}<strong>NO PHYSICAL SEAT ALLOCATION</strong>{% endif %}</td>
+        </tr>{% endfor %}
+    </tbody></table></div>
+    <p class="muted-note">Keep this card available on examination day. It shows only your own examination arrangements.</p>
+    <a class="primary-btn" href="{% url 'portal:download-daily-exam-card' card.id %}">Download / print PDF</a>
+</section>
+<style>.daily-exam-card-preview{max-width:950px;margin:auto}.daily-exam-card-preview h3{text-align:center;color:#215f3c}.exam-seat-number{font-size:1.25rem;color:#175632}</style>
+{% endblock %}

@@ -1955,12 +1955,11 @@ class DashboardAndCourseFlowTests(TestCase):
         self.client.force_login(self.student)
 
         response = self.client.get(reverse("portal:student-dashboard"))
-        self.assertNotContains(response, "Project")
+        self.assertNotContains(response, 'id="project-access"', html=False)
 
         self.student.level = "500"
         self.student.save(update_fields=["level"])
         response = self.client.get(reverse("portal:student-dashboard"))
-        self.assertContains(response, "Project")
         self.assertContains(response, 'id="project-access"', html=False)
 
         programme = Programme.objects.create(
@@ -1973,12 +1972,12 @@ class DashboardAndCourseFlowTests(TestCase):
         self.student.level = "400"
         self.student.save(update_fields=["programme", "level"])
         response = self.client.get(reverse("portal:student-dashboard"))
-        self.assertContains(response, "Project")
+        self.assertContains(response, 'id="project-access"', html=False)
 
         self.student.level = "500"
         self.student.save(update_fields=["level"])
         response = self.client.get(reverse("portal:student-dashboard"))
-        self.assertNotContains(response, "Project")
+        self.assertNotContains(response, 'id="project-access"', html=False)
 
     def test_admin_can_create_department_with_its_duration(self):
         self.client.force_login(self.admin)
@@ -2909,7 +2908,7 @@ class DashboardAndCourseFlowTests(TestCase):
         self.assertEqual(response["Location"], "https://checkout.paystack.com/mock-course")
         self.assertEqual(response["Content-Type"], "text/html; charset=utf-8")
         initialize_paystack_transaction.assert_called_once()
-        self.assertEqual(initialize_paystack_transaction.call_args.kwargs["secret_key"], "sk_test_course")
+        self.assertEqual(initialize_paystack_transaction.call_args.kwargs["secret_key"], "sk_test_department")
         self.assertEqual(
             initialize_paystack_transaction.call_args.kwargs["metadata"]["student_id"],
             self.student.id_number,

@@ -3,6 +3,7 @@ from django.urls import path
 
 from . import views
 from . import project_views
+from . import examination_views as exam_views
 
 app_name = "portal"
 
@@ -70,6 +71,17 @@ urlpatterns = [
     path("password-reset/confirm/<uidb64>/<token>/", views.password_reset_legacy_confirm, name="password-reset-confirm"),
     path("password-reset/complete/", views.password_reset_complete, name="password-reset-complete"),
     path("student/", views.student_dashboard, name="student-dashboard"),
+    path("examinations/halls/", exam_views.examination_halls, name="exam-halls"),
+    path("examinations/seating-rules/", exam_views.examination_seating_rules, name="exam-seating-rules"),
+    path("examinations/timetables/", exam_views.examination_timetables, name="exam-timetables"),
+    path("examinations/timetables/<int:upload_id>/review/", exam_views.examination_timetable_review, name="exam-timetable-review"),
+    path("examinations/timetables/<int:upload_id>/file/", exam_views.download_timetable_file, name="exam-timetable-file"),
+    path("examinations/timetable/", exam_views.examination_timetable, name="exam-timetable"),
+    path("examinations/periods/<int:period_id>/", exam_views.examination_period_detail, name="exam-period-detail"),
+    path("examinations/student/", exam_views.student_exam_seat_dashboard, name="exam-seat-dashboard"),
+    path("examinations/student/card/<str:exam_date>/", exam_views.student_daily_exam_card, name="student-daily-exam-card"),
+    path("examinations/student/card/<int:card_id>/pdf/", exam_views.download_daily_exam_card, name="download-daily-exam-card"),
+    path("examinations/verify/<str:token>/", exam_views.verify_daily_exam_card, name="verify-daily-exam-card"),
     path("project/student/", project_views.student_project_home, name="student-project-home"),
     path("project/student/submissions/<int:submission_id>/test-status/", project_views.student_project_test_status, name="project-test-status"),
     path("project/documents/", project_views.project_documents, name="project-documents"),

@@ -1,0 +1,28 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Examination Seating Rules | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card">
+    <div class="panel-head"><h2>Automatic grouping defaults</h2></div>
+    <p class="muted-note">Groups are calculated independently for each date and time period as the ceiling of distinct courses divided by courses per group. Hall count does not affect the group count. Courses are spread as evenly as possible, then student seats are placed across approved halls using their physical capacity and seating rules.</p>
+    <form method="post" class="form-grid">{% csrf_token %}<input type="hidden" name="action" value="configuration">
+        {{ configuration_form.as_p }}<button type="submit" class="primary-btn">Save grouping rules</button>
+    </form>
+</section>
+
+<section class="panel-card">
+    <div class="panel-head"><h2>Separation rule</h2></div>
+    <p class="muted-note">Leave hall and session blank to set the institution default. A matching hall and session rule takes priority when an allocation is generated.</p>
+    <form method="post" class="form-grid">{% csrf_token %}<input type="hidden" name="action" value="rule">
+        {{ rule_form.as_p }}<button type="submit" class="primary-btn">Save seating rule</button>
+    </form>
+</section>
+
+<section class="panel-card">
+    <div class="panel-head"><h2>Saved rules</h2></div>
+    {% if rules %}<div class="table-wrap"><table><thead><tr><th>Hall</th><th>Academic session</th><th>Seat number interval</th><th>Row interval</th><th>Adjacent seats</th><th>Apply between</th></tr></thead><tbody>
+        {% for rule in rules %}<tr><td>{{ rule.hall.name|default:"All halls" }}</td><td>{{ rule.academic_session.name|default:"All sessions" }}</td><td>{{ rule.minimum_seat_number_interval }}</td><td>{{ rule.minimum_row_interval }}</td><td>{{ rule.prevent_adjacent_seats|yesno:"Prevent,Allow" }}</td><td>{{ rule.get_separation_scope_display }}</td></tr>{% endfor %}
+    </tbody></table></div>{% else %}<p class="muted-note">No separation rules have been saved. The allocation service uses the defaults shown in the form.</p>{% endif %}
+</section>
+{% endblock %}

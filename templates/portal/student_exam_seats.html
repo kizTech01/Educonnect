@@ -1,0 +1,20 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Examination Seat | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card">
+    <div class="panel-head"><h2>EXAMINATION SEAT</h2></div>
+    <p class="muted-note">Only your own published examination arrangements are shown here. Your daily card contains every examination assigned to you on the selected date.</p>
+    {% if allocations %}<div class="table-wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Course</th><th>Venue</th><th>Group</th><th>Seat</th><th>Status</th><th>Daily card</th></tr></thead><tbody>
+        {% for allocation in allocations %}<tr>
+            <td>{{ allocation.period.exam_date|date:"D, d M Y" }}</td><td>{{ allocation.period.starts_at|time:"g:i A" }} – {{ allocation.period.ends_at|time:"g:i A" }}</td>
+            <td><strong>{{ allocation.examination.course.code }}</strong><br>{{ allocation.examination.title }}</td>
+            <td>{{ allocation.hall_assignment.hall.name }}</td><td>{{ allocation.hall_assignment.group.number }}</td>
+            <td>{% if allocation.seat %}<strong class="exam-seat-number">{{ allocation.seat.seat_number }}</strong>{% else %}<strong>No physical seat allocation</strong>{% endif %}</td><td>Published</td>
+            <td><a class="ghost-btn small" href="{% url 'portal:student-daily-exam-card' allocation.period.exam_date|date:'Y-m-d' %}">View daily card</a></td>
+        </tr>{% endfor %}
+    </tbody></table></div>{% else %}<p class="muted-note">You do not have published examination seat allocations yet.</p>{% endif %}
+</section>
+<style>.exam-seat-number{display:inline-block;padding:.35rem .6rem;border-radius:7px;background:#e8f4ec;color:#175632;font-size:1.1rem}</style>
+{% endblock %}

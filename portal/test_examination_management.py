@@ -1,0 +1,541 @@
+import json
+from datetime import timedelta
+from unittest.mock import patch
+
+from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core import signing
+from django.test import TestCase, override_settings
+from django.urls import reverse
+from django.utils import timezone
+
+from .examination_forms import ExaminationConfigurationForm, ExaminationHallForm
+from .examination_services import (
+    calculate_group_count,
+    distribute_course_counts,
+    approve_timetable_upload,
+    card_for_student_day,
+    dispatch_due_exam_reminders,
+    generate_period_allocations,
+    interpret_timetable_upload,
+    publish_period_allocations,
+    save_hall_layout,
+)
+from .models import (
+    AcademicSession,
+    Course,
+    Department,
+    ExaminationConfiguration,
+    ExaminationHall,
+    ExaminationPeriod,
+    ExaminationSeatingRules,
+    ExaminationSeat,
+    ExaminationTimetableUpload,
+    Faculty,
+    StudentCourseRegistration,
+    User,
+    UserAlert,
+)
+
+
+class ExaminationManagementTests(TestCase):
+    def setUp(self):
+        self.institution = self._institution()
+        self.faculty = Faculty.objects.create(
+            institution=self.institution, name="Science", code="SCI",
+        )
+        self.department = Department.objects.create(
+            institution=self.institution, faculty=self.faculty,
+            name="Computer Science", code="CSC",
+        )
+        self.session = AcademicSession.objects.create(
+            institution=self.institution, name="2026/2027", is_current=True,
+        )
+        self.officer = User.objects.create_user(
+            username="exam-officer", password="test-password-123", role=User.Role.EXAM_OFFICER,
+            institution=self.institution, department=self.department,
+        )
+        self.admin = User.objects.create_user(
+            username="admin", password="test-password-123", role=User.Role.ADMIN,
+            institution=self.institution,
+        )
+
+    @staticmethod
+    def _institution():
+        from .models import Institution
+
+        return Institution.objects.create(
+            name="Examination University", institution_code="EXAM-U", email="exams@example.test",
+            subdomain="exam-u", status=Institution.Status.ACTIVE,
+        )
+
+    def make_course(self, code="CSC101", title="Introduction to Computing"):
+        return Course.objects.create(
+            institution=self.institution, department=self.department, code=code,
+            title=title, level="100", semester=Course.Semester.FIRST, is_free=True,
+        )
+
+    def make_student(self, username, course, matric):
+        student = User.objects.create_user(
+            username=username, password="test-password-123", role=User.Role.STUDENT,
+            institution=self.institution, department=self.department, id_number=matric,
+            email=f"{username}@example.test",
+        )
+        StudentCourseRegistration.objects.create(
+            institution=self.institution, student=student, course=course, session=self.session,
+            is_active=True,
+        )
+        return student
+
+    def make_hall(self, name="Hall A", rows=4, seat_numbers=None):
+        hall = ExaminationHall.objects.create(institution=self.institution, name=name)
+        seat_numbers = seat_numbers or [f"{index * 3 + 1:03d}" for index in range(rows)]
+        layout = [
+            {"label": f"Row {index}", "blocks": [{"name": "A", "offset": 0, "seats": [number]}]}
+            for index, number in enumerate(seat_numbers, 1)
+        ]
+        save_hall_layout(hall, layout)
+        return hall
+
+    def make_period(self, status=ExaminationPeriod.Status.APPROVED, *, exam_date=None, starts_at="08:00", ends_at="11:00"):
+        return ExaminationPeriod.objects.create(
+            institution=self.institution, academic_session=self.session,
+            exam_date=exam_date or timezone.localdate() + timedelta(days=2),
+            starts_at=starts_at, ends_at=ends_at, status=status,
+        )
+
+    def test_hall_supports_uneven_rows_blocks_and_active_capacity(self):
+        hall = ExaminationHall.objects.create(institution=self.institution, name="MPH")
+        save_hall_layout(hall, [
+            {"label": "Row 1", "blocks": [
+                {"name": "Left", "offset": 0, "seats": ["001", "002", "003"]},
+                {"name": "Centre", "offset": 6, "seats": ["004", "005"]},
+            ]},
+            {"label": "Row 2", "blocks": [{"name": "A", "offset": 0, "seats": [
+                {"number": "006", "column": 1, "active": False}, "007",
+            ]}]},
+        ])
+        self.assertEqual(hall.capacity, 6)
+        self.assertEqual(hall.seats.filter(is_active=False).count(), 1)
+        self.assertEqual(hall.rows.count(), 2)
+        self.assertEqual(hall.rows.get(row_number=1).blocks.count(), 2)
+
+    def test_hall_form_rejects_duplicate_seat_numbers(self):
+        form = ExaminationHallForm(data={
+            "name": "Duplicate hall", "is_active": "on",
+            "layout": json.dumps([
+                {"blocks": [{"name": "A", "seats": ["001"]}]},
+                {"blocks": [{"name": "A", "seats": ["001"]}]},
+            ]),
+        })
+        self.assertFalse(form.is_valid())
+        self.assertIn("repeated", str(form.errors["layout"]).lower())
+
+    def test_course_group_count_and_distribution_match_configured_limit(self):
+        self.assertEqual(ExaminationConfiguration().courses_per_group, 6)
+        for course_count, expected_groups in ((10, 2), (14, 3), (18, 3), (20, 4), (24, 4), (25, 5), (30, 5), (36, 6)):
+            with self.subTest(course_count=course_count):
+                group_sizes = distribute_course_counts(course_count, 6)
+                self.assertEqual(calculate_group_count(course_count, 6), expected_groups)
+                self.assertEqual(len(group_sizes), expected_groups)
+                self.assertEqual(sum(group_sizes), course_count)
+                self.assertLessEqual(max(group_sizes), 6)
+                self.assertLessEqual(max(group_sizes) - min(group_sizes), 1)
+
+        self.assertEqual(calculate_group_count(10, 1), 10)
+        self.assertEqual(distribute_course_counts(10, 4), [4, 3, 3])
+        with self.assertRaises(ValidationError):
+            calculate_group_count(10, 0)
+
+    def test_examination_configuration_form_requires_positive_courses_per_group(self):
+        self.assertFalse(ExaminationConfigurationForm(data={"courses_per_group": "0"}).is_valid())
+        form = ExaminationConfigurationForm(data={"courses_per_group": "7"})
+        self.assertTrue(form.is_valid(), form.errors)
+
+    def test_grouping_is_independent_per_period_and_ignores_hall_count(self):
+        exam_date = timezone.localdate() + timedelta(days=2)
+        first_period = self.make_period(exam_date=exam_date)
+        second_period = self.make_period(exam_date=exam_date, starts_at="11:00", ends_at="14:00")
+        first_hall = self.make_hall("First period hall", seat_numbers=["001"])
+        second_hall = self.make_hall("Second period hall", seat_numbers=["002"])
+        ExaminationConfiguration.objects.create(institution=self.institution, courses_per_group=6)
+        from .models import ScheduledExamination
+
+        for index in range(10):
+            course = self.make_course(f"FST{index:03d}", f"First period course {index}")
+            ScheduledExamination.objects.create(
+                institution=self.institution, period=first_period, course=course, venue_names=[first_hall.name],
+            )
+        for index in range(18):
+            course = self.make_course(f"SND{index:03d}", f"Second period course {index}")
+            ScheduledExamination.objects.create(
+                institution=self.institution, period=second_period, course=course,
+                venue_names=[first_hall.name, second_hall.name],
+            )
+
+        generate_period_allocations(first_period, self.officer)
+        generate_period_allocations(second_period, self.officer)
+        first_period.refresh_from_db()
+        second_period.refresh_from_db()
+        self.assertEqual(first_period.groups.count(), 2)
+        self.assertEqual(second_period.groups.count(), 3)
+        self.assertEqual(first_period.grouping_calculation["available_venue_count"], 1)
+        self.assertEqual(second_period.grouping_calculation["available_venue_count"], 2)
+        self.assertEqual(first_period.grouping_calculation["group_course_counts"], [5, 5])
+        self.assertEqual(second_period.grouping_calculation["group_course_counts"], [6, 6, 6])
+
+    def test_courses_are_grouped_before_students_are_seated_across_halls(self):
+        period = self.make_period()
+        hall = self.make_hall("Course grouping hall", seat_numbers=[f"{index:03d}" for index in range(1, 11)])
+        from .models import ScheduledExamination
+
+        for index in range(10):
+            course = self.make_course(f"GRP{index:03d}", f"Grouped course {index}")
+            self.make_student(f"grouped-student-{index}", course, f"STU-GRP-{index:03d}")
+            ScheduledExamination.objects.create(
+                institution=self.institution, period=period, course=course, venue_names=[hall.name],
+            )
+
+        result = generate_period_allocations(period, self.officer)
+        self.assertEqual(result["groups"], 2)
+        self.assertEqual(result["allocation_count"], 10)
+        course_groups = [
+            examination.hall_assignments.values_list("group__number", flat=True).distinct().get()
+            for examination in period.examinations.all()
+        ]
+        self.assertEqual(sorted(course_groups.count(number) for number in set(course_groups)), [5, 5])
+        self.assertEqual(period.allocations.values("student_id").distinct().count(), 10)
+        self.assertEqual(period.allocations.values("seat_id").distinct().count(), 10)
+
+    def test_existing_minute_reminder_job_dispatches_exam_reminders(self):
+        from django.core.management import call_command
+
+        with patch("portal.management.commands.send_due_course_reminders.dispatch_due_course_reminders", return_value={"sent": 1}) as course_dispatch:
+            with patch("portal.management.commands.send_due_course_reminders.dispatch_due_exam_reminders", return_value={"sent": 2}) as exam_dispatch:
+                from io import StringIO
+
+                output = StringIO()
+                call_command("send_due_course_reminders", stdout=output)
+
+        course_dispatch.assert_called_once_with()
+        exam_dispatch.assert_called_once_with()
+        self.assertIn('"exam_reminders": {"sent": 2}', output.getvalue())
+
+    def test_unapproved_period_cannot_generate_allocations(self):
+        course = self.make_course()
+        period = self.make_period(ExaminationPeriod.Status.DRAFT)
+        from .models import ScheduledExamination
+
+        ScheduledExamination.objects.create(
+            institution=self.institution, period=period, course=course, venue_names=["Hall A"],
+        )
+        with self.assertRaisesMessage(ValidationError, "Approve the timetable period"):
+            generate_period_allocations(period, self.officer)
+
+    def test_timetable_approval_creates_period_only_after_review(self):
+        course = self.make_course()
+        hall = self.make_hall()
+        upload = ExaminationTimetableUpload.objects.create(
+            institution=self.institution, academic_session=self.session, uploaded_by=self.admin,
+            file=SimpleUploadedFile("official.txt", b"official timetable"),
+        )
+        records = [{
+            "date": (timezone.localdate() + timedelta(days=3)).isoformat(),
+            "start_time": "08:00", "end_time": "11:00", "course_code": course.code,
+            "course_title": course.title, "venues": [hall.name], "confidence": 1,
+        }]
+        self.assertEqual(upload.periods.count(), 0)
+        periods = approve_timetable_upload(upload, records, self.admin)
+        upload.refresh_from_db()
+        self.assertEqual(upload.status, ExaminationTimetableUpload.Status.APPROVED)
+        self.assertEqual(len(periods), 1)
+        self.assertEqual(periods[0].examinations.get().venue_names, [hall.name])
+
+    def test_allocation_fails_with_actionable_capacity_error(self):
+        course = self.make_course()
+        for index in range(3):
+            self.make_student(f"crowded-{index}", course, f"STU-C{index}")
+        hall = self.make_hall(seat_numbers=["001", "002"])
+        period = self.make_period()
+        from .models import ScheduledExamination
+
+        ScheduledExamination.objects.create(
+            institution=self.institution, period=period, course=course, venue_names=[hall.name],
+        )
+        with self.assertRaisesMessage(ValidationError, "Capacity or seating separation rules"):
+            generate_period_allocations(period, self.officer)
+
+    def test_timetable_text_interpretation_extracts_courses_period_and_multiple_venues(self):
+        course = self.make_course("CSC101")
+        self.make_course("GST202", "General Studies")
+        self.make_hall("MPH")
+        self.make_hall("LTI 1")
+        upload = ExaminationTimetableUpload.objects.create(
+            institution=self.institution, academic_session=self.session, uploaded_by=self.admin,
+            file=SimpleUploadedFile(
+                "schedule.csv",
+                b"Tuesday, 22 December 2026, 8:00 AM - 11:00 AM, CSC101, MPH & LTI 1\n"
+                b"Tuesday, 22 December 2026, 11:00 AM - 2:00 PM, GST202, MPH",
+            ),
+        )
+        records, conflicts, ai_used = interpret_timetable_upload(upload)
+        self.assertFalse(ai_used)
+        self.assertFalse(conflicts)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["course_code"], course.code)
+        self.assertEqual(records[0]["venues"], ["MPH", "LTI 1"])
+
+    def test_allocation_respects_capacity_physical_rows_and_number_interval(self):
+        course = self.make_course()
+        students = [self.make_student(f"student-{i}", course, f"STU-{i:03d}") for i in range(2)]
+        hall = self.make_hall(seat_numbers=["001", "004", "007", "010"])
+        ExaminationSeatingRules.objects.create(
+            institution=self.institution, hall=hall, academic_session=self.session,
+            minimum_seat_number_interval=3, minimum_row_interval=2,
+            prevent_adjacent_seats=True, separation_scope=ExaminationSeatingRules.SeparationScope.COURSE,
+        )
+        period = self.make_period()
+        from .models import ScheduledExamination
+
+        examination = ScheduledExamination.objects.create(
+            institution=self.institution, period=period, course=course, venue_names=[hall.name],
+        )
+        result = generate_period_allocations(period, self.officer)
+        allocations = list(examination.allocations.select_related("seat__block__row"))
+        self.assertEqual(result["allocation_count"], 2)
+        self.assertEqual(result["groups"], 1)
+        self.assertEqual({allocation.student_id for allocation in allocations}, {student.pk for student in students})
+        self.assertEqual(len({allocation.seat_id for allocation in allocations}), 2)
+        numbers = sorted(int(allocation.seat.seat_number) for allocation in allocations)
+        rows = sorted(allocation.seat.block.row.row_number for allocation in allocations)
+        self.assertGreaterEqual(numbers[1] - numbers[0], 3)
+        self.assertGreaterEqual(rows[1] - rows[0], 2)
+
+    def test_gst_at_cbt_centre_has_no_seat_non_gst_at_cbt_does(self):
+        hall = self.make_hall("CBT Centre", seat_numbers=["001", "002"])
+        period = self.make_period()
+        from .models import ScheduledExamination
+
+        gst = self.make_course("GST202", "General Studies")
+        csc = self.make_course("CSC202", "Systems")
+        gst_student = self.make_student("gst-student", gst, "STU-GST")
+        csc_student = self.make_student("csc-student", csc, "STU-CSC")
+        ScheduledExamination.objects.create(institution=self.institution, period=period, course=gst, venue_names=[hall.name])
+        ScheduledExamination.objects.create(institution=self.institution, period=period, course=csc, venue_names=[hall.name])
+        generate_period_allocations(period, self.officer)
+        self.assertIsNone(gst.scheduled_examinations.get(period=period).allocations.get(student=gst_student).seat)
+        self.assertIsNotNone(csc.scheduled_examinations.get(period=period).allocations.get(student=csc_student).seat)
+
+    def test_gst_in_a_physical_hall_receives_a_seat(self):
+        hall = self.make_hall("MPH", seat_numbers=["027"])
+        period = self.make_period()
+        course = self.make_course("GST206", "General Studies")
+        student = self.make_student("gst-physical-student", course, "STU-GST-PHYSICAL")
+        from .models import ScheduledExamination
+
+        examination = ScheduledExamination.objects.create(
+            institution=self.institution, period=period, course=course, venue_names=[hall.name],
+        )
+        generate_period_allocations(period, self.officer)
+        self.assertEqual(examination.allocations.get(student=student).seat.seat_number, "027")
+
+    def test_hall_layout_cannot_move_a_seat_used_by_a_published_upcoming_exam(self):
+        course = self.make_course()
+        student = self.make_student("protected-seat-student", course, "STU-PROTECTED")
+        hall = self.make_hall(seat_numbers=["001", "002"])
+        period = self.make_period()
+        from .models import ScheduledExamination
+
+        ScheduledExamination.objects.create(
+            institution=self.institution, period=period, course=course, venue_names=[hall.name],
+        )
+        generate_period_allocations(period, self.officer)
+        publish_period_allocations(period, self.officer)
+        allocated = student.exam_allocations.get(period=period).seat
+        moved_column = 2 if allocated.column_number == 1 else 1
+        with self.assertRaisesMessage(ValidationError, "published examination"):
+            save_hall_layout(hall, [{
+                "label": "Row 1",
+                "blocks": [{
+                    "name": "A", "offset": 0,
+                    "seats": [
+                        {"number": allocated.seat_number, "column": moved_column, "active": True},
+                        {"number": "002" if allocated.seat_number == "001" else "001", "column": 1 if moved_column == 2 else 2, "active": True},
+                    ],
+                }],
+            }])
+
+    @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+    def test_publish_schedules_in_app_and_email_reminders_once(self):
+        course = self.make_course()
+        student = self.make_student("reminder-student", course, "STU-R1")
+        hall = self.make_hall()
+        period = self.make_period(exam_date=timezone.localdate() + timedelta(days=1))
+        from .models import ScheduledExamination
+
+        ScheduledExamination.objects.create(institution=self.institution, period=period, course=course, venue_names=[hall.name])
+        generate_period_allocations(period, self.officer)
+        self.assertEqual(publish_period_allocations(period, self.officer), 1)
+        dispatch_time = period.exam_date
+        period.refresh_from_db()
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        due_at = datetime.combine(dispatch_time, period.starts_at).replace(tzinfo=ZoneInfo(self.institution.timezone)) - timedelta(hours=24)
+        from .models import ExamReminderDispatch
+
+        ExamReminderDispatch.objects.filter(allocation__period=period).update(
+            status=ExamReminderDispatch.Status.CLAIMED,
+            claimed_at=due_at - timedelta(minutes=20),
+        )
+        first = dispatch_due_exam_reminders(now=due_at + timedelta(minutes=1))
+        second = dispatch_due_exam_reminders(now=due_at + timedelta(minutes=2))
+        self.assertEqual(first["sent"], 2)
+        self.assertEqual(second["sent"], 0)
+        self.assertTrue(UserAlert.objects.filter(recipient=student, alert_type=UserAlert.AlertType.EXAMINATION).exists())
+
+    def test_student_daily_card_contains_every_published_exam_for_the_selected_day(self):
+        from datetime import time
+
+        from .models import DailyExamCard, ScheduledExamination
+
+        course_a = self.make_course("CSC201", "Systems")
+        course_b = self.make_course("CSC301", "Networks")
+        student = self.make_student("daily-card-student", course_a, "STU-DAILY")
+        StudentCourseRegistration.objects.create(
+            institution=self.institution, student=student, course=course_b, session=self.session,
+        )
+        hall = self.make_hall(seat_numbers=["010", "020"])
+        exam_date = timezone.localdate() + timedelta(days=2)
+        for course, start, end in (
+            (course_a, time(8, 0), time(11, 0)),
+            (course_b, time(11, 0), time(14, 0)),
+        ):
+            period = ExaminationPeriod.objects.create(
+                institution=self.institution, academic_session=self.session, exam_date=exam_date,
+                starts_at=start, ends_at=end, status=ExaminationPeriod.Status.APPROVED,
+            )
+            ScheduledExamination.objects.create(
+                institution=self.institution, period=period, course=course, venue_names=[hall.name],
+            )
+            generate_period_allocations(period, self.officer)
+            publish_period_allocations(period, self.officer)
+
+        self.client.force_login(student)
+        response = self.client.get(reverse("portal:student-daily-exam-card", args=[exam_date.isoformat()]))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.context["allocations"]), 2)
+        self.assertContains(response, "CSC201")
+        self.assertContains(response, "CSC301")
+        self.assertEqual(DailyExamCard.objects.filter(student=student, exam_date=exam_date, is_superseded=False).count(), 1)
+
+    def test_student_seat_page_only_exposes_own_published_allocations(self):
+        course = self.make_course()
+        own_student = self.make_student("own-student", course, "STU-OWN")
+        other_student = self.make_student("other-student", course, "STU-OTHER")
+        hall = self.make_hall()
+        period = self.make_period()
+        from .models import ScheduledExamination
+
+        ScheduledExamination.objects.create(institution=self.institution, period=period, course=course, venue_names=[hall.name])
+        self.client.force_login(self.officer)
+        generate_period_allocations(period, self.officer)
+        publish_period_allocations(period, self.officer)
+        self.client.force_login(own_student)
+        response = self.client.get(reverse("portal:exam-seat-dashboard"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, own_student.id_number)
+        self.assertNotContains(response, other_student.id_number)
+
+    @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+    def test_published_reallocation_supersedes_card_and_notifies_changed_student(self):
+        course = self.make_course()
+        student = self.make_student("revision-student", course, "STU-REV")
+        hall = self.make_hall(seat_numbers=["001", "002"])
+        period = self.make_period(exam_date=timezone.localdate() + timedelta(days=1))
+        from .models import ScheduledExamination, StudentExamAllocation
+
+        examination = ScheduledExamination.objects.create(
+            institution=self.institution, period=period, course=course, venue_names=[hall.name],
+        )
+        generate_period_allocations(period, self.officer)
+        publish_period_allocations(period, self.officer)
+        old_allocation = StudentExamAllocation.objects.get(examination=examination, student=student)
+        old_seat_id = old_allocation.seat_id
+        card = card_for_student_day(student, self.session, period.exam_date)
+        ExaminationSeat.objects.filter(pk=old_seat_id).update(is_active=False)
+        result = generate_period_allocations(
+            period, self.officer, reason="The original seat is no longer available.",
+            regenerate=True, allow_published=True,
+        )
+        updated = StudentExamAllocation.objects.get(examination=examination, student=student)
+        self.assertEqual(result["allocation_count"], 1)
+        self.assertNotEqual(updated.seat_id, old_seat_id)
+        self.assertTrue(updated.is_published)
+        card.refresh_from_db()
+        self.assertTrue(card.is_superseded)
+        dispatch = updated.reminder_dispatches.get(channel="in_app")
+        self.assertLessEqual(dispatch.scheduled_for, timezone.now())
+        result = dispatch_due_exam_reminders(now=timezone.now() + timedelta(minutes=1))
+        self.assertEqual(result["sent"], 2)
+        self.assertTrue(UserAlert.objects.filter(recipient=student, alert_type=UserAlert.AlertType.EXAMINATION).exists())
+
+    def test_unchanged_reallocation_releases_a_previously_claimed_reminder(self):
+        course = self.make_course()
+        student = self.make_student("claimed-reminder-student", course, "STU-CLAIMED")
+        hall = self.make_hall(seat_numbers=["001"])
+        period = self.make_period(exam_date=timezone.localdate() + timedelta(days=1))
+        from .models import ExamReminderDispatch, ScheduledExamination
+
+        ScheduledExamination.objects.create(
+            institution=self.institution, period=period, course=course, venue_names=[hall.name],
+        )
+        generate_period_allocations(period, self.officer)
+        publish_period_allocations(period, self.officer)
+        ExamReminderDispatch.objects.filter(
+            allocation__period=period, allocation__student=student,
+        ).update(status=ExamReminderDispatch.Status.CLAIMED, claimed_at=timezone.now())
+
+        generate_period_allocations(
+            period, self.officer, reason="Confirm the current arrangement.",
+            regenerate=True, allow_published=True,
+        )
+        reminder = ExamReminderDispatch.objects.get(
+            allocation__period=period, allocation__student=student,
+            channel=ExamReminderDispatch.Channel.IN_APP,
+        )
+        self.assertEqual(reminder.status, ExamReminderDispatch.Status.PENDING)
+        self.assertIsNone(reminder.claimed_at)
+        self.assertLessEqual(reminder.scheduled_for, timezone.now())
+
+    def test_daily_exam_card_pdf_is_a4_and_qr_verification_is_staff_scoped(self):
+        course = self.make_course()
+        student = self.make_student("card-student", course, "STU-CARD")
+        hall = self.make_hall()
+        period = self.make_period()
+        from .models import ScheduledExamination
+
+        ScheduledExamination.objects.create(
+            institution=self.institution, period=period, course=course, venue_names=[hall.name],
+        )
+        generate_period_allocations(period, self.officer)
+        publish_period_allocations(period, self.officer)
+        self.client.force_login(student)
+        preview = self.client.get(reverse("portal:student-daily-exam-card", args=[period.exam_date.isoformat()]))
+        self.assertEqual(preview.status_code, 200)
+        card = preview.context["card"]
+        response = self.client.get(reverse("portal:download-daily-exam-card", args=[card.pk]))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "application/pdf")
+        from io import BytesIO
+        from pypdf import PdfReader
+
+        page = PdfReader(BytesIO(response.content)).pages[0]
+        self.assertEqual(float(page.mediabox.width), 595)
+        self.assertEqual(float(page.mediabox.height), 842)
+        self.assertIn(b"/Im3", response.content)
+        token = signing.dumps({"card": card.pk, "version": card.version}, salt="portal.daily-examination-card", compress=True)
+        self.client.force_login(self.officer)
+        verification = self.client.get(reverse("portal:verify-daily-exam-card", args=[token]))
+        self.assertEqual(verification.status_code, 200)
+        self.assertContains(verification, "Daily examination card verified")

@@ -306,37 +306,53 @@ def build_exam_card_pdf(
     passport_photo_bytes: bytes | None = None,
     school_logo_bytes: bytes | None = None,
     verification_url: str | None = None,
+    a4: bool = False,
+    courses_heading: str = "REGISTERED COURSES",
+    examinations: list[dict[str, str]] | None = None,
 ) -> bytes:
     student_rows = [(label, value) for label, value in fields if label not in {"Department", "Clearance"}][:6] or [("Details", "")]
+    page_width = 595 if a4 else CARD_WIDTH
+    examinations = [item for item in (examinations or []) if isinstance(item, dict)]
     course_entries = [course.strip() for course in (registered_courses or []) if course and course.strip()]
-    if not course_entries:
+    if not course_entries and not examinations:
         course_entries = ["No registered courses found."]
-    wrapped_courses = [_wrap_pdf_text(course, 650, 9.0, max_lines=2) for course in course_entries]
+    wrapped_courses = [_wrap_pdf_text(course, page_width - (CARD_MARGIN * 2) - 32, 9.0, max_lines=2) for course in course_entries]
     course_line_count = sum(len(lines) for lines in wrapped_courses)
-    course_box_height = max(94, 28 + (course_line_count * 14))
+    if examinations:
+        course_line_count = len(examinations) * 4
     student_height = 166
     context_height = 50
     section_gap = 16
-    bottom_margin = 24
-    course_y = bottom_margin
-    student_y = course_y + course_box_height + section_gap
-    context_y = student_y + student_height + section_gap
-    card_height = context_y + context_height + 128
+    if a4:
+        course_y = 24
+        context_y = 500
+        student_y = context_y - student_height - section_gap
+        desired_course_height = 32 + (len(examinations) * 42) if examinations else max(94, 44 + (course_line_count * 14))
+        course_box_height = min(student_y - section_gap - course_y, max(94, desired_course_height))
+        card_height = PAGE_HEIGHT + 50
+        page_height = 842
+    else:
+        course_y = 24
+        course_box_height = max(94, 28 + (course_line_count * 14))
+        student_y = course_y + course_box_height + section_gap
+        context_y = student_y + student_height + section_gap
+        card_height = context_y + context_height + 128
+        page_height = card_height
 
     logo = _load_logo(school_logo_bytes)
     passport_photo = _load_passport_photo(passport_photo_bytes)
     qr_code = _make_qr_code(verification_url)
 
     commands: list[str] = ["q"]
-    commands.extend(_rect_commands(0, 0, CARD_WIDTH, card_height, fill=_rgb(0.998, 0.999, 0.996), stroke=_rgb(0.13, 0.52, 0.22), line_width=2.2))
-    commands.extend(_rect_commands(0, card_height - 12, CARD_WIDTH, 12, fill=_rgb(0.13, 0.52, 0.22)))
+    commands.extend(_rect_commands(0, 0, page_width, page_height, fill=_rgb(0.998, 0.999, 0.996), stroke=_rgb(0.13, 0.52, 0.22), line_width=2.2))
+    commands.extend(_rect_commands(0, page_height - 12, page_width, 12, fill=_rgb(0.13, 0.52, 0.22)))
 
     if logo:
         logo_width, logo_height, _, _ = logo
         render_width = 52
         render_height = render_width * (logo_height / logo_width)
-        logo_x = (CARD_WIDTH - render_width) / 2
-        logo_y = card_height - 70
+        logo_x = (page_width - render_width) / 2
+        logo_y = page_height - 70
         commands.extend(
             [
                 "q",
@@ -349,28 +365,29 @@ def build_exam_card_pdf(
         commands.extend(
             [
                 "0.13 0.52 0.22 rg",
-                f"{(CARD_WIDTH / 2) - 18:.2f} {card_height - 70:.2f} 36 24 re f",
+                f"{(page_width / 2) - 18:.2f} {page_height - 70:.2f} 36 24 re f",
             ]
         )
-        commands.extend(_centered_text(CARD_WIDTH / 2, card_height - 62, "MAU", font="F2", size=11, color=_rgb(1, 1, 1), bold=True))
+        school_mark = "".join(part[0] for part in school_name.split()[:3]).upper() or "EC"
+        commands.extend(_centered_text(page_width / 2, page_height - 62, school_mark, font="F2", size=10, color=_rgb(1, 1, 1), bold=True))
 
-    school_y = card_height - 92
-    title_y = card_height - 112
+    school_y = page_height - 92
+    title_y = page_height - 112
 
-    commands.extend(_centered_text(CARD_WIDTH / 2, school_y, school_name, font="F2", size=13.0, color=_rgb(0.08, 0.18, 0.10), bold=True))
-    commands.extend(_centered_text(CARD_WIDTH / 2, title_y, card_title.upper(), font="F2", size=9.8, color=_rgb(0.13, 0.52, 0.22), bold=True))
+    commands.extend(_centered_text(page_width / 2, school_y, school_name, font="F2", size=13.0, color=_rgb(0.08, 0.18, 0.10), bold=True))
+    commands.extend(_centered_text(page_width / 2, title_y, card_title.upper(), font="F2", size=9.8, color=_rgb(0.13, 0.52, 0.22), bold=True))
     if qr_code:
         qr_width, qr_height, _, _ = qr_code
         render_size = 58
         scale = min(render_size / qr_width, render_size / qr_height)
         rendered_width, rendered_height = qr_width * scale, qr_height * scale
-        qr_x, qr_y = CARD_WIDTH - CARD_MARGIN - rendered_width, card_height - 112
+        qr_x, qr_y = page_width - CARD_MARGIN - rendered_width, page_height - 112
         commands.extend(_rect_commands(qr_x - 3, qr_y - 3, rendered_width + 6, rendered_height + 6, fill=_rgb(1, 1, 1), stroke=_rgb(0.40, 0.55, 0.42), line_width=0.5))
         commands.extend(["q", f"{rendered_width:.2f} 0 0 {rendered_height:.2f} {qr_x:.2f} {qr_y:.2f} cm", "/Im3 Do", "Q"])
-        commands.extend(_text_lines(qr_x - 3, qr_y - 11, "SCAN TO VERIFY EXAMINATION CARD", font="F2", size=5.2, color=_rgb(0.13, 0.52, 0.22)))
+        commands.extend(_centered_text(qr_x + (rendered_width / 2), qr_y - 11, "SCAN TO VERIFY", font="F2", size=5.2, color=_rgb(0.13, 0.52, 0.22), bold=True))
 
     context_x = CARD_MARGIN
-    context_w = CARD_WIDTH - (CARD_MARGIN * 2)
+    context_w = page_width - (CARD_MARGIN * 2)
     context_columns = [
         ("DEPARTMENT", next((value for label, value in fields if label == "Department"), "-")),
         ("SESSION", session_label or "-"),
@@ -416,7 +433,7 @@ def build_exam_card_pdf(
 
     table_x = 172
     table_y = student_y + 12
-    table_w = CARD_WIDTH - table_x - CARD_MARGIN - 2
+    table_w = page_width - table_x - CARD_MARGIN - 2
     table_h = student_height - 20
     row_h = table_h / len(student_rows)
     label_w = 150
@@ -437,26 +454,55 @@ def build_exam_card_pdf(
         commands.extend(_text_lines(table_x + 10, baseline, label, font="F2", size=label_size, color=_rgb(0.1, 0.1, 0.1)))
         commands.extend(_text_lines(table_x + label_w + 10, baseline, value or "-", font="F1", size=value_size, color=_rgb(0.18, 0.18, 0.18)))
 
-    commands.extend(_rect_commands(CARD_MARGIN, course_y, CARD_WIDTH - (CARD_MARGIN * 2), course_box_height, fill=_rgb(0.98, 0.99, 0.98), stroke=_rgb(0.58, 0.58, 0.58), line_width=0.9))
-    commands.extend(_rect_commands(CARD_MARGIN, course_y + course_box_height - 24, CARD_WIDTH - (CARD_MARGIN * 2), 24, fill=_rgb(0.13, 0.52, 0.22), stroke=_rgb(0.13, 0.52, 0.22), line_width=0.9))
-    commands.extend(_text_lines(CARD_MARGIN + 14, course_y + course_box_height - 8, "REGISTERED COURSES", font="F2", size=8.4, color=_rgb(1, 1, 1)))
+    commands.extend(_rect_commands(CARD_MARGIN, course_y, page_width - (CARD_MARGIN * 2), course_box_height, fill=_rgb(0.98, 0.99, 0.98), stroke=_rgb(0.58, 0.58, 0.58), line_width=0.9))
+    commands.extend(_rect_commands(CARD_MARGIN, course_y + course_box_height - 24, page_width - (CARD_MARGIN * 2), 24, fill=_rgb(0.13, 0.52, 0.22), stroke=_rgb(0.13, 0.52, 0.22), line_width=0.9))
+    commands.extend(_text_lines(CARD_MARGIN + 14, course_y + course_box_height - 8, courses_heading, font="F2", size=8.4, color=_rgb(1, 1, 1)))
 
-    course_text_y = course_y + course_box_height - 40
-    for index, lines in enumerate(wrapped_courses, start=1):
-        for line_index, line in enumerate(lines):
-            prefix = f"{index}. " if line_index == 0 else "   "
-            line_size = 9.0 if line_index == 0 else 8.6
-            commands.extend(
-                _text_lines(
-                    CARD_MARGIN + 16,
-                    course_text_y,
-                    f"{prefix}{line}",
-                    font="F1",
-                    size=line_size,
-                    color=_rgb(0.18, 0.18, 0.18),
+    if examinations:
+        entry_top = course_y + course_box_height - 30
+        seat_x = page_width - CARD_MARGIN - 146
+        text_x = CARD_MARGIN + 18
+        text_width = seat_x - text_x - 12
+        for index, examination in enumerate(examinations):
+            entry_bottom = entry_top - 40 - (index * 42)
+            commands.extend(_rect_commands(
+                CARD_MARGIN + 8, entry_bottom, page_width - (CARD_MARGIN * 2) - 16, 40,
+                fill=_rgb(1, 1, 1), stroke=_rgb(0.72, 0.79, 0.73), line_width=0.65,
+            ))
+            commands.extend(_text_lines(text_x, entry_bottom + 31, str(examination.get("time", "")), font="F2", size=6.7, color=_rgb(0.13, 0.52, 0.22)))
+            code = str(examination.get("course_code", ""))
+            code_size = _fit_font_size(code, text_width, 10.5, bold=True)
+            commands.extend(_text_lines(text_x, entry_bottom + 19, code, font="F2", size=code_size, color=_rgb(0.08, 0.18, 0.10)))
+            title = str(examination.get("course_title", ""))
+            title_lines = _wrap_pdf_text(title, text_width, 6.6, max_lines=1)
+            commands.extend(_text_lines(text_x, entry_bottom + 9, title_lines[0] if title_lines else "", font="F1", size=6.6, color=_rgb(0.20, 0.20, 0.20)))
+            venue_line = f"VENUE: {examination.get('venue', '')}  |  GROUP: {examination.get('group', '')}"
+            venue_lines = _wrap_pdf_text(venue_line, text_width, 5.8, max_lines=1)
+            commands.extend(_text_lines(text_x, entry_bottom + 1, venue_lines[0] if venue_lines else "", font="F1", size=5.8, color=_rgb(0.25, 0.25, 0.25)))
+            commands.extend(_rect_commands(seat_x, entry_bottom + 7, 130, 25, fill=_rgb(0.91, 0.97, 0.92), stroke=_rgb(0.13, 0.52, 0.22), line_width=0.7))
+            seat_number = str(examination.get("seat_number", "") or "NO PHYSICAL SEAT ALLOCATION")
+            if seat_number == "NO PHYSICAL SEAT ALLOCATION":
+                commands.extend(_centered_text(seat_x + 65, entry_bottom + 18, seat_number, font="F2", size=5.8, color=_rgb(0.13, 0.35, 0.2), bold=True))
+            else:
+                commands.extend(_centered_text(seat_x + 65, entry_bottom + 25, "SEAT NUMBER", font="F2", size=5.2, color=_rgb(0.13, 0.52, 0.22), bold=True))
+                commands.extend(_centered_text(seat_x + 65, entry_bottom + 12, seat_number, font="F2", size=10.8, color=_rgb(0.08, 0.18, 0.10), bold=True))
+    else:
+        course_text_y = course_y + course_box_height - 40
+        for index, lines in enumerate(wrapped_courses, start=1):
+            for line_index, line in enumerate(lines):
+                prefix = f"{index}. " if line_index == 0 else "   "
+                line_size = 9.0 if line_index == 0 else 8.6
+                commands.extend(
+                    _text_lines(
+                        CARD_MARGIN + 16,
+                        course_text_y,
+                        f"{prefix}{line}",
+                        font="F1",
+                        size=line_size,
+                        color=_rgb(0.18, 0.18, 0.18),
+                    )
                 )
-            )
-            course_text_y -= 14
+                course_text_y -= 14
 
     commands.append("Q")
 
@@ -504,8 +550,8 @@ def build_exam_card_pdf(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] "
             "/Resources << {resources} >> /Contents {content} 0 R >>"
         ).format(
-            w=CARD_WIDTH,
-            h=card_height,
+            w=page_width,
+            h=page_height,
             resources=" ".join(resources),
             content=content_object_id,
         ).encode("ascii")
