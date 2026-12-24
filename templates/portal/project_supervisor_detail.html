@@ -38,7 +38,7 @@
         <article class="project-submission-card">
             <div class="panel-head"><div><h3>{{ submission.get_kind_display }}{% if submission.chapter_name %} · {{ submission.chapter_name }}{% endif %} · version {{ submission.version }}</h3><p class="muted-note">{{ submission.original_filename }} · {{ submission.submitted_at|date:"M j, Y H:i" }} · SHA-256 {{ submission.sha256 }}</p></div><div><a class="ghost-btn small" href="{% url 'portal:project-submission-view' submission.id %}" target="_blank" rel="noopener">View</a> <a class="ghost-btn small" href="{% url 'portal:project-submission-download' submission.id %}">Download</a></div></div>
             {% if submission.screening_run %}
-                <div class="notice-card"><strong>Combined project test result:</strong> {% if submission.screening_run.combined_percent != None %}{{ submission.screening_run.combined_percent }}%{% else %}Pending both detector results{% endif %} · {{ submission.screening_run.get_status_display }}<p class="muted-note">The combined result must be {{ submission.screening_run.policy_snapshot.combined_threshold|default:"20.00" }}% or less to pass.</p></div>
+                <div class="notice-card"><strong>Copyleaks project test:</strong> {% if submission.screening_run.status == "screening_passed" %}Pass{% elif submission.screening_run.status == "screening_failed" %}Fail{% else %}Pending{% endif %}</div>
                 <details class="project-history-details"><summary>View detector details</summary>
                 <div class="project-provider-grid">
                 {% for result in submission.screening_run.provider_results.all %}
@@ -47,11 +47,10 @@
                     <article class="panel-card">
                         <h4>{{ result.get_provider_display }}</h4>
                         {% if result.provider == "copyleaks_ai" %}<p class="muted-note">AI detection is an indicator for review and is not proof of misconduct.</p>{% endif %}
-                        <p>{{ result.get_status_display }}{% if result.score_percent != None %} · {{ result.score_percent }}%{% endif %}</p>
-                        {% if result.confidence_percent != None %}<p>Provider confidence: {{ result.confidence_percent }}%</p>{% endif %}
+                        <p>Project test: {% if submission.screening_run.status == "screening_passed" %}Pass{% elif submission.screening_run.status == "screening_failed" %}Fail{% else %}Pending{% endif %}</p>
                         {% if result.interpretation %}<p class="muted-note">{{ result.interpretation }}</p>{% endif %}
                         {% if result.error_message %}<p class="muted-note">{{ result.error_message }}</p>{% endif %}
-                        {% if result.normalized_report.flagged_passages %}<h5>Flagged passages</h5><ul>{% for passage in result.normalized_report.flagged_passages %}<li>{% if passage.excerpt %}<strong>{{ passage.match_kind }}</strong> · {% if passage.url %}<a href="{{ passage.url }}" target="_blank" rel="noopener">{{ passage.title }}</a>{% else %}{{ passage.title }}{% endif %}<blockquote>{{ passage.excerpt }}</blockquote>{% elif passage.text %}{{ passage.text }}{% else %}Passage at character {{ passage.start }}{% endif %}{% if passage.probability_percent %} · {{ passage.probability_percent }}%{% endif %}</li>{% endfor %}</ul>{% endif %}
+                        {% if result.normalized_report.flagged_passages %}<h5>Flagged passages</h5><ul>{% for passage in result.normalized_report.flagged_passages %}<li>{% if passage.excerpt %}<strong>{{ passage.match_kind }}</strong> · {% if passage.url %}<a href="{{ passage.url }}" target="_blank" rel="noopener">{{ passage.title }}</a>{% else %}{{ passage.title }}{% endif %}<blockquote>{{ passage.excerpt }}</blockquote>{% elif passage.text %}{{ passage.text }}{% else %}Passage at character {{ passage.start }}{% endif %}</li>{% endfor %}</ul>{% endif %}
                         {% if result.normalized_report.matched_sources %}<h5>Matched sources</h5><ul>{% for source in result.normalized_report.matched_sources %}<li>{% if source.url %}<a href="{{ source.url }}" target="_blank" rel="noopener">{{ source.title }}</a>{% else %}{{ source.title }}{% endif %}{% if source.matched_words %} · {{ source.matched_words }} matched words{% endif %}</li>{% endfor %}</ul>{% endif %}
                         {% if result.normalized_report.detailed_results_truncated %}<p class="muted-note">Passage excerpts cover up to {{ result.normalized_report.detailed_result_limit }} matched sources. The matched source summary above may include more.</p>{% endif %}
                     </article>
@@ -65,15 +64,14 @@
                     <details class="panel-card">
                         <summary>Historical {% if result.provider == "turnitin_ai" %}Turnitin AI Writing{% elif result.provider == "turnitin_plagiarism" %}Turnitin Similarity{% elif result.provider == "gptzero_ai" %}GPTZero{% elif result.provider|slice:":10" == "originality" %}Originality.ai{% else %}{{ result.provider }}{% endif %} result (not used for current screening)</summary>
                         <p>Status: {% if result.error_code == "provider_retired" %}Retired before submission{% else %}{{ result.get_status_display }}{% endif %}</p>
-                        <p>Historical score: {% if result.score_percent != None %}{{ result.score_percent }}%{% else %}Not recorded{% endif %}</p>
                         {% if result.normalized_report.report_reference %}<p>Historical report reference: {{ result.normalized_report.report_reference }}</p>{% endif %}
-                        {% if result.normalized_report.flagged_passages %}<h5>Historical flagged passages</h5><ul>{% for passage in result.normalized_report.flagged_passages %}<li>{% if passage.text %}{{ passage.text }}{% else %}Passage at character {{ passage.start }}{% endif %}{% if passage.probability_percent %} · {{ passage.probability_percent }}%{% endif %}</li>{% endfor %}</ul>{% endif %}
+                        {% if result.normalized_report.flagged_passages %}<h5>Historical flagged passages</h5><ul>{% for passage in result.normalized_report.flagged_passages %}<li>{% if passage.text %}{{ passage.text }}{% else %}Passage at character {{ passage.start }}{% endif %}</li>{% endfor %}</ul>{% endif %}
                     </details>
                     {% endif %}
                 {% endfor %}
                 {% for previous_run in submission.screening_history %}
-                    {% if not forloop.first %}<details class="panel-card"><summary>Previous screening run · {{ previous_run.queued_at|date:"M j, Y H:i" }} · {{ previous_run.get_status_display }}</summary>
-                        {% for result in previous_run.provider_results.all %}<p><strong>{{ result.get_provider_display }}:</strong> {{ result.get_status_display }}{% if result.score_percent != None %} · {{ result.score_percent }}%{% endif %}{% if result.error_code == "provider_retired" %} · provider retired{% endif %}</p>{% endfor %}
+                    {% if not forloop.first %}<details class="panel-card"><summary>Previous project test: {% if previous_run.status == "screening_passed" %}Pass{% elif previous_run.status == "screening_failed" %}Fail{% else %}Pending{% endif %}</summary>
+                        <p>Project test: {% if previous_run.status == "screening_passed" %}Pass{% elif previous_run.status == "screening_failed" %}Fail{% else %}Pending{% endif %}</p>
                     </details>{% endif %}
                 {% endfor %}
             {% endif %}

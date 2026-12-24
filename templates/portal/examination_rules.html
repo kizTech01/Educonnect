@@ -13,7 +13,7 @@
 
 <section class="panel-card">
     <div class="panel-head"><h2>Separation rule</h2></div>
-    <p class="muted-note">Leave hall and session blank to set the institution default. A matching hall and session rule takes priority when an allocation is generated.</p>
+    <p class="muted-note">Choose “All halls (institution-wide)” to apply the rule to every hall. A hall-specific rule takes priority when an allocation is generated.</p>
     <form method="post" class="form-grid">{% csrf_token %}<input type="hidden" name="action" value="rule">
         {{ rule_form.as_p }}<button type="submit" class="primary-btn">Save seating rule</button>
     </form>

@@ -80,6 +80,8 @@ class ExaminationSeatingRulesForm(forms.ModelForm):
             self.fields["academic_session"].queryset = AcademicSession.objects.filter(institution_id=institution.pk).order_by("-is_current", "-name")
         self.fields["hall"].required = False
         self.fields["academic_session"].required = False
+        self.fields["hall"].empty_label = "All halls (institution-wide)"
+        self.fields["academic_session"].empty_label = "All sessions"
 
 
 class ExaminationConfigurationForm(forms.ModelForm):

@@ -457,13 +457,11 @@ def student_project_test_status(request, submission_id):
     elif run.status == ProjectScreeningRun.Status.FAILED:
         result = "Fail"
     else:
-        result = run.get_status_display()
+        result = "Pending"
     return JsonResponse({
         "status": run.status,
         "result": result,
         "active": active,
-        "combined_percent": str(run.combined_percent) if run.combined_percent is not None else None,
-        "threshold": run.policy_snapshot.get("combined_threshold"),
     })
 
 

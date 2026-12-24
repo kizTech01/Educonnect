@@ -9,7 +9,7 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from .examination_forms import ExaminationConfigurationForm, ExaminationHallForm
+from .examination_forms import ExaminationConfigurationForm, ExaminationHallForm, ExaminationSeatingRulesForm
 from .examination_services import (
     calculate_group_count,
     distribute_course_counts,
@@ -110,7 +110,7 @@ class ExaminationManagementTests(TestCase):
         self.assertEqual(hall.blocks.get(name="A").capacity, 6)
         self.assertEqual(hall.blocks.get(name="B").capacity, 4)
         seats = list(hall.seats.select_related("block").order_by("block__display_order", "row_number", "column_number"))
-        self.assertEqual([seat.seat_number for seat in seats], [f"{index:05d}" for index in range(1, 11)])
+        self.assertEqual([seat.seat_number for seat in seats], [f"{index:04d}" for index in range(1, 11)])
         self.assertEqual(
             [(seat.block.name, seat.row_number, seat.column_number) for seat in seats[:6]],
             [("A", 1, 1), ("A", 1, 2), ("A", 1, 3), ("A", 2, 1), ("A", 2, 2), ("A", 2, 3)],
@@ -163,7 +163,7 @@ class ExaminationManagementTests(TestCase):
         seats = list(hall.seats.select_related("block").filter(is_active=True).order_by(
             "block__display_order", "row_number", "column_number",
         ))
-        self.assertEqual([seat.seat_number for seat in seats], ["00001", "00002", "00003"])
+        self.assertEqual([seat.seat_number for seat in seats], ["0001", "0002", "0003"])
         self.assertEqual(seats[0].block.name, "B")
         self.assertEqual(seats[1].block.name, "A")
         self.assertEqual(seats[2].block.name, "A")
@@ -171,6 +171,13 @@ class ExaminationManagementTests(TestCase):
             {(seat.block.name, seat.row_number, seat.column_number): seat.pk for seat in seats},
             original_ids,
         )
+
+    def test_seat_numbers_use_capacity_digit_width_for_large_halls(self):
+        hall = ExaminationHall.objects.create(institution=self.institution, name="Large Hall")
+        save_hall_layout(hall, [{"name": "Main", "rows": 30, "columns": 50}])
+        self.assertEqual(hall.capacity, 1500)
+        self.assertEqual(hall.seats.order_by("seat_number").first().seat_number, "0001")
+        self.assertEqual(hall.seats.order_by("-seat_number").first().seat_number, "1500")
 
     def test_hall_admin_gets_visual_block_editor_without_json_controls(self):
         self.client.force_login(self.admin)
@@ -181,6 +188,35 @@ class ExaminationManagementTests(TestCase):
         self.assertNotContains(response, "Edit the layout data")
         self.assertNotContains(response, "exam-layout-json")
         self.assertNotContains(response, "Remove last row")
+
+    def test_hall_admin_cannot_view_or_edit_a_foreign_tenant_hall(self):
+        from .models import Institution
+
+        foreign_institution = Institution.objects.create(
+            name="Foreign Examination University", institution_code="FOREIGN-EXAM", email="foreign-exam@example.test",
+            subdomain="foreign-exam", status=Institution.Status.ACTIVE,
+        )
+        foreign_hall = ExaminationHall.objects.create(institution=foreign_institution, name="Foreign Hall")
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse("portal:exam-halls"))
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "Foreign Hall")
+        response = self.client.get(reverse("portal:exam-halls") + f"?edit={foreign_hall.pk}")
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.context["editing_hall"])
+
+    def test_seating_rules_offer_all_halls_and_filter_foreign_halls(self):
+        from .models import Institution
+
+        foreign_institution = Institution.objects.create(
+            name="Another Examination University", institution_code="ANOTHER-EXAM", email="another-exam@example.test",
+            subdomain="another-exam", status=Institution.Status.ACTIVE,
+        )
+        ExaminationHall.objects.create(institution=foreign_institution, name="Foreign Rules Hall")
+        rule_form = ExaminationSeatingRulesForm(institution=self.institution)
+        self.assertEqual(rule_form.fields["hall"].empty_label, "All halls (institution-wide)")
+        self.assertEqual(rule_form.fields["academic_session"].empty_label, "All sessions")
+        self.assertNotIn("Foreign Rules Hall", [hall.name for hall in rule_form.fields["hall"].queryset])
 
     def test_course_group_count_and_distribution_match_configured_limit(self):
         self.assertEqual(ExaminationConfiguration().courses_per_group, 6)
@@ -393,7 +429,7 @@ class ExaminationManagementTests(TestCase):
             institution=self.institution, period=period, course=course, venue_names=[hall.name],
         )
         generate_period_allocations(period, self.officer)
-        self.assertEqual(examination.allocations.get(student=student).seat.seat_number, "00001")
+        self.assertEqual(examination.allocations.get(student=student).seat.seat_number, "0001")
 
     def test_allocator_uses_generated_block_row_and_column_positions(self):
         hall = ExaminationHall.objects.create(institution=self.institution, name="Position Hall")
@@ -427,7 +463,7 @@ class ExaminationManagementTests(TestCase):
         course = self.make_course()
         student = self.make_student("active-seat-student", course, "STU-ACTIVE-SEAT")
         hall = self.make_hall(seat_numbers=["one", "two"])
-        hall.seats.filter(seat_number="00001").update(is_active=False)
+        hall.seats.filter(seat_number="0001").update(is_active=False)
         period = self.make_period()
         from .models import ScheduledExamination
 
@@ -436,7 +472,7 @@ class ExaminationManagementTests(TestCase):
         )
         generate_period_allocations(period, self.officer)
         allocation = examination.allocations.get(student=student)
-        self.assertEqual(allocation.seat.seat_number, "00002")
+        self.assertEqual(allocation.seat.seat_number, "0002")
         self.assertTrue(allocation.seat.is_active)
 
     def test_hall_layout_cannot_move_a_seat_used_by_a_published_upcoming_exam(self):

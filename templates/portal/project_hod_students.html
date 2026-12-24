@@ -18,20 +18,19 @@
         <article class="metric-card"><span>Screening failed or held</span><strong>{{ screening_held_count }}</strong></article>
     </div>
     <div class="table-wrap project-table-scroll" tabindex="0" role="region" aria-label="Project table. Scroll horizontally to view all columns."><table>
-        <thead><tr><th>Student</th><th>Programme / course</th><th>Supervisor</th><th>Topic</th><th>Screening</th><th>Combined score</th><th>Supervisor decision</th><th>Defence</th><th></th></tr></thead>
+        <thead><tr><th>Student</th><th>Programme / course</th><th>Supervisor</th><th>Topic</th><th>Screening result</th><th>Supervisor decision</th><th>Defence</th><th></th></tr></thead>
         <tbody>{% for row in project_enrollment_rows %}
             <tr>
                 <td><strong>{{ row.enrollment.student.full_name }}</strong><span class="table-cell-subtext">{{ row.enrollment.student.id_number|default:row.enrollment.student.username }}</span></td>
                 <td>{{ row.enrollment.programme.name|default:"—" }}<span class="table-cell-subtext">{{ row.enrollment.project_course.code }} · {{ row.enrollment.session.name }}</span></td>
                 <td>{{ row.assignment.supervisor.full_name|default:"Unassigned" }}</td>
                 <td>{{ row.enrollment.get_topic_status_display }}</td>
-                <td>{% if row.screening_run %}{{ row.screening_run.get_status_display }}{% else %}Not submitted{% endif %}</td>
-                <td>{% if row.screening_run.combined_percent != None %}{{ row.screening_run.combined_percent }}%{% else %}—{% endif %}</td>
+                <td>{% if row.screening_run.status == "screening_passed" %}Pass{% elif row.screening_run.status == "screening_failed" %}Fail{% elif row.screening_run %}Pending{% else %}Not submitted{% endif %}</td>
                 <td>{% if row.approval_state == "approved" %}<span class="status-pill success">Approve and complete</span>{% elif row.approval_state == "incomplete" %}<span class="status-pill warning">Approval but incomplete</span>{% elif row.approval_state == "rejected" %}<span class="status-pill warning">Rejected</span>{% elif row.approval_state == "awaiting_coordinator" %}<span class="status-pill success">Supervisor complete</span>{% elif row.approval_state == "awaiting_supervisor" %}<span class="status-pill warning">Awaiting supervisor</span>{% else %}<span class="muted-note">No final submission</span>{% endif %}</td>
                 <td>{% if row.defence_cleared %}<span class="status-pill success">Verified</span>{% else %}<span class="status-pill warning">Pending</span>{% endif %}</td>
                 <td>{% if project_coordinator_view %}<a class="ghost-btn small" href="{% url 'portal:project-coordinator-student-detail' row.enrollment.id %}">Review and approve</a>{% else %}<a class="ghost-btn small" href="{% url 'portal:project-hod-student-detail' row.enrollment.id %}">Review record</a>{% endif %}</td>
             </tr>
-        {% empty %}<tr><td colspan="9">No projects match this session and filter.</td></tr>{% endfor %}</tbody>
+        {% empty %}<tr><td colspan="8">No projects match this session and filter.</td></tr>{% endfor %}</tbody>
     </table></div>
 </section>
 {% endblock %}

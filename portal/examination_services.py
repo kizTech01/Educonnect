@@ -373,6 +373,7 @@ def save_hall_layout(hall, layout):
     desired_positions = {}
     horizontal_offset = 0
     seat_index = 0
+    seat_number_width = max(4, len(str(total_capacity)))
     for block_data in normalized_blocks:
         for row_number in range(1, block_data["rows"] + 1):
             for column_number in range(1, block_data["columns"] + 1):
@@ -381,7 +382,7 @@ def save_hall_layout(hall, layout):
                     "name": block_data["name"],
                     "row": row_number,
                     "column": column_number,
-                    "number": f"{seat_index:05d}",
+                    "number": f"{seat_index:0{seat_number_width}d}",
                     "x": horizontal_offset + column_number,
                 }
         horizontal_offset += block_data["columns"]

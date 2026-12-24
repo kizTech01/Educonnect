@@ -5,7 +5,7 @@
 {% block dashboard_content %}
 <section class="panel-card">
     <div class="panel-head"><h2>Lecture Halls</h2><span class="status-pill">Institution examination venues</span></div>
-    <p class="muted-note">Add one block for each section of seats in the hall. Seat numbers follow the block order.</p>
+    <p class="muted-note">Add one block for each section. Set rows and seats per row to define each block’s capacity; seat numbers are generated across the hall using a consistent digit width (for example, 0001–1500).</p>
     <form method="post" class="form-grid" id="exam-hall-form">
         {% csrf_token %}
         {% if editing_hall %}<input type="hidden" name="hall_id" value="{{ editing_hall.id }}">{% endif %}
@@ -88,12 +88,12 @@
   const renderPreview = () => {
     preview.replaceChildren();
     let nextSeatNumber = 1;
-    let totalCapacity = 0;
+    const totalCapacity = blocks.reduce((total, block) => total + Math.max(0, block.rows) * Math.max(0, block.columns), 0);
+    const seatNumberWidth = Math.max(4, String(totalCapacity).length);
     blocks.forEach((block, blockIndex) => {
       const rows = Math.max(0, block.rows);
       const columns = Math.max(0, block.columns);
       const blockCapacity = rows * columns;
-      totalCapacity += blockCapacity;
       const section = document.createElement("section");
       section.className = "hall-preview-block";
       const title = document.createElement("h4");
@@ -110,7 +110,7 @@
         for (let column = 1; column <= columns; column += 1) {
           const seat = document.createElement("span");
           seat.className = "hall-preview-seat";
-          seat.textContent = String(nextSeatNumber).padStart(5, "0");
+          seat.textContent = String(nextSeatNumber).padStart(seatNumberWidth, "0");
           seat.title = `Block ${block.name || blockIndex + 1}, row ${row}, column ${column}`;
           seats.append(seat);
           nextSeatNumber += 1;

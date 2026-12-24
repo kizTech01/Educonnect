@@ -505,7 +505,7 @@ class ProjectWorkflowTests(TestCase):
 
         response = self.client.get(url)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["result"], "Queued")
+        self.assertEqual(response.json()["result"], "Pending")
         self.assertTrue(response.json()["active"])
 
         run.status = ProjectScreeningRun.Status.PASSED
@@ -514,11 +514,31 @@ class ProjectWorkflowTests(TestCase):
         response = self.client.get(url)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["result"], "Pass")
-        self.assertEqual(response.json()["combined_percent"], "8.25")
+        self.assertNotIn("combined_percent", response.json())
+        self.assertNotIn("threshold", response.json())
         self.assertFalse(response.json()["active"])
+
+        run.status = ProjectScreeningRun.Status.FAILED
+        run.save(update_fields=["status"])
+        response = self.client.get(url)
+        self.assertEqual(response.json()["result"], "Fail")
 
         other_student = self.make_student("other-project-student")
         self.client.force_login(other_student)
+        self.assertEqual(self.client.get(url).status_code, 404)
+
+        foreign_institution = Institution.objects.create(
+            name="Foreign Project University", institution_code="FOREIGN-PRJ", email="foreign@example.test",
+            subdomain="foreign-prj",
+        )
+        foreign_department = Department.objects.create(
+            institution=foreign_institution, name="Foreign Projects", code="FPRJ",
+        )
+        foreign_student = User.objects.create_user(
+            username="foreign-project-student", password="pass1234", role=User.Role.STUDENT,
+            institution=foreign_institution, department=foreign_department,
+        )
+        self.client.force_login(foreign_student)
         self.assertEqual(self.client.get(url).status_code, 404)
 
     def test_project_alert_email_delivery_is_deduplicated_and_retries_failures(self):
