@@ -18,8 +18,7 @@ from .models import (
 class ExaminationHallForm(forms.ModelForm):
     layout = forms.CharField(
         required=False,
-        widget=forms.Textarea(attrs={"rows": 12, "spellcheck": "false", "class": "exam-layout-json"}),
-        help_text='Rows use JSON: [{"label":"Row 1","blocks":[{"name":"A","offset":0,"seats":["001","002"]}]}].',
+        widget=forms.HiddenInput(),
     )
 
     class Meta:
@@ -34,51 +33,39 @@ class ExaminationHallForm(forms.ModelForm):
         try:
             value = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise ValidationError(f"Seating layout JSON is invalid at line {exc.lineno}, column {exc.colno}.") from exc
-        if not isinstance(value, list) or len(value) > 50:
-            raise ValidationError("Provide a list with no more than 50 hall rows.")
-        all_numbers = set()
-        for row_index, row in enumerate(value, 1):
-            if not isinstance(row, dict) or not isinstance(row.get("blocks", []), list):
-                raise ValidationError(f"Row {row_index} must contain a blocks list.")
-            if len(row.get("blocks", [])) > 20:
-                raise ValidationError(f"Row {row_index} can contain no more than 20 seating blocks.")
-            for block_index, block in enumerate(row.get("blocks", []), 1):
-                if not isinstance(block, dict) or not isinstance(block.get("seats", []), list):
-                    raise ValidationError(f"Row {row_index}, block {block_index} must contain a seats list.")
-                try:
-                    offset = int(block.get("offset", (block_index - 1) * 5))
-                except (TypeError, ValueError) as exc:
-                    raise ValidationError(f"Row {row_index}, block {block_index} needs a numeric horizontal offset.") from exc
-                if not -1000 <= offset <= 1000:
-                    raise ValidationError(f"Row {row_index}, block {block_index} horizontal offset must be between -1,000 and 1,000.")
-                seen_columns = set()
-                for seat_index, seat in enumerate(block.get("seats", []), 1):
-                    if isinstance(seat, dict):
-                        number = str(seat.get("number", "")).strip()
-                        try:
-                            column = int(seat.get("column", seat_index))
-                        except (TypeError, ValueError) as exc:
-                            raise ValidationError(f"Row {row_index}, block {block_index}, seat {seat_index} needs a numeric column.") from exc
-                        if column < 1 or column > 2000:
-                            raise ValidationError(f"Row {row_index}, block {block_index}, seat {seat_index} column must be between 1 and 2,000.")
-                        if "active" in seat and not isinstance(seat["active"], bool):
-                            raise ValidationError(f"Row {row_index}, block {block_index}, seat {seat_index} availability must be true or false.")
-                    else:
-                        number = str(seat).strip()
-                        column = seat_index
-                    if not number or len(number) > 20:
-                        raise ValidationError(f"Row {row_index}, block {block_index}, seat {seat_index} needs a seat number of 1 to 20 characters.")
-                    folded = number.casefold()
-                    if folded in all_numbers:
-                        raise ValidationError(f"Seat number {number} is repeated. Every seat number must be unique within its hall.")
-                    all_numbers.add(folded)
-                    if column in seen_columns:
-                        raise ValidationError(f"Column {column} is repeated in row {row_index}, block {block_index}.")
-                    seen_columns.add(column)
-        if len(all_numbers) > 2000:
-            raise ValidationError("A hall can contain no more than 2,000 seats.")
-        return value
+            raise ValidationError("The seating arrangement could not be read. Review the block details and try again.") from exc
+        if not isinstance(value, list) or len(value) > 1000:
+            raise ValidationError("Add no more than 1,000 seating blocks to one hall.")
+        blocks = []
+        names = set()
+        total_capacity = 0
+        for index, block in enumerate(value, 1):
+            if not isinstance(block, dict):
+                raise ValidationError(f"Block {index} has invalid details.")
+            name = str(block.get("name", "")).strip()
+            if not name or len(name) > 60:
+                raise ValidationError(f"Block {index} needs a name of 1 to 60 characters.")
+            if name.casefold() in names:
+                raise ValidationError(f"Block name {name} is repeated. Each hall block needs a unique name.")
+            names.add(name.casefold())
+            raw_rows = block.get("rows")
+            raw_columns = block.get("columns")
+            if isinstance(raw_rows, bool) or isinstance(raw_columns, bool):
+                raise ValidationError(f"Block {name} needs whole-number row and column counts.")
+            if any(isinstance(raw, float) and not raw.is_integer() for raw in (raw_rows, raw_columns)):
+                raise ValidationError(f"Block {name} needs whole-number row and column counts.")
+            try:
+                rows = int(raw_rows)
+                columns = int(raw_columns)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError(f"Block {name} needs whole-number row and column counts.") from exc
+            if not 1 <= rows <= 32767 or not 1 <= columns <= 32767:
+                raise ValidationError(f"Block {name} must have between 1 and 32,767 rows and columns.")
+            total_capacity += rows * columns
+            if total_capacity > 99999:
+                raise ValidationError("A hall cannot contain more than 99,999 generated seats.")
+            blocks.append({"name": name, "rows": rows, "columns": columns})
+        return blocks
 
 
 class ExaminationSeatingRulesForm(forms.ModelForm):

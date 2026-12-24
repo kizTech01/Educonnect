@@ -89,12 +89,8 @@ class ExaminationManagementTests(TestCase):
 
     def make_hall(self, name="Hall A", rows=4, seat_numbers=None):
         hall = ExaminationHall.objects.create(institution=self.institution, name=name)
-        seat_numbers = seat_numbers or [f"{index * 3 + 1:03d}" for index in range(rows)]
-        layout = [
-            {"label": f"Row {index}", "blocks": [{"name": "A", "offset": 0, "seats": [number]}]}
-            for index, number in enumerate(seat_numbers, 1)
-        ]
-        save_hall_layout(hall, layout)
+        row_count = len(seat_numbers) if seat_numbers is not None else rows
+        save_hall_layout(hall, [{"name": "A", "rows": row_count, "columns": 1}])
         return hall
 
     def make_period(self, status=ExaminationPeriod.Status.APPROVED, *, exam_date=None, starts_at="08:00", ends_at="11:00"):
@@ -104,32 +100,87 @@ class ExaminationManagementTests(TestCase):
             starts_at=starts_at, ends_at=ends_at, status=status,
         )
 
-    def test_hall_supports_uneven_rows_blocks_and_active_capacity(self):
+    def test_hall_supports_independently_sized_blocks_and_generated_positions(self):
         hall = ExaminationHall.objects.create(institution=self.institution, name="MPH")
         save_hall_layout(hall, [
-            {"label": "Row 1", "blocks": [
-                {"name": "Left", "offset": 0, "seats": ["001", "002", "003"]},
-                {"name": "Centre", "offset": 6, "seats": ["004", "005"]},
-            ]},
-            {"label": "Row 2", "blocks": [{"name": "A", "offset": 0, "seats": [
-                {"number": "006", "column": 1, "active": False}, "007",
-            ]}]},
+            {"name": "A", "rows": 2, "columns": 3},
+            {"name": "B", "rows": 2, "columns": 2},
         ])
-        self.assertEqual(hall.capacity, 6)
-        self.assertEqual(hall.seats.filter(is_active=False).count(), 1)
-        self.assertEqual(hall.rows.count(), 2)
-        self.assertEqual(hall.rows.get(row_number=1).blocks.count(), 2)
+        self.assertEqual(hall.capacity, 10)
+        self.assertEqual(hall.blocks.get(name="A").capacity, 6)
+        self.assertEqual(hall.blocks.get(name="B").capacity, 4)
+        seats = list(hall.seats.select_related("block").order_by("block__display_order", "row_number", "column_number"))
+        self.assertEqual([seat.seat_number for seat in seats], [f"{index:05d}" for index in range(1, 11)])
+        self.assertEqual(
+            [(seat.block.name, seat.row_number, seat.column_number) for seat in seats[:6]],
+            [("A", 1, 1), ("A", 1, 2), ("A", 1, 3), ("A", 2, 1), ("A", 2, 2), ("A", 2, 3)],
+        )
 
-    def test_hall_form_rejects_duplicate_seat_numbers(self):
+        second_hall = ExaminationHall.objects.create(institution=self.institution, name="CBT Centre")
+        save_hall_layout(second_hall, [{"name": "Front", "rows": 1, "columns": 2}])
+        self.assertEqual(second_hall.capacity, 2)
+        self.assertEqual(hall.capacity, 10)
+
+    def test_hall_form_rejects_duplicate_block_names(self):
         form = ExaminationHallForm(data={
             "name": "Duplicate hall", "is_active": "on",
             "layout": json.dumps([
-                {"blocks": [{"name": "A", "seats": ["001"]}]},
-                {"blocks": [{"name": "A", "seats": ["001"]}]},
+                {"name": "A", "rows": 2, "columns": 3},
+                {"name": "a", "rows": 1, "columns": 2},
             ]),
         })
         self.assertFalse(form.is_valid())
         self.assertIn("repeated", str(form.errors["layout"]).lower())
+
+    def test_hall_form_rejects_invalid_dimensions_and_capacity(self):
+        invalid_rows = ExaminationHallForm(data={
+            "name": "Invalid hall", "is_active": "on",
+            "layout": json.dumps([{"name": "A", "rows": 0, "columns": 3}]),
+        })
+        self.assertFalse(invalid_rows.is_valid())
+        self.assertIn("rows and columns", str(invalid_rows.errors["layout"]).lower())
+
+        oversized = ExaminationHallForm(data={
+            "name": "Oversized hall", "is_active": "on",
+            "layout": json.dumps([{"name": "A", "rows": 1000, "columns": 100}]),
+        })
+        self.assertFalse(oversized.is_valid())
+        self.assertIn("99,999", str(oversized.errors["layout"]))
+
+    def test_hall_layout_reconciles_existing_seats_and_renumbers_in_block_order(self):
+        hall = ExaminationHall.objects.create(institution=self.institution, name="Sequence Hall")
+        original_layout = [
+            {"name": "A", "rows": 1, "columns": 2},
+            {"name": "B", "rows": 1, "columns": 1},
+        ]
+        save_hall_layout(hall, original_layout)
+        original_ids = {
+            (seat.block.name, seat.row_number, seat.column_number): seat.pk
+            for seat in hall.seats.select_related("block")
+        }
+
+        save_hall_layout(hall, [original_layout[1], original_layout[0]])
+        seats = list(hall.seats.select_related("block").filter(is_active=True).order_by(
+            "block__display_order", "row_number", "column_number",
+        ))
+        self.assertEqual([seat.seat_number for seat in seats], ["00001", "00002", "00003"])
+        self.assertEqual(seats[0].block.name, "B")
+        self.assertEqual(seats[1].block.name, "A")
+        self.assertEqual(seats[2].block.name, "A")
+        self.assertEqual(
+            {(seat.block.name, seat.row_number, seat.column_number): seat.pk for seat in seats},
+            original_ids,
+        )
+
+    def test_hall_admin_gets_visual_block_editor_without_json_controls(self):
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse("portal:exam-halls"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Add block")
+        self.assertContains(response, "hall-layout-preview")
+        self.assertNotContains(response, "Edit the layout data")
+        self.assertNotContains(response, "exam-layout-json")
+        self.assertNotContains(response, "Remove last row")
 
     def test_course_group_count_and_distribution_match_configured_limit(self):
         self.assertEqual(ExaminationConfiguration().courses_per_group, 6)
@@ -264,6 +315,11 @@ class ExaminationManagementTests(TestCase):
         )
         with self.assertRaisesMessage(ValidationError, "Capacity or seating separation rules"):
             generate_period_allocations(period, self.officer)
+        self.assertEqual(period.groups.count(), 0)
+        self.assertEqual(period.allocations.count(), 0)
+        from .models import ExaminationHallAssignment
+
+        self.assertFalse(ExaminationHallAssignment.objects.filter(examination__period=period).exists())
 
     def test_timetable_text_interpretation_extracts_courses_period_and_multiple_venues(self):
         course = self.make_course("CSC101")
@@ -301,13 +357,13 @@ class ExaminationManagementTests(TestCase):
             institution=self.institution, period=period, course=course, venue_names=[hall.name],
         )
         result = generate_period_allocations(period, self.officer)
-        allocations = list(examination.allocations.select_related("seat__block__row"))
+        allocations = list(examination.allocations.select_related("seat__block"))
         self.assertEqual(result["allocation_count"], 2)
         self.assertEqual(result["groups"], 1)
         self.assertEqual({allocation.student_id for allocation in allocations}, {student.pk for student in students})
         self.assertEqual(len({allocation.seat_id for allocation in allocations}), 2)
         numbers = sorted(int(allocation.seat.seat_number) for allocation in allocations)
-        rows = sorted(allocation.seat.block.row.row_number for allocation in allocations)
+        rows = sorted(allocation.seat.row_number for allocation in allocations)
         self.assertGreaterEqual(numbers[1] - numbers[0], 3)
         self.assertGreaterEqual(rows[1] - rows[0], 2)
 
@@ -337,7 +393,51 @@ class ExaminationManagementTests(TestCase):
             institution=self.institution, period=period, course=course, venue_names=[hall.name],
         )
         generate_period_allocations(period, self.officer)
-        self.assertEqual(examination.allocations.get(student=student).seat.seat_number, "027")
+        self.assertEqual(examination.allocations.get(student=student).seat.seat_number, "00001")
+
+    def test_allocator_uses_generated_block_row_and_column_positions(self):
+        hall = ExaminationHall.objects.create(institution=self.institution, name="Position Hall")
+        save_hall_layout(hall, [
+            {"name": "A", "rows": 1, "columns": 1},
+            {"name": "B", "rows": 2, "columns": 2},
+        ])
+        course = self.make_course()
+        student = self.make_student("position-student", course, "STU-POS")
+        period = self.make_period()
+        from .models import ScheduledExamination
+
+        examination = ScheduledExamination.objects.create(
+            institution=self.institution, period=period, course=course, venue_names=[hall.name],
+        )
+        generate_period_allocations(period, self.officer)
+        allocation = examination.allocations.get(student=student)
+        self.assertEqual(allocation.seat.block.hall_id, hall.pk)
+        self.assertEqual(
+            allocation.position_snapshot,
+            {
+                "block": allocation.seat.block.name,
+                "row": allocation.seat.row_number,
+                "column": allocation.seat.column_number,
+                "x": allocation.seat.block.horizontal_offset + allocation.seat.column_number,
+                "seat_number": allocation.seat.seat_number,
+            },
+        )
+
+    def test_inactive_generated_seat_is_not_allocated(self):
+        course = self.make_course()
+        student = self.make_student("active-seat-student", course, "STU-ACTIVE-SEAT")
+        hall = self.make_hall(seat_numbers=["one", "two"])
+        hall.seats.filter(seat_number="00001").update(is_active=False)
+        period = self.make_period()
+        from .models import ScheduledExamination
+
+        examination = ScheduledExamination.objects.create(
+            institution=self.institution, period=period, course=course, venue_names=[hall.name],
+        )
+        generate_period_allocations(period, self.officer)
+        allocation = examination.allocations.get(student=student)
+        self.assertEqual(allocation.seat.seat_number, "00002")
+        self.assertTrue(allocation.seat.is_active)
 
     def test_hall_layout_cannot_move_a_seat_used_by_a_published_upcoming_exam(self):
         course = self.make_course()
@@ -352,18 +452,8 @@ class ExaminationManagementTests(TestCase):
         generate_period_allocations(period, self.officer)
         publish_period_allocations(period, self.officer)
         allocated = student.exam_allocations.get(period=period).seat
-        moved_column = 2 if allocated.column_number == 1 else 1
-        with self.assertRaisesMessage(ValidationError, "published examination"):
-            save_hall_layout(hall, [{
-                "label": "Row 1",
-                "blocks": [{
-                    "name": "A", "offset": 0,
-                    "seats": [
-                        {"number": allocated.seat_number, "column": moved_column, "active": True},
-                        {"number": "002" if allocated.seat_number == "001" else "001", "column": 1 if moved_column == 2 else 2, "active": True},
-                    ],
-                }],
-            }])
+        with self.assertRaisesMessage(ValidationError, "published upcoming examination"):
+            save_hall_layout(hall, [{"name": "Renamed", "rows": 2, "columns": 1}])
 
     @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
     def test_publish_schedules_in_app_and_email_reminders_once(self):

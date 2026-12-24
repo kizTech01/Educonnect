@@ -1266,7 +1266,11 @@ def sidebar_links(request):
     if selected_role in {User.Role.HOD, User.Role.EXAM_OFFICER}:
         links.append({"label": "Profile", "url_name": "portal:profile"})
         links.insert(-1, {"label": "EduConnect AI", "url_name": "portal:ai-assistant"})
-    if request.user.is_authenticated:
+    is_project_coordinator = request.user.is_authenticated and ProjectCoordinatorAssignment.all_objects.filter(
+        institution_id=request.user.institution_id,
+        lecturer=request.user,
+    ).exists()
+    if request.user.is_authenticated and not request.user.has_role(User.Role.HOD) and not is_project_coordinator:
         links.insert(-1, {"label": "Project documents", "url_name": "portal:project-documents"})
     resolved_links = []
     for item in links:

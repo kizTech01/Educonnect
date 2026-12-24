@@ -46,10 +46,10 @@
     {% for layout in hall_layouts %}
         <article class="exam-course-card">
             <h3>{{ layout.assignment.examination.course.code }} · Group {{ layout.assignment.group.number }} · {{ layout.assignment.hall.name }}</h3>
-            {% for row in layout.rows %}<div class="exam-seatmap-row"><strong>{{ row.label }}</strong>
-                {% for block in row.blocks %}<div class="exam-seatmap-block" style="margin-left:{{ block.offset|add:0 }}px"><small>{{ block.name }}</small>
-                    {% for seat in block.seats %}<span class="exam-seatmap-seat {% if not seat.active %}unavailable{% elif seat.occupied %}occupied{% else %}available{% endif %}">{{ seat.number }}{% if seat.student_label %}<small>{{ seat.student_label }}</small>{% endif %}</span>{% endfor %}
-                </div>{% endfor %}
+            {% for block in layout.blocks %}<div class="exam-seatmap-block"><h4>Block {{ block.name }}</h4>
+                {% for row in block.rows %}<div class="exam-seatmap-row"><strong>Row {{ row.number }}</strong><div class="exam-seatmap-seats">
+                    {% for seat in row.seats %}<span class="exam-seatmap-seat {% if seat.missing or not seat.active %}unavailable{% elif seat.occupied %}occupied{% else %}available{% endif %}">{{ seat.number }}{% if seat.student_label %}<small>{{ seat.student_label }}</small>{% endif %}</span>{% endfor %}
+                </div></div>{% endfor %}
             </div>{% empty %}<p class="muted-note">No seat layout has been registered for this hall.</p>{% endfor %}
         </article>
     {% endfor %}
@@ -59,10 +59,10 @@
 {% if allocations %}<section class="panel-card">
     <div class="panel-head"><h2>Student allocations</h2></div>
     <div class="table-wrap"><table><thead><tr><th>Student</th><th>Course</th><th>Group</th><th>Venue</th><th>Seat</th><th>Status</th></tr></thead><tbody>
-        {% for allocation in allocations %}<tr><td>{{ allocation.student.full_name }} <span class="muted-note">{{ allocation.student.id_number|default:allocation.student.username }}</span></td><td>{{ allocation.examination.course.code }}</td><td>{{ allocation.hall_assignment.group.number }}</td><td>{{ allocation.hall_assignment.hall.name }}</td><td>{% if allocation.seat %}{{ allocation.seat.seat_number }}{% else %}No physical seat allocation{% endif %}</td><td>{% if allocation.is_published %}Published{% else %}Draft{% endif %}</td></tr>{% endfor %}
+        {% for allocation in allocations %}<tr><td>{{ allocation.student.full_name }} <span class="muted-note">{{ allocation.student.id_number|default:allocation.student.username }}</span></td><td>{{ allocation.examination.course.code }}</td><td>{{ allocation.hall_assignment.group.number }}</td><td>{{ allocation.hall_assignment.hall.name }}</td><td>{{ allocation.assigned_seat_number|default:"No physical seat allocation" }}</td><td>{% if allocation.is_published %}Published{% else %}Draft{% endif %}</td></tr>{% endfor %}
     </tbody></table></div>
 </section>{% endif %}
 
 {% if audits %}<section class="panel-card"><div class="panel-head"><h2>Allocation history</h2></div><ul>{% for event in audits %}<li>{{ event.created_at|date:"d M Y H:i" }} — {{ event.get_action_display|default:event.action }}{% if event.actor %} by {{ event.actor.full_name }}{% endif %}{% if event.reason %}: {{ event.reason }}{% endif %}</li>{% endfor %}</ul></section>{% endif %}
-<style>.exam-course-card{padding:1rem 0;border-bottom:1px solid #e2e8e3}.exam-course-card:last-child{border-bottom:0}.exam-seatmap-row{display:flex;align-items:flex-start;gap:.7rem;overflow-x:auto;padding:.55rem 0;border-top:1px solid #edf0ed}.exam-seatmap-row>strong{min-width:4.5rem}.exam-seatmap-block{display:flex;align-items:center;gap:.25rem;padding:.35rem;border:1px dashed #a7b6aa;border-radius:8px}.exam-seatmap-block>small{margin-right:.2rem}.exam-seatmap-seat{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;min-width:2.8rem;min-height:2.1rem;padding:.25rem;border-radius:6px;font-size:.78rem}.exam-seatmap-seat small{font-size:.6rem;max-width:5rem;overflow:hidden;text-overflow:ellipsis}.exam-seatmap-seat.available{background:#e7f3ea;color:#17442a}.exam-seatmap-seat.occupied{background:#fff0c8;color:#6b4a00}.exam-seatmap-seat.unavailable{background:#eceeed;color:#6d7470}</style>
+<style>.exam-course-card{padding:1rem 0;border-bottom:1px solid #e2e8e3}.exam-course-card:last-child{border-bottom:0}.exam-seatmap-block{margin:.7rem 0;padding:.65rem;border:1px dashed #a7b6aa;border-radius:8px;overflow-x:auto}.exam-seatmap-block h4{margin:.1rem 0 .5rem}.exam-seatmap-row{display:flex;align-items:flex-start;gap:.7rem;padding:.45rem 0;border-top:1px solid #edf0ed}.exam-seatmap-row>strong{min-width:4.5rem}.exam-seatmap-seats{display:flex;gap:.25rem}.exam-seatmap-seat{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;min-width:2.8rem;min-height:2.1rem;padding:.25rem;border-radius:6px;font-size:.78rem}.exam-seatmap-seat small{font-size:.6rem;max-width:5rem;overflow:hidden;text-overflow:ellipsis}.exam-seatmap-seat.available{background:#e7f3ea;color:#17442a}.exam-seatmap-seat.occupied{background:#fff0c8;color:#6b4a00}.exam-seatmap-seat.unavailable{background:#eceeed;color:#6d7470}</style>
 {% endblock %}

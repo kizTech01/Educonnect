@@ -64,19 +64,10 @@ def _form_errors(form):
 
 
 def _layout_data(hall):
-    data = []
-    for row in hall.rows.prefetch_related("blocks__seats").order_by("display_order", "row_number"):
-        blocks = []
-        for block in row.blocks.order_by("display_order", "name"):
-            seats = [
-                {"number": seat.seat_number, "column": seat.column_number, "active": seat.is_active}
-                for seat in block.seats.order_by("display_order", "column_number")
-            ]
-            if seats:
-                blocks.append({"name": block.name, "offset": block.horizontal_offset, "seats": seats})
-        if blocks:
-            data.append({"label": row.label or f"Row {row.row_number}", "blocks": blocks})
-    return data
+    return [
+        {"name": block.name, "rows": block.row_count, "columns": block.column_count}
+        for block in hall.blocks.filter(is_active=True).order_by("display_order", "pk")
+    ]
 
 
 @role_required(User.Role.ADMIN)
@@ -126,10 +117,10 @@ def examination_halls(request):
         else:
             messages.error(request, _form_errors(form))
     halls = ExaminationHall.objects.filter(institution_id=institution_id).annotate(
-        total_seats=Count("seats", distinct=True),
-        active_seats=Count("seats", filter=Q(seats__is_active=True), distinct=True),
-        inactive_seats=Count("seats", filter=Q(seats__is_active=False), distinct=True),
-        row_count=Count("rows", distinct=True),
+        total_seats=Count("seats", filter=Q(seats__block__is_active=True), distinct=True),
+        active_seats=Count("seats", filter=Q(seats__is_active=True, seats__block__is_active=True), distinct=True),
+        inactive_seats=Count("seats", filter=Q(seats__is_active=False, seats__block__is_active=True), distinct=True),
+        block_count=Count("blocks", filter=Q(blocks__is_active=True), distinct=True),
         occupied_seats=Count("seats__allocations", filter=Q(
             seats__allocations__period__status=ExaminationPeriod.Status.PUBLISHED,
             seats__allocations__period__exam_date=timezone.localdate(),
@@ -509,7 +500,7 @@ def examination_period_detail(request, period_id):
         institution_id=request.user.institution_id,
         examination__in=examinations,
     ).select_related("examination__course", "group", "hall").prefetch_related(
-        "hall__rows__blocks__seats",
+        "hall__blocks__seats",
     ).order_by("examination__course__code", "group__number", "hall__name")
     occupied_by_seat = {
         allocation.seat_id: allocation
@@ -520,28 +511,34 @@ def examination_period_detail(request, period_id):
     }
     hall_layouts = []
     for assignment in visible_assignments:
-        rendered_rows = []
-        for row in assignment.hall.rows.all():
-            rendered_blocks = []
-            for block in row.blocks.all():
+        rendered_blocks = []
+        for block in assignment.hall.blocks.all():
+            if not block.is_active:
+                continue
+            seats_by_position = {
+                (seat.row_number, seat.column_number): seat
+                for seat in block.seats.all()
+            }
+            rendered_rows = []
+            for row_number in range(1, block.row_count + 1):
                 rendered_seats = []
-                for seat in block.seats.all():
-                    occupant = occupied_by_seat.get(seat.pk)
+                for column_number in range(1, block.column_count + 1):
+                    seat = seats_by_position.get((row_number, column_number))
+                    occupant = occupied_by_seat.get(seat.pk) if seat else None
                     own_assignment = occupant and occupant.hall_assignment_id == assignment.pk
                     rendered_seats.append({
-                        "number": seat.seat_number,
-                        "active": seat.is_active,
+                        "number": occupant.assigned_seat_number if occupant else seat.seat_number if seat else "—",
+                        "active": bool(seat and seat.is_active),
                         "occupied": bool(occupant),
+                        "missing": seat is None,
                         "student_label": (
                             occupant.student.id_number or occupant.student.full_name
                             if own_assignment else ""
                         ),
                     })
-                if rendered_seats:
-                    rendered_blocks.append({"name": block.name, "offset": block.horizontal_offset, "seats": rendered_seats})
-            if rendered_blocks:
-                rendered_rows.append({"label": row.label or f"Row {row.row_number}", "blocks": rendered_blocks})
-        hall_layouts.append({"assignment": assignment, "rows": rendered_rows})
+                rendered_rows.append({"number": row_number, "seats": rendered_seats})
+            rendered_blocks.append({"name": block.name, "rows": rendered_rows})
+        hall_layouts.append({"assignment": assignment, "blocks": rendered_blocks})
     audits = period.audit_events.select_related("actor")[:20]
     return render(request, "portal/examination_period_detail.html", dashboard_context(
         request, "Examination Period", period=period, examinations=examinations, allocations=allocations,
@@ -617,7 +614,7 @@ def download_daily_exam_card(request, card_id):
             "course_title": allocation.examination.title,
             "venue": allocation.hall_assignment.hall.name,
             "group": str(allocation.hall_assignment.group.number),
-            "seat_number": allocation.seat.seat_number if allocation.seat_id else "NO PHYSICAL SEAT ALLOCATION",
+            "seat_number": allocation.assigned_seat_number or "NO PHYSICAL SEAT ALLOCATION",
         })
     user = request.user
     department = user.department.name if user.department_id else "-"

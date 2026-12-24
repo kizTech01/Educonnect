@@ -5,8 +5,8 @@
 {% block dashboard_content %}
 <section class="panel-card">
     <div class="panel-head"><h2>Lecture Halls</h2><span class="status-pill">Institution examination venues</span></div>
-    <p class="muted-note">Configure each hall once. Rows and seating blocks can have different seat counts and positions.</p>
-    <form method="post" class="form-grid">
+    <p class="muted-note">Add one block for each section of seats in the hall. Seat numbers follow the block order.</p>
+    <form method="post" class="form-grid" id="exam-hall-form">
         {% csrf_token %}
         {% if editing_hall %}<input type="hidden" name="hall_id" value="{{ editing_hall.id }}">{% endif %}
         <input type="hidden" name="action" value="save">
@@ -14,23 +14,11 @@
         <label>Notes {{ form.notes }}</label>
         <label class="inline-check">{{ form.is_active }} Hall is active</label>
         <div class="exam-layout-editor">
-            <div class="panel-head"><h3>Seating arrangement</h3><span class="muted-note">Changes are saved with the hall.</span></div>
-            <div class="exam-layout-tools">
-                <button type="button" class="ghost-btn small" data-layout-action="add-row">Add row</button>
-                <button type="button" class="ghost-btn small" data-layout-action="remove-row">Remove last row</button>
-                <button type="button" class="ghost-btn small" data-layout-action="add-block">Add block</button>
-                <button type="button" class="ghost-btn small" data-layout-action="remove-block">Remove last block</button>
-                <button type="button" class="ghost-btn small" data-layout-action="add-seat">Add seat</button>
-                <button type="button" class="ghost-btn small" data-layout-action="remove-seat">Remove last seat</button>
-                <button type="button" class="ghost-btn small" data-layout-action="move-block-left">Move last block left</button>
-                <button type="button" class="ghost-btn small" data-layout-action="move-block-right">Move last block right</button>
-                <button type="button" class="ghost-btn small" data-layout-action="move-seat-left">Move selected seat left</button>
-                <button type="button" class="ghost-btn small" data-layout-action="move-seat-right">Move selected seat right</button>
-                <button type="button" class="ghost-btn small" data-layout-action="toggle-seat">Toggle selected seat</button>
-            </div>
-            <p class="muted-note">Select a seat in the preview to toggle its availability. Use “Move last block” to shift its horizontal position.</p>
+            <div class="panel-head"><div><h3>Seating blocks</h3><p class="muted-note">Set the name, number of rows, and seats in each row.</p></div><button type="button" class="ghost-btn small" id="add-seat-block">Add block</button></div>
+            {{ form.layout }}
+            <div id="seat-block-editor" class="seat-block-editor" aria-live="polite"></div>
+            <div class="seat-layout-summary"><strong>Total hall capacity</strong><span id="hall-seat-capacity">0 seats</span></div>
             <div id="hall-layout-preview" class="hall-layout-preview" aria-live="polite"></div>
-            <details><summary>Edit the layout data</summary>{{ form.layout }}<small>{{ form.layout.help_text }}</small></details>
             {% if form.layout.errors %}<p class="form-error">{{ form.layout.errors }}</p>{% endif %}
         </div>
         <button type="submit" class="primary-btn">Save hall and layout</button>
@@ -46,7 +34,7 @@
             <tr>
                 <td><strong>{{ hall.name }}</strong>{% if hall.notes %}<br><span class="muted-note">{{ hall.notes|truncatechars:100 }}</span>{% endif %}</td>
                 <td>{{ hall.total_seats }}</td><td>{{ hall.active_seats }}</td><td>{{ hall.inactive_seats }}</td><td>{{ hall.occupied_seats }}</td>
-                <td>{% if hall.active_seats and hall.row_count %}<span class="status-pill success">Configured</span>{% else %}<span class="status-pill warning">Needs seating layout</span>{% endif %}</td>
+                <td>{% if hall.active_seats and hall.block_count %}<span class="status-pill success">{{ hall.block_count }} block{{ hall.block_count|pluralize }}</span>{% else %}<span class="status-pill warning">Needs seating layout</span>{% endif %}</td>
                 <td>{% if hall.is_active %}<span class="status-pill success">Active</span>{% else %}<span class="status-pill warning">Inactive</span>{% endif %}</td>
                 <td><a class="ghost-btn small" href="?edit={{ hall.id }}">Edit layout</a>
                     <form method="post" class="inline-form">{% csrf_token %}<input type="hidden" name="hall_id" value="{{ hall.id }}"><input type="hidden" name="action" value="toggle"><button class="ghost-btn small" type="submit">{% if hall.is_active %}Deactivate{% else %}Activate{% endif %}</button></form>
@@ -57,49 +45,180 @@
 </section>
 
 <style>
-.exam-layout-editor{grid-column:1/-1;border:1px solid #d9e2dc;border-radius:12px;padding:1rem}.exam-layout-tools{display:flex;flex-wrap:wrap;gap:.45rem;margin:.8rem 0}.hall-layout-preview{display:flex;flex-direction:column;gap:.8rem;overflow-x:auto}.hall-preview-row{display:flex;gap:1rem;align-items:center;padding:.6rem;border-bottom:1px solid #e4e9e6}.hall-preview-row>strong{min-width:5rem}.hall-preview-block{display:flex;gap:.35rem;align-items:center;padding:.45rem;border:1px dashed #9aaa9f;border-radius:8px}.hall-preview-seat{min-width:2.6rem;padding:.45rem .3rem;border:1px solid #28734c;border-radius:6px;background:#e9f4ed;color:#163e28;cursor:pointer}.hall-preview-seat.unavailable{background:#f6eded;border-color:#a66;color:#855}.hall-preview-seat.selected{outline:3px solid #d69b27}.inline-form{display:inline}.form-error{color:#a21d1d}
+.exam-layout-editor{grid-column:1/-1;border:1px solid #d9e2dc;border-radius:12px;padding:1rem}.exam-layout-editor>p.muted-note{display:none}.seat-block-editor{display:grid;gap:.8rem}.seat-block-card{border:1px solid #d9e2dc;border-radius:10px;padding:.8rem}.seat-block-head{display:flex;align-items:center;justify-content:space-between;gap:.6rem}.seat-block-head h4{margin:0}.seat-block-actions{display:flex;gap:.35rem}.seat-block-fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.7rem;margin-top:.7rem}.seat-block-fields label{display:grid;gap:.25rem}.seat-block-capacity{margin:.65rem 0 0}.seat-layout-summary{display:flex;justify-content:space-between;gap:1rem;margin:1rem 0;padding:.8rem;border-radius:8px;background:#eef4ef}.hall-layout-preview{display:grid;gap:1rem;overflow-x:auto}.hall-preview-block{min-width:max-content;padding:.8rem;border:1px solid #d9e2dc;border-radius:10px}.hall-preview-block h4{margin:0 0 .6rem}.hall-preview-row{display:flex;align-items:center;gap:.5rem;margin:.25rem 0}.hall-preview-row>strong{min-width:4.5rem}.hall-preview-seats{display:grid;gap:.25rem}.hall-preview-seat{display:grid;place-items:center;min-width:3rem;min-height:2.1rem;padding:.2rem;border:1px solid #28734c;border-radius:5px;background:#e9f4ed;color:#163e28;font-size:.72rem}.inline-form{display:inline}.form-error{color:#a21d1d}@media(max-width:640px){.seat-block-fields{grid-template-columns:1fr}.seat-layout-summary{align-items:flex-start;flex-direction:column}.seat-block-head{align-items:flex-start;flex-direction:column}}
 </style>
 <script>
 (() => {
+  const form = document.getElementById("exam-hall-form");
   const input = document.getElementById("{{ form.layout.id_for_label }}");
+  const editor = document.getElementById("seat-block-editor");
   const preview = document.getElementById("hall-layout-preview");
-  if (!input || !preview) return;
-  let selectedSeat = null;
-  const parse = () => { try { const value = JSON.parse(input.value || "[]"); return Array.isArray(value) ? value : []; } catch (_) { return []; } };
-  const save = value => { input.value = JSON.stringify(value, null, 2); render(); };
-  const render = () => {
-    preview.replaceChildren(); const rows = parse();
-    rows.forEach((row, ri) => {
-      const rowBox = document.createElement("div"); rowBox.className = "hall-preview-row";
-      const title = document.createElement("strong"); title.textContent = row.label || `Row ${ri + 1}`; rowBox.append(title);
-      (row.blocks || []).forEach((block, bi) => {
-        const blockBox = document.createElement("div"); blockBox.className = "hall-preview-block"; blockBox.style.marginLeft = `${Math.max(0, Number(block.offset || 0) * 3)}px`;
-        const label = document.createElement("small"); label.textContent = block.name || `Block ${bi + 1}`; blockBox.append(label);
-        (block.seats || []).forEach((seat, si) => {
-          const data = typeof seat === "string" ? {number: seat, active: true} : seat;
-          const button = document.createElement("button"); button.type = "button"; button.className = `hall-preview-seat${data.active === false ? " unavailable" : ""}${selectedSeat && selectedSeat.ri === ri && selectedSeat.bi === bi && selectedSeat.si === si ? " selected" : ""}`; button.textContent = data.number || "?";
-          button.title = data.active === false ? "Unavailable seat (click to activate)" : "Available seat (click to deactivate)";
-          button.addEventListener("click", () => { selectedSeat = {ri, bi, si}; render(); });
-          blockBox.append(button);
-        }); rowBox.append(blockBox);
-      }); preview.append(rowBox);
-    });
-    if (!rows.length) { const note = document.createElement("p"); note.className = "muted-note"; note.textContent = "Add a row and seats to preview the hall."; preview.append(note); }
+  const capacityLabel = document.getElementById("hall-seat-capacity");
+  const addButton = document.getElementById("add-seat-block");
+  if (!form || !input || !editor || !preview || !capacityLabel || !addButton) return;
+
+  let blocks = [];
+  try {
+    const parsed = JSON.parse(input.value || "[]");
+    if (Array.isArray(parsed)) blocks = parsed.map(block => ({
+      name: String(block.name || ""),
+      rows: Number(block.rows) || 1,
+      columns: Number(block.columns) || 1,
+    }));
+  } catch (_) {}
+
+  const nextName = () => {
+    const names = new Set(blocks.map(block => block.name.trim().toLowerCase()));
+    for (let index = 0; index < 26; index += 1) {
+      const name = String.fromCharCode(65 + index);
+      if (!names.has(name.toLowerCase())) return name;
+    }
+    return `Block ${blocks.length + 1}`;
   };
-  document.querySelectorAll("[data-layout-action]").forEach(button => button.addEventListener("click", () => {
-    const rows = parse(); let row = rows[rows.length - 1];
-    if (button.dataset.layoutAction === "add-row") rows.push({label:`Row ${rows.length + 1}`, blocks:[{name:"A", offset:0, seats:[]}]});
-    if (button.dataset.layoutAction === "remove-row" && rows.length) rows.pop();
-    if (button.dataset.layoutAction === "add-block") { if (!row) { row={label:"Row 1",blocks:[]}; rows.push(row); } row.blocks.push({name:String.fromCharCode(65 + row.blocks.length),offset:row.blocks.length * 5,seats:[]}); }
-    if (button.dataset.layoutAction === "remove-block" && row && row.blocks.length) row.blocks.pop();
-    if (button.dataset.layoutAction === "add-seat") { if (!row) { row={label:"Row 1",blocks:[{name:"A",offset:0,seats:[]}]}; rows.push(row); } if (!row.blocks.length) row.blocks.push({name:"A",offset:0,seats:[]}); const block=row.blocks[row.blocks.length-1]; let max=0; rows.forEach(r=>(r.blocks||[]).forEach(b=>(b.seats||[]).forEach(s=>{const n=Number(String(typeof s==="string"?s:s.number).match(/\d+/)?.[0]||0);max=Math.max(max,n)}))); block.seats.push({number:String(max+1).padStart(3,"0"),column:block.seats.length+1,active:true}); }
-    if (button.dataset.layoutAction === "remove-seat" && row && row.blocks.length) row.blocks[row.blocks.length-1].seats.pop();
-    if ((button.dataset.layoutAction === "move-block-left" || button.dataset.layoutAction === "move-block-right") && row && row.blocks.length) { const block=row.blocks[row.blocks.length-1]; block.offset=Number(block.offset||0)+(button.dataset.layoutAction === "move-block-right" ? 1 : -1); }
-    if (button.dataset.layoutAction === "toggle-seat" && selectedSeat) { const entry=rows[selectedSeat.ri].blocks[selectedSeat.bi].seats[selectedSeat.si]; if(typeof entry==="string") rows[selectedSeat.ri].blocks[selectedSeat.bi].seats[selectedSeat.si]={number:entry,column:selectedSeat.si+1,active:false}; else entry.active=entry.active===false; }
-    if ((button.dataset.layoutAction === "move-seat-left" || button.dataset.layoutAction === "move-seat-right") && selectedSeat) { const block=rows[selectedSeat.ri].blocks[selectedSeat.bi]; const seats=block.seats; const current=seats[selectedSeat.si]; const currentData=typeof current==="string"?{number:current,column:selectedSeat.si+1,active:true}:current; const delta=button.dataset.layoutAction==="move-seat-right"?1:-1; const targetColumn=Math.max(1,Number(currentData.column||selectedSeat.si+1)+delta); const peerIndex=seats.findIndex((item,index)=>index!==selectedSeat.si&&Number((typeof item==="string"?index+1:item.column)||index+1)===targetColumn); const peer=peerIndex>=0?seats[peerIndex]:null; if(peerIndex>=0){const peerData=typeof peer==="string"?{number:peer,column:peerIndex+1,active:true}:peer; peerData.column=currentData.column||selectedSeat.si+1; seats[peerIndex]=peerData;} currentData.column=targetColumn; seats[selectedSeat.si]=currentData; }
-    save(rows);
-  }));
-  input.addEventListener("input", render); render();
+
+  const readEditor = () => {
+    blocks = [...editor.querySelectorAll("[data-seat-block]")].map(card => ({
+      name: card.querySelector("[data-block-name]").value.trim(),
+      rows: Number(card.querySelector("[data-block-rows]").value) || 0,
+      columns: Number(card.querySelector("[data-block-columns]").value) || 0,
+    }));
+    input.value = JSON.stringify(blocks);
+  };
+
+  const renderPreview = () => {
+    preview.replaceChildren();
+    let nextSeatNumber = 1;
+    let totalCapacity = 0;
+    blocks.forEach((block, blockIndex) => {
+      const rows = Math.max(0, block.rows);
+      const columns = Math.max(0, block.columns);
+      const blockCapacity = rows * columns;
+      totalCapacity += blockCapacity;
+      const section = document.createElement("section");
+      section.className = "hall-preview-block";
+      const title = document.createElement("h4");
+      title.textContent = `Block ${block.name || blockIndex + 1}: ${rows} rows × ${columns} columns · ${blockCapacity} seats`;
+      section.append(title);
+      for (let row = 1; row <= rows; row += 1) {
+        const rowBox = document.createElement("div");
+        rowBox.className = "hall-preview-row";
+        const rowLabel = document.createElement("strong");
+        rowLabel.textContent = `Row ${row}`;
+        const seats = document.createElement("div");
+        seats.className = "hall-preview-seats";
+        seats.style.gridTemplateColumns = `repeat(${columns}, minmax(3rem, auto))`;
+        for (let column = 1; column <= columns; column += 1) {
+          const seat = document.createElement("span");
+          seat.className = "hall-preview-seat";
+          seat.textContent = String(nextSeatNumber).padStart(5, "0");
+          seat.title = `Block ${block.name || blockIndex + 1}, row ${row}, column ${column}`;
+          seats.append(seat);
+          nextSeatNumber += 1;
+        }
+        rowBox.append(rowLabel, seats);
+        section.append(rowBox);
+      }
+      preview.append(section);
+    });
+    capacityLabel.textContent = `${totalCapacity.toLocaleString()} seat${totalCapacity === 1 ? "" : "s"}`;
+    capacityLabel.classList.toggle("form-error", totalCapacity > 99999);
+    if (!blocks.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted-note";
+      empty.textContent = "Add a block to preview this hall’s seating layout.";
+      preview.append(empty);
+    }
+  };
+
+  const makeInput = (labelText, key, value, type) => {
+    const label = document.createElement("label");
+    label.textContent = labelText;
+    const field = document.createElement("input");
+    field.type = type;
+    field.dataset[key] = "";
+    field.required = true;
+    if (type === "number") {
+      field.min = "1";
+      field.max = "32767";
+      field.step = "1";
+    } else {
+      field.maxLength = 60;
+    }
+    field.value = value;
+    label.append(field);
+    return label;
+  };
+
+  const renderEditor = () => {
+    editor.replaceChildren();
+    blocks.forEach((block, index) => {
+      const card = document.createElement("section");
+      card.className = "seat-block-card";
+      card.dataset.seatBlock = "";
+      const head = document.createElement("div");
+      head.className = "seat-block-head";
+      const title = document.createElement("h4");
+      title.textContent = `Block ${index + 1}`;
+      const actions = document.createElement("div");
+      actions.className = "seat-block-actions";
+      [["↑", "up", "Move block up"], ["↓", "down", "Move block down"], ["Remove", "remove", "Remove block"]].forEach(([label, action, accessibleLabel]) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "ghost-btn small";
+        button.textContent = label;
+        button.setAttribute("aria-label", `${accessibleLabel}: ${block.name || index + 1}`);
+        button.dataset.blockAction = action;
+        button.disabled = (action === "up" && index === 0) || (action === "down" && index === blocks.length - 1);
+        actions.append(button);
+      });
+      head.append(title, actions);
+      const fields = document.createElement("div");
+      fields.className = "seat-block-fields";
+      fields.append(
+        makeInput("Block name", "blockName", block.name, "text"),
+        makeInput("Rows", "blockRows", block.rows, "number"),
+        makeInput("Seats per row", "blockColumns", block.columns, "number"),
+      );
+      const capacity = document.createElement("p");
+      capacity.className = "muted-note seat-block-capacity";
+      capacity.textContent = `Capacity: ${(block.rows * block.columns).toLocaleString()} seats`;
+      card.append(head, fields, capacity);
+      editor.append(card);
+    });
+    readEditor();
+    renderPreview();
+  };
+
+  editor.addEventListener("input", () => {
+    readEditor();
+    editor.querySelectorAll("[data-seat-block]").forEach(card => {
+      const rows = Number(card.querySelector("[data-block-rows]").value) || 0;
+      const columns = Number(card.querySelector("[data-block-columns]").value) || 0;
+      card.querySelector(".seat-block-capacity").textContent = `Capacity: ${(rows * columns).toLocaleString()} seats`;
+    });
+    renderPreview();
+  });
+
+  editor.addEventListener("click", event => {
+    const button = event.target.closest("[data-block-action]");
+    if (!button) return;
+    readEditor();
+    const card = button.closest("[data-seat-block]");
+    const index = [...editor.querySelectorAll("[data-seat-block]")].indexOf(card);
+    const [block] = blocks.splice(index, 1);
+    if (button.dataset.blockAction === "up") blocks.splice(index - 1, 0, block);
+    if (button.dataset.blockAction === "down") blocks.splice(index + 1, 0, block);
+    if (button.dataset.blockAction === "remove") blocks.splice(index, 0);
+    renderEditor();
+  });
+
+  addButton.addEventListener("click", () => {
+    readEditor();
+    blocks.push({name: nextName(), rows: 1, columns: 1});
+    renderEditor();
+  });
+  form.addEventListener("submit", readEditor);
+  renderEditor();
 })();
 </script>
 {% endblock %}

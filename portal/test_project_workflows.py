@@ -1598,6 +1598,15 @@ class ProjectWorkflowTests(TestCase):
             response = self.client.get(reverse(name, args=args))
             self.assertEqual(response.status_code, 200, name)
 
+        ProjectCoordinatorAssignment.all_objects.create(
+            institution=self.institution,
+            department=self.department,
+            lecturer=self.supervisor,
+            assigned_by=self.hod,
+        )
+        supervisor_dashboard = self.client.get(reverse("portal:lecturer-dashboard"))
+        self.assertNotIn("Project documents", {item["label"] for item in supervisor_dashboard.context["sidebar_links"]})
+
         self.client.force_login(self.hod)
         for name, args in [
             ("portal:project-hod-coordinator", []),
@@ -1608,6 +1617,7 @@ class ProjectWorkflowTests(TestCase):
             response = self.client.get(reverse(name, args=args))
             self.assertEqual(response.status_code, 200, name)
         hod_dashboard = self.client.get(reverse("portal:lecturer-dashboard"))
+        self.assertNotIn("Project documents", {item["label"] for item in hod_dashboard.context["sidebar_links"]})
         project_link = next(
             item for item in hod_dashboard.context["sidebar_links"] if item["label"] == "Project"
         )
@@ -1623,6 +1633,7 @@ class ProjectWorkflowTests(TestCase):
         )
         self.client.force_login(unassigned_lecturer)
         lecturer_dashboard = self.client.get(reverse("portal:lecturer-dashboard"))
+        self.assertIn("Project documents", {item["label"] for item in lecturer_dashboard.context["sidebar_links"]})
         self.assertNotIn(
             "Project", {item["label"] for item in lecturer_dashboard.context["sidebar_links"]}
         )

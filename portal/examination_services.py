@@ -5,6 +5,7 @@ import logging
 import random
 import re
 import base64
+import uuid
 import urllib.request
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
@@ -31,6 +32,7 @@ from .models import (
     ExaminationHallAssignment,
     ExaminationPeriod,
     ExaminationSeat,
+    ExaminationSeatingBlock,
     ExaminationSeatingRules,
     ExaminationTimetableUpload,
     ScheduledExamination,
@@ -323,13 +325,67 @@ def interpret_timetable_upload(upload):
 
 @transaction.atomic
 def save_hall_layout(hall, layout):
-    """Upsert row/block/seat coordinates and deactivate seats omitted from the editor."""
+    """Reconcile a hall's ordered blocks and generated physical seat positions."""
     hall = ExaminationHall.objects.select_for_update().get(pk=hall.pk, institution_id=hall.institution_id)
-    seen_numbers = set()
-    existing_seats = {
-        seat.seat_number.casefold(): seat
-        for seat in ExaminationSeat.objects.filter(hall=hall).select_related("block__row")
-    }
+    layout = layout or []
+    if not isinstance(layout, list) or len(layout) > 1000:
+        raise ValidationError("Add no more than 1,000 seating blocks to one hall.")
+    normalized_blocks = []
+    seen_names = set()
+    total_capacity = 0
+    for index, block_data in enumerate(layout, 1):
+        if not isinstance(block_data, dict):
+            raise ValidationError(f"Block {index} has invalid details.")
+        name = str(block_data.get("name", "")).strip()
+        raw_rows = block_data.get("rows")
+        raw_columns = block_data.get("columns")
+        if isinstance(raw_rows, bool) or isinstance(raw_columns, bool):
+            raise ValidationError(f"Block {name or index} needs whole-number row and column counts.")
+        if any(isinstance(raw, float) and not raw.is_integer() for raw in (raw_rows, raw_columns)):
+            raise ValidationError(f"Block {name or index} needs whole-number row and column counts.")
+        try:
+            rows = int(raw_rows)
+            columns = int(raw_columns)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"Block {name or index} needs whole-number row and column counts.") from exc
+        if not name or len(name) > 60 or name.casefold() in seen_names:
+            raise ValidationError(f"Block {index} needs a unique name of 1 to 60 characters.")
+        if not 1 <= rows <= 32767 or not 1 <= columns <= 32767:
+            raise ValidationError(f"Block {name} must have between 1 and 32,767 rows and columns.")
+        seen_names.add(name.casefold())
+        total_capacity += rows * columns
+        if total_capacity > 99999:
+            raise ValidationError("A hall cannot contain more than 99,999 generated seats.")
+        normalized_blocks.append({"name": name, "rows": rows, "columns": columns, "display_order": index})
+
+    existing_blocks = list(ExaminationSeatingBlock.objects.filter(hall=hall).order_by("pk"))
+    blocks_by_name = {block.name.casefold(): block for block in existing_blocks}
+    existing_seats = list(
+        ExaminationSeat.objects.select_for_update().filter(hall=hall).select_related("block").order_by("pk")
+    )
+    seats_by_position = {}
+    for seat in existing_seats:
+        key = (seat.block.name.casefold(), seat.row_number, seat.column_number)
+        if key in seats_by_position:
+            raise ValidationError("This hall contains duplicate physical seat positions and needs administrator review.")
+        seats_by_position[key] = seat
+
+    desired_positions = {}
+    horizontal_offset = 0
+    seat_index = 0
+    for block_data in normalized_blocks:
+        for row_number in range(1, block_data["rows"] + 1):
+            for column_number in range(1, block_data["columns"] + 1):
+                seat_index += 1
+                desired_positions[(block_data["name"].casefold(), row_number, column_number)] = {
+                    "name": block_data["name"],
+                    "row": row_number,
+                    "column": column_number,
+                    "number": f"{seat_index:05d}",
+                    "x": horizontal_offset + column_number,
+                }
+        horizontal_offset += block_data["columns"]
+
     protected_seat_ids = set(StudentExamAllocation.objects.filter(
         institution_id=hall.institution_id,
         seat__hall=hall,
@@ -338,114 +394,81 @@ def save_hall_layout(hall, layout):
         period__exam_date__gte=timezone.localdate(),
     ).values_list("seat_id", flat=True))
     if protected_seat_ids:
-        requested_positions = {}
-        for row_index, row_data in enumerate(layout or [], 1):
-            for block_index, block_data in enumerate(row_data.get("blocks", []), 1):
-                offset = int(block_data.get("offset", (block_index - 1) * 5))
-                for seat_index, seat_data in enumerate(block_data.get("seats", []), 1):
-                    if isinstance(seat_data, dict):
-                        number = str(seat_data.get("number", "")).strip()
-                        column = int(seat_data.get("column", seat_index))
-                        active = bool(seat_data.get("active", True))
-                    else:
-                        number, column, active = str(seat_data).strip(), seat_index, True
-                    requested_positions[number.casefold()] = (row_index, offset + column, active)
-        for seat in existing_seats.values():
+        for seat in existing_seats:
             if seat.pk not in protected_seat_ids:
                 continue
-            target = requested_positions.get(seat.seat_number.casefold())
-            current = (seat.block.row.row_number, seat.block.horizontal_offset + seat.column_number)
-            if not target or not target[2] or target[:2] != current:
+            key = (seat.block.name.casefold(), seat.row_number, seat.column_number)
+            target = desired_positions.get(key)
+            current_x = seat.block.horizontal_offset + seat.column_number
+            if not target or target["number"] != seat.seat_number or target["x"] != current_x:
                 raise ValidationError(
-                    f"Seat {seat.seat_number} is part of a published examination on or after today. "
-                    "Regenerate the affected allocation before moving, renumbering, or deactivating it."
+                    f"Seat {seat.seat_number} is assigned to a published upcoming examination. "
+                    "Revise that allocation before changing its block order, position, or seat number."
                 )
-    original_positions = {
-        seat.pk: (seat.block_id, seat.column_number)
-        for seat in existing_seats.values()
-    }
-    # Make seat swaps safe with the per-block unique position constraint.
-    for temporary_index, seat in enumerate(existing_seats.values(), 1):
-        seat.column_number = 30000 + temporary_index
-        seat.save(update_fields=["column_number", "updated_at"])
-    for row_index, row_data in enumerate(layout or [], 1):
-        row_number = row_index
-        row, _ = hall.rows.get_or_create(
-            row_number=row_number,
-            defaults={"institution_id": hall.institution_id, "label": str(row_data.get("label") or f"Row {row_number}")[:40], "display_order": row_index},
-        )
-        row.label = str(row_data.get("label") or f"Row {row_number}")[:40]
-        row.display_order = row_index
-        row.save(update_fields=["label", "display_order", "updated_at"])
-        for block_index, block_data in enumerate(row_data.get("blocks", []), 1):
-            block_name = str(block_data.get("name") or chr(64 + min(block_index, 26)))[:60]
-            block, _ = row.blocks.get_or_create(
-                name=block_name,
-                defaults={
-                    "institution_id": hall.institution_id,
-                    "display_order": block_index,
-                    "horizontal_offset": int(block_data.get("offset", (block_index - 1) * 5)),
-                },
+
+    desired_blocks = {}
+    for block_data in normalized_blocks:
+        block = blocks_by_name.get(block_data["name"].casefold())
+        if block is None:
+            block = ExaminationSeatingBlock(
+                institution_id=hall.institution_id,
+                hall=hall,
+                name=block_data["name"],
             )
-            block.display_order = block_index
-            block.horizontal_offset = int(block_data.get("offset", (block_index - 1) * 5))
-            block.save(update_fields=["display_order", "horizontal_offset", "updated_at"])
-            used_columns = set()
-            for seat_index, seat_data in enumerate(block_data.get("seats", []), 1):
-                if isinstance(seat_data, dict):
-                    seat_number = str(seat_data.get("number", "")).strip()
-                    column = int(seat_data.get("column", seat_index))
-                    active = bool(seat_data.get("active", True))
-                else:
-                    seat_number = str(seat_data).strip()
-                    column = seat_index
-                    active = True
-                if not seat_number:
-                    continue
-                normalized = seat_number.casefold()
-                if normalized in seen_numbers:
-                    raise ValidationError(f"Seat number {seat_number} is repeated in the layout.")
-                if column in used_columns:
-                    raise ValidationError(f"Column {column} is repeated in row {row_number}, block {block_name}.")
-                seen_numbers.add(normalized)
-                used_columns.add(column)
-                seat = existing_seats.get(normalized)
-                if seat:
-                    seat.block = block
-                    seat.column_number = column
-                    seat.display_order = seat_index
-                    seat.is_active = active
-                    seat.save()
-                else:
-                    seat = ExaminationSeat.objects.create(
-                        institution_id=hall.institution_id,
-                        hall=hall,
-                        block=block,
-                        seat_number=seat_number,
-                        column_number=column,
-                        display_order=seat_index,
-                        is_active=active,
-                    )
-                    existing_seats[normalized] = seat
-    occupied_positions = {
-        (seat.block_id, seat.column_number)
-        for normalized, seat in existing_seats.items()
-        if normalized in seen_numbers
-    }
-    for normalized, seat in existing_seats.items():
-        if normalized in seen_numbers:
+        block.name = block_data["name"]
+        block.display_order = block_data["display_order"]
+        block.horizontal_offset = sum(item["columns"] for item in normalized_blocks[:block_data["display_order"] - 1])
+        block.row_count = block_data["rows"]
+        block.column_count = block_data["columns"]
+        block.is_active = True
+        block.save()
+        desired_blocks[block.name.casefold()] = block
+
+    block_ids = {block.pk for block in desired_blocks.values()}
+    ExaminationSeatingBlock.objects.filter(hall=hall).exclude(pk__in=block_ids).update(is_active=False)
+
+    old_numbers = {seat.seat_number.casefold() for seat in existing_seats}
+    for seat in existing_seats:
+        temporary_number = f"~{uuid.uuid4().hex[:19]}"
+        while temporary_number.casefold() in old_numbers:
+            temporary_number = f"~{uuid.uuid4().hex[:19]}"
+        old_numbers.add(temporary_number.casefold())
+        seat.seat_number = temporary_number
+        seat.save(update_fields=["seat_number", "updated_at"])
+
+    seat_offsets = defaultdict(int)
+    for seat in existing_seats:
+        position_index = seat_offsets[seat.block_id]
+        seat.row_number = 30000 + position_index // 30000
+        seat.column_number = 2000 + position_index % 30000
+        seat_offsets[seat.block_id] += 1
+        seat.save(update_fields=["row_number", "column_number", "updated_at"])
+
+    used_seat_ids = set()
+    for key, position in desired_positions.items():
+        block = desired_blocks[position["name"].casefold()]
+        seat = seats_by_position.get(key)
+        if seat is None:
+            seat = ExaminationSeat(
+                institution_id=hall.institution_id,
+                hall=hall,
+                block=block,
+            )
+        seat.block = block
+        seat.row_number = position["row"]
+        seat.column_number = position["column"]
+        seat.seat_number = position["number"]
+        seat.display_order = position["column"]
+        seat.is_active = True
+        seat.save()
+        used_seat_ids.add(seat.pk)
+
+    for seat in existing_seats:
+        if seat.pk in used_seat_ids:
             continue
-        original_block_id, original_column = original_positions[seat.pk]
-        if (original_block_id, original_column) in occupied_positions:
-            original_column = max(
-                (column for block_id, column in occupied_positions if block_id == original_block_id),
-                default=0,
-            ) + 1
-        seat.block_id = original_block_id
-        seat.column_number = original_column
+        seat.seat_number = f"X{seat.pk}"
         seat.is_active = False
-        seat.save(update_fields=["block", "column_number", "is_active", "updated_at"])
-        occupied_positions.add((original_block_id, original_column))
+        seat.save(update_fields=["seat_number", "is_active", "updated_at"])
     return hall
 
 
@@ -619,9 +642,7 @@ def _numeric_seat_number(value):
 
 
 def _seat_coordinates(seat):
-    block = seat.block
-    row = block.row
-    return row.row_number, block.horizontal_offset + seat.column_number
+    return seat.row_number, seat.block.horizontal_offset + seat.column_number
 
 
 def _same_separation_domain(course, other_course, scope):
@@ -664,7 +685,7 @@ def _candidate_assignments(examination, students, group_number, groups, seats_by
         institution_id=examination.institution_id,
         is_active=True,
         name__in=examination.venue_names,
-    ).prefetch_related("seats__block__row").order_by("pk"))
+    ).prefetch_related("seats__block").order_by("pk"))
     if not halls:
         raise ValidationError(f"{examination.course.code} has no approved active venue.")
     planned = []
@@ -756,7 +777,7 @@ def generate_period_allocations(period, actor, *, reason="", regenerate=False, a
     old_value = [{
         "student_id": item.student_id,
         "course": item.examination.course.code,
-        "seat": item.seat.seat_number if item.seat_id else None,
+        "seat": item.assigned_seat_number or None,
         "hall": item.hall_assignment.hall.name,
         "group": item.hall_assignment.group.number,
     } for item in old_allocations]
@@ -796,10 +817,19 @@ def generate_period_allocations(period, actor, *, reason="", regenerate=False, a
 
     venue_ids = set()
     for exam in examinations:
-        known_halls = list(ExaminationHall.objects.filter(institution_id=period.institution_id, is_active=True, name__in=exam.venue_names))
+        known_halls = list(ExaminationHall.objects.filter(
+            institution_id=period.institution_id, is_active=True, name__in=exam.venue_names,
+        ).order_by("pk"))
         if len(known_halls) != len(set(exam.venue_names)):
             raise ValidationError(f"{exam.course.code} has an unavailable or unregistered venue.")
         venue_ids.update(hall.pk for hall in known_halls)
+    all_halls = list(ExaminationHall.objects.select_for_update().filter(
+        institution_id=period.institution_id,
+        pk__in=venue_ids,
+        is_active=True,
+    ).order_by("pk"))
+    if len(all_halls) != len(venue_ids):
+        raise ValidationError("One or more examination halls changed availability during allocation. Try again.")
     config = _configuration_for(period.institution)
     group_course_counts = distribute_course_counts(len(examinations), config.courses_per_group)
     group_count = len(group_course_counts)
@@ -821,13 +851,13 @@ def generate_period_allocations(period, actor, *, reason="", regenerate=False, a
     }
     period.save(update_fields=["grouping_calculation", "updated_at"])
 
-    all_halls = list(ExaminationHall.objects.filter(institution_id=period.institution_id, pk__in=venue_ids, is_active=True))
     seats_by_hall = {
         hall.pk: list(ExaminationSeat.objects.filter(
             institution_id=period.institution_id,
             hall=hall,
             is_active=True,
-        ).select_related("block__row").order_by("seat_number"))
+            block__is_active=True,
+        ).select_for_update().select_related("block").order_by("block__display_order", "row_number", "column_number"))
         for hall in all_halls
     }
     error = None
@@ -868,7 +898,13 @@ def generate_period_allocations(period, actor, *, reason="", regenerate=False, a
         assignment = candidate["assignment"]
         if candidate["seat"]:
             row_number, x_position = _seat_coordinates(candidate["seat"])
-            position = {"row": row_number, "x": x_position, "seat_number": candidate["seat"].seat_number}
+            position = {
+                "block": candidate["seat"].block.name,
+                "row": row_number,
+                "column": candidate["seat"].column_number,
+                "x": x_position,
+                "seat_number": candidate["seat"].seat_number,
+            }
         else:
             position = {"row": None, "x": None, "seat_number": None}
         assignment.planned_candidates += 1
@@ -921,7 +957,7 @@ def generate_period_allocations(period, actor, *, reason="", regenerate=False, a
                 {
                     "student_id": allocation.student_id,
                     "course": allocation.examination.course.code,
-                    "seat": allocation.seat.seat_number if allocation.seat_id else None,
+                    "seat": allocation.assigned_seat_number or None,
                     "hall": allocation.hall_assignment.hall.name,
                     "group": allocation.hall_assignment.group.number,
                 }
@@ -941,7 +977,7 @@ def _allocation_signature(allocation):
         hall_id = allocation.seat.hall_id
     else:
         hall_id = allocation.hall_assignment.hall_id
-    return hall_id, allocation.seat_id, allocation.hall_assignment.group.number
+    return hall_id, allocation.seat_id, allocation.assigned_seat_number, allocation.hall_assignment.group.number
 
 
 def _preserve_or_schedule_revision_reminders(period, new_by_key, old_by_key, old_reminders, affected_keys):
@@ -1049,7 +1085,7 @@ def publish_period_allocations(period, actor):
 def _reminder_content(allocation):
     examination = allocation.examination
     period = allocation.period
-    seat_line = f"Your allocated seat: {allocation.seat.seat_number}." if allocation.seat_id else "No physical seat allocation."
+    seat_line = f"Your allocated seat: {allocation.assigned_seat_number}." if allocation.seat_id else "No physical seat allocation."
     group = allocation.hall_assignment.group.number
     return (
         "EDUCONNECT EXAMINATION REMINDER\n"

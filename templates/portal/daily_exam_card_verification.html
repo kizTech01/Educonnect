@@ -8,7 +8,7 @@
     <p>This card is current for {{ card.exam_date|date:"d F Y" }}.</p>
     <div class="detail-grid"><p><strong>Student:</strong> {{ card.student.full_name }}</p><p><strong>Matriculation:</strong> {{ card.student.id_number|default:card.student.username }}</p><p><strong>Department:</strong> {{ card.student.department.name|default:"—" }}</p><p><strong>Session:</strong> {{ card.academic_session.name }}</p></div>
     {% if allocations %}<div class="table-wrap"><table><thead><tr><th>Time</th><th>Course</th><th>Hall</th><th>Seat</th></tr></thead><tbody>
-        {% for allocation in allocations %}<tr><td>{{ allocation.period.starts_at|time:"g:i A" }} – {{ allocation.period.ends_at|time:"g:i A" }}</td><td>{{ allocation.examination.course.code }} — {{ allocation.examination.title }}</td><td>{{ allocation.hall_assignment.hall.name }}</td><td>{% if allocation.seat %}{{ allocation.seat.seat_number }}{% else %}No physical seat allocation{% endif %}</td></tr>{% endfor %}
+        {% for allocation in allocations %}<tr><td>{{ allocation.period.starts_at|time:"g:i A" }} – {{ allocation.period.ends_at|time:"g:i A" }}</td><td>{{ allocation.examination.course.code }} — {{ allocation.examination.title }}</td><td>{{ allocation.hall_assignment.hall.name }}</td><td>{{ allocation.assigned_seat_number|default:"No physical seat allocation" }}</td></tr>{% endfor %}
     </tbody></table></div>{% endif %}
 </section>
 {% endblock %}

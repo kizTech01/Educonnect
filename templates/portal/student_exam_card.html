@@ -19,7 +19,7 @@
             <td>{{ allocation.period.starts_at|time:"g:i A" }} – {{ allocation.period.ends_at|time:"g:i A" }}</td>
             <td><strong>{{ allocation.examination.course.code }}</strong><br>{{ allocation.examination.title }}</td>
             <td>{{ allocation.hall_assignment.hall.name }}</td><td>{{ allocation.hall_assignment.group.number }}</td>
-            <td>{% if allocation.seat %}<strong class="exam-seat-number">{{ allocation.seat.seat_number }}</strong>{% else %}<strong>NO PHYSICAL SEAT ALLOCATION</strong>{% endif %}</td>
+            <td>{% if allocation.seat %}<strong class="exam-seat-number">{{ allocation.assigned_seat_number }}</strong>{% else %}<strong>NO PHYSICAL SEAT ALLOCATION</strong>{% endif %}</td>
         </tr>{% endfor %}
     </tbody></table></div>
     <p class="muted-note">Keep this card available on examination day. It shows only your own examination arrangements.</p>

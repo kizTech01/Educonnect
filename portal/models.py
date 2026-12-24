@@ -3421,7 +3421,7 @@ class ExaminationHall(TimeStampedModel):
 
     @property
     def capacity(self):
-        return self.seats.filter(is_active=True).count()
+        return self.seats.filter(is_active=True, block__is_active=True).count()
 
     def __str__(self):
         return self.name
@@ -3448,43 +3448,51 @@ class ExaminationHallRow(TimeStampedModel):
 
 
 class ExaminationSeatingBlock(TimeStampedModel):
-    row = models.ForeignKey(ExaminationHallRow, on_delete=models.CASCADE, related_name="blocks")
+    hall = models.ForeignKey(ExaminationHall, on_delete=models.CASCADE, related_name="blocks")
     name = models.CharField(max_length=60, default="A")
     display_order = models.PositiveSmallIntegerField(default=0)
-    horizontal_offset = models.SmallIntegerField(default=0)
+    horizontal_offset = models.PositiveIntegerField(default=0)
+    row_count = models.PositiveSmallIntegerField(default=1)
+    column_count = models.PositiveSmallIntegerField(default=1)
+    is_active = models.BooleanField(default=True)
 
     class Meta:
-        ordering = ["display_order", "name"]
+        ordering = ["display_order", "pk"]
         constraints = [
-            models.UniqueConstraint(fields=["row", "name"], name="unique_exam_row_block_name"),
+            models.UniqueConstraint(fields=["hall", "name"], name="unique_exam_hall_block_name"),
         ]
 
     def __str__(self):
-        return f"{self.row} / {self.name}"
+        return f"{self.hall.name} / {self.name}"
 
     def clean(self):
-        if self.row_id and self.institution_id and self.row.institution_id != self.institution_id:
-            raise ValidationError({"row": "The seating row must belong to the same institution."})
+        if self.hall_id and self.institution_id and self.hall.institution_id != self.institution_id:
+            raise ValidationError({"hall": "The seating block must belong to the same institution."})
+
+    @property
+    def capacity(self):
+        return self.row_count * self.column_count
 
 
 class ExaminationSeat(TimeStampedModel):
     hall = models.ForeignKey(ExaminationHall, on_delete=models.CASCADE, related_name="seats")
     block = models.ForeignKey(ExaminationSeatingBlock, on_delete=models.CASCADE, related_name="seats")
     seat_number = models.CharField(max_length=20)
+    row_number = models.PositiveSmallIntegerField(default=1)
     column_number = models.PositiveSmallIntegerField(default=1)
     display_order = models.PositiveSmallIntegerField(default=0)
     is_active = models.BooleanField(default=True)
 
     class Meta:
-        ordering = ["block__row__display_order", "block__display_order", "display_order", "seat_number"]
+        ordering = ["block__display_order", "row_number", "column_number"]
         constraints = [
             models.UniqueConstraint(fields=["hall", "seat_number"], name="unique_exam_seat_number_per_hall"),
-            models.UniqueConstraint(fields=["block", "column_number"], name="unique_exam_seat_position_in_block"),
+            models.UniqueConstraint(fields=["block", "row_number", "column_number"], name="unique_exam_seat_position_in_block"),
         ]
         indexes = [models.Index(fields=["institution", "hall", "is_active"]) ]
 
     def clean(self):
-        if self.block_id and self.hall_id and self.block.row.hall_id != self.hall_id:
+        if self.block_id and self.hall_id and self.block.hall_id != self.hall_id:
             raise ValidationError({"block": "The seat block must belong to the selected hall."})
         if self.block_id and self.institution_id and self.block.institution_id != self.institution_id:
             raise ValidationError({"block": "The seat block must belong to the same institution."})
@@ -3695,6 +3703,13 @@ class StudentExamAllocation(TimeStampedModel):
             raise ValidationError("The hall assignment must belong to this examination.")
         if self.hall_assignment_id and self.period_id and self.hall_assignment.group.period_id != self.period_id:
             raise ValidationError("The hall assignment must belong to this examination period.")
+
+    @property
+    def assigned_seat_number(self):
+        snapshot_number = (self.position_snapshot or {}).get("seat_number")
+        if snapshot_number:
+            return snapshot_number
+        return self.seat.seat_number if self.seat_id else ""
 
 
 class DailyExamCard(TimeStampedModel):
