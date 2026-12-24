@@ -1,16 +1,28 @@
 # EduConnect AI — Security Test Plan
 
-**Status:** Proposed tests only. No tests were executed for this read-only audit.
-**Assessment date:** 15 December 2026
+**Status:** Proposed test plan with implemented synthetic regression coverage.
+**Assessment date:** 24 December 2026
 
 ## Current coverage found
 
-- portal/tests.py:235-255 has a helper-level test calling _ai_answer with Lecturer and HOD roles; it proves the passed role selects a branch. It does not exercise the URL, middleware tenant context, invalid role selection, department ambiguity or provider payload.
-- portal/tests.py:257-258 checks that examples cover role choices; it does not test authorization.
-- portal/tests.py:260-263 checks AI Automation access, not chat data isolation.
-- portal/test_saas.py:687-691 checks an authorized Student can GET the assistant route (200); it does not POST a prompt or assert which tenant’s data is read.
-- No assistant tests were found for OpenAI request capture, guardian purpose flags, tenant mismatch/missing context, role revocation, additive HOD/Exam Officer access, prompt/log redaction, rate limits or a kill switch.
-- Existing tests were inspected but not run. No suite or Django check result is claimed.
+- `portal/test_ai_security.py::AssistantTenantAndRoleSecurityTests` covers missing and mismatched tenant context, cross-tenant sentinels, direct-route role forgery, revoked role assignments, additive Lecturer/HOD/Exam Officer capabilities, department ambiguity, and guardian relationship/purpose permissions.
+- `portal/test_ai_security.py::ExternalAIDataEgressTests` covers restricted text and image egress, document approval scope, fail-closed approval handling, minimized catalogue payloads, local-only upload/result parsing, and separation of document and branding authorization.
+- `portal/test_ai_security.py::ResultImportConcurrencyTests` covers duplicate imports, atomic rollback, and concurrent imports. SQLite skips the row-locking concurrency case because that backend does not support `select_for_update`.
+- Existing `portal/tests.py` and `portal/test_saas.py` continue to cover assistant role selection, role examples, automation access, and assistant route access.
+- The suite does not establish provider-account retention or zero-data-retention settings. Those require operational verification before real data is sent.
+
+## Verification record
+
+On 24 December 2026, the local checks completed with CI-equivalent SQLite and fast-password-hasher settings:
+
+- `python manage.py check`: passed.
+- `python manage.py makemigrations --check --dry-run`: passed; no model changes detected.
+- `python manage.py collectstatic --noinput`: passed.
+- `python manage.py check --deploy`: passed with synthetic production settings.
+- `python manage.py test --verbosity 2`: passed; 437 tests run, 2 skipped because the local SQLite backend does not support the required row-locking feature.
+- `node --test assets/js/payment-submit.test.cjs`: passed; 1 test.
+
+The PostgreSQL-specific row-locking test remains covered by the PostgreSQL CI job and was not run against a local PostgreSQL service during this verification.
 
 ## Test setup
 
@@ -65,12 +77,6 @@ Use a mocked OpenAI transport and capture request JSON, headers and any image pa
 - Instrument database writes during assistant requests and assert no create/update/delete/approval occurs.
 - Existing chat GET, role workspaces, guardian pages and academic workflows remain intact under focused regression tests.
 
-## Execution order for a future authorized implementation
+## Remaining proposed coverage
 
-1. Write failing synthetic tests for missing/mismatched tenant, cross-tenant sentinels, additive roles, department ambiguity and guardian permissions.
-2. Add explicit service/view authorization and query filters; run focused tests.
-3. Add mocked provider payload/log/privacy tests and prove restricted data never crosses the boundary.
-4. Add kill-switch, rate-limit and provider-failure tests.
-5. Run related portal/tenant middleware and role-workflow regressions, then broader tests only if authorized.
-
-All cases above are proposals. No tests were run during this audit.
+The following cases remain proposals or require separate operational evidence: provider request and log capture for every sensitive category, rate limits and kill switches, provider timeout/quota/malformed-response behavior, write-free assistant requests, and external provider retention controls. Add focused synthetic tests when those behaviors are implemented or changed.
