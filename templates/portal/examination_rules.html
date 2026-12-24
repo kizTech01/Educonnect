@@ -5,7 +5,7 @@
 {% block dashboard_content %}
 <section class="panel-card">
     <div class="panel-head"><h2>Automatic grouping defaults</h2></div>
-    <p class="muted-note">Groups are calculated independently for each date and time period as the ceiling of distinct courses divided by courses per group. Hall count does not affect the group count. Courses are spread as evenly as possible, then student seats are placed across approved halls using their physical capacity and seating rules.</p>
+    <p class="muted-note">The configured maximum is a cap, not a required group size. Each period is balanced into the fewest groups needed for its scheduled courses (for example, 10 courses with a maximum of 6 become two groups of 5). OpenAI may assist timetable extraction when enabled, while group sizing and final seat-distance checks remain deterministic and enforce the saved seating rules.</p>
     <form method="post" class="form-grid">{% csrf_token %}<input type="hidden" name="action" value="configuration">
         {{ configuration_form.as_p }}<button type="submit" class="primary-btn">Save grouping rules</button>
     </form>

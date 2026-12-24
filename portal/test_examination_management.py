@@ -137,6 +137,44 @@ class ExaminationManagementTests(TestCase):
         self.assertEqual(hall.seats.order_by("seat_number").first().seat_number, "0001")
         self.assertEqual(hall.seats.order_by("-seat_number").first().seat_number, "0012")
 
+    def test_hall_layout_places_blocks_in_two_dimensions_and_reconciles_position_swaps(self):
+        hall = ExaminationHall.objects.create(institution=self.institution, name="Grid Hall")
+        first_layout = [
+            {"name": "A", "rows": 2, "columns": 3, "seats": 6, "grid_row": 1, "grid_column": 1},
+            {"name": "B", "rows": 1, "columns": 2, "seats": 2, "grid_row": 1, "grid_column": 2},
+            {"name": "C", "rows": 1, "columns": 2, "seats": 2, "grid_row": 2, "grid_column": 1},
+        ]
+        save_hall_layout(hall, first_layout)
+
+        block_a = hall.blocks.get(name="A")
+        block_b = hall.blocks.get(name="B")
+        block_c = hall.blocks.get(name="C")
+        self.assertEqual((block_a.horizontal_offset, block_a.vertical_offset), (0, 0))
+        self.assertEqual((block_b.horizontal_offset, block_b.vertical_offset), (3, 0))
+        self.assertEqual((block_c.horizontal_offset, block_c.vertical_offset), (0, 2))
+
+        swapped_layout = [
+            {**first_layout[0], "grid_row": 1, "grid_column": 2},
+            {**first_layout[1], "grid_row": 1, "grid_column": 1},
+            first_layout[2],
+        ]
+        save_hall_layout(hall, swapped_layout)
+        block_a.refresh_from_db()
+        block_b.refresh_from_db()
+        self.assertEqual((block_a.grid_row, block_a.grid_column), (1, 2))
+        self.assertEqual((block_b.grid_row, block_b.grid_column), (1, 1))
+
+    def test_hall_form_rejects_duplicate_block_grid_positions(self):
+        form = ExaminationHallForm(data={
+            "name": "Overlapping grid hall", "is_active": "on",
+            "layout": json.dumps([
+                {"name": "A", "rows": 1, "columns": 2, "seats": 2, "grid_row": 1, "grid_column": 1},
+                {"name": "B", "rows": 1, "columns": 2, "seats": 2, "grid_row": 1, "grid_column": 1},
+            ]),
+        })
+        self.assertFalse(form.is_valid())
+        self.assertIn("More than one block", str(form.errors["layout"]))
+
     def test_hall_form_accepts_explicit_total_seats_and_rejects_grid_overflow(self):
         valid = ExaminationHallForm(data={
             "name": "Exact Capacity Hall", "is_active": "on",
@@ -216,6 +254,8 @@ class ExaminationManagementTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Add block")
         self.assertContains(response, "Total seats")
+        self.assertContains(response, "Block grid row")
+        self.assertContains(response, "Block grid column")
         self.assertContains(response, "nonce=\"%s\"" % response.context["request"].csp_nonce)
         self.assertIn("'nonce-%s'" % response.context["request"].csp_nonce, response["Content-Security-Policy"])
         self.assertContains(response, "hall-layout-preview")
@@ -254,6 +294,7 @@ class ExaminationManagementTests(TestCase):
 
     def test_course_group_count_and_distribution_match_configured_limit(self):
         self.assertEqual(ExaminationConfiguration().courses_per_group, 6)
+        self.assertEqual(distribute_course_counts(4, 6), [4])
         for course_count, expected_groups in ((10, 2), (14, 3), (18, 3), (20, 4), (24, 4), (25, 5), (30, 5), (36, 6)):
             with self.subTest(course_count=course_count):
                 group_sizes = distribute_course_counts(course_count, 6)
@@ -272,6 +313,7 @@ class ExaminationManagementTests(TestCase):
         self.assertFalse(ExaminationConfigurationForm(data={"courses_per_group": "0"}).is_valid())
         form = ExaminationConfigurationForm(data={"courses_per_group": "7"})
         self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.fields["courses_per_group"].label, "Maximum courses per group")
 
     def test_grouping_is_independent_per_period_and_ignores_hall_count(self):
         exam_date = timezone.localdate() + timedelta(days=2)
@@ -437,6 +479,34 @@ class ExaminationManagementTests(TestCase):
         self.assertGreaterEqual(numbers[1] - numbers[0], 3)
         self.assertGreaterEqual(rows[1] - rows[0], 2)
 
+    def test_same_course_separation_uses_global_rows_across_block_grid_rows(self):
+        course = self.make_course()
+        students = [self.make_student(f"grid-distance-{index}", course, f"STU-GD-{index}") for index in range(2)]
+        hall = ExaminationHall.objects.create(institution=self.institution, name="Grid Distance Hall")
+        save_hall_layout(hall, [
+            {"name": "Front", "rows": 1, "columns": 3, "seats": 3, "grid_row": 1, "grid_column": 1},
+            {"name": "Rear", "rows": 1, "columns": 3, "seats": 3, "grid_row": 3, "grid_column": 1},
+        ])
+        ExaminationSeatingRules.objects.create(
+            institution=self.institution, hall=hall, academic_session=self.session,
+            minimum_seat_number_interval=3, minimum_row_interval=2,
+            prevent_adjacent_seats=True, separation_scope=ExaminationSeatingRules.SeparationScope.COURSE,
+        )
+        period = self.make_period()
+        from .models import ScheduledExamination
+
+        examination = ScheduledExamination.objects.create(
+            institution=self.institution, period=period, course=course, venue_names=[hall.name],
+        )
+        result = generate_period_allocations(period, self.officer)
+        allocations = list(examination.allocations.select_related("seat__block"))
+        self.assertEqual(result["allocation_count"], 2)
+        self.assertEqual({allocation.student_id for allocation in allocations}, {student.pk for student in students})
+        rows = sorted(allocation.seat.block.vertical_offset + allocation.seat.row_number for allocation in allocations)
+        numbers = sorted(int(allocation.seat.seat_number) for allocation in allocations)
+        self.assertGreaterEqual(rows[1] - rows[0], 2)
+        self.assertGreaterEqual(numbers[1] - numbers[0], 3)
+
     def test_gst_at_cbt_centre_has_no_seat_non_gst_at_cbt_does(self):
         hall = self.make_hall("CBT Centre", seat_numbers=["001", "002"])
         period = self.make_period()
@@ -486,8 +556,11 @@ class ExaminationManagementTests(TestCase):
             allocation.position_snapshot,
             {
                 "block": allocation.seat.block.name,
+                "block_grid_row": allocation.seat.block.grid_row,
+                "block_grid_column": allocation.seat.block.grid_column,
                 "row": allocation.seat.row_number,
                 "column": allocation.seat.column_number,
+                "y": allocation.seat.block.vertical_offset + allocation.seat.row_number,
                 "x": allocation.seat.block.horizontal_offset + allocation.seat.column_number,
                 "seat_number": allocation.seat.seat_number,
             },

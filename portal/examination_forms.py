@@ -38,6 +38,7 @@ class ExaminationHallForm(forms.ModelForm):
             raise ValidationError("Add no more than 1,000 seating blocks to one hall.")
         blocks = []
         names = set()
+        grid_positions = set()
         total_capacity = 0
         for index, block in enumerate(value, 1):
             if not isinstance(block, dict):
@@ -51,24 +52,36 @@ class ExaminationHallForm(forms.ModelForm):
             raw_rows = block.get("rows")
             raw_columns = block.get("columns")
             raw_seats = block.get("seats", None)
-            if isinstance(raw_rows, bool) or isinstance(raw_columns, bool) or isinstance(raw_seats, bool):
+            raw_grid_row = block.get("grid_row", 1)
+            raw_grid_column = block.get("grid_column", index)
+            if any(isinstance(raw, bool) for raw in (raw_rows, raw_columns, raw_seats, raw_grid_row, raw_grid_column)):
                 raise ValidationError(f"Block {name} needs whole-number row and column counts.")
-            if any(isinstance(raw, float) and not raw.is_integer() for raw in (raw_rows, raw_columns, raw_seats)):
+            if any(isinstance(raw, float) and not raw.is_integer() for raw in (raw_rows, raw_columns, raw_seats, raw_grid_row, raw_grid_column)):
                 raise ValidationError(f"Block {name} needs whole-number row and column counts.")
             try:
                 rows = int(raw_rows)
                 columns = int(raw_columns)
                 seats = rows * columns if raw_seats is None else int(raw_seats)
+                grid_row = int(raw_grid_row)
+                grid_column = int(raw_grid_column)
             except (TypeError, ValueError) as exc:
                 raise ValidationError(f"Block {name} needs whole-number row and column counts.") from exc
             if not 1 <= rows <= 32767 or not 1 <= columns <= 32767:
                 raise ValidationError(f"Block {name} must have between 1 and 32,767 rows and columns.")
             if not 1 <= seats <= rows * columns:
                 raise ValidationError(f"Block {name} must have between 1 and {rows * columns:,} seats for its row and column layout.")
+            if not 1 <= grid_row <= 1000 or not 1 <= grid_column <= 1000:
+                raise ValidationError(f"Block {name} must use block grid rows and columns from 1 to 1,000.")
+            if (grid_row, grid_column) in grid_positions:
+                raise ValidationError(f"More than one block is assigned to grid row {grid_row}, column {grid_column}.")
+            grid_positions.add((grid_row, grid_column))
             total_capacity += seats
             if total_capacity > 99999:
                 raise ValidationError("A hall cannot contain more than 99,999 generated seats.")
-            blocks.append({"name": name, "rows": rows, "columns": columns, "seats": seats})
+            blocks.append({
+                "name": name, "rows": rows, "columns": columns, "seats": seats,
+                "grid_row": grid_row, "grid_column": grid_column,
+            })
         return blocks
 
 
@@ -92,6 +105,10 @@ class ExaminationConfigurationForm(forms.ModelForm):
     class Meta:
         model = ExaminationConfiguration
         fields = ("courses_per_group",)
+        labels = {"courses_per_group": "Maximum courses per group"}
+        help_texts = {
+            "courses_per_group": "A hard cap. Each exam period is balanced into the fewest groups needed for its scheduled courses.",
+        }
 
     def clean_courses_per_group(self):
         value = self.cleaned_data["courses_per_group"]

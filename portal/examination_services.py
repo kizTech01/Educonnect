@@ -340,14 +340,18 @@ def save_hall_layout(hall, layout):
         raw_rows = block_data.get("rows")
         raw_columns = block_data.get("columns")
         raw_seats = block_data.get("seats", None)
-        if isinstance(raw_rows, bool) or isinstance(raw_columns, bool) or isinstance(raw_seats, bool):
+        raw_grid_row = block_data.get("grid_row", 1)
+        raw_grid_column = block_data.get("grid_column", index)
+        if any(isinstance(raw, bool) for raw in (raw_rows, raw_columns, raw_seats, raw_grid_row, raw_grid_column)):
             raise ValidationError(f"Block {name or index} needs whole-number row and column counts.")
-        if any(isinstance(raw, float) and not raw.is_integer() for raw in (raw_rows, raw_columns, raw_seats)):
+        if any(isinstance(raw, float) and not raw.is_integer() for raw in (raw_rows, raw_columns, raw_seats, raw_grid_row, raw_grid_column)):
             raise ValidationError(f"Block {name or index} needs whole-number row and column counts.")
         try:
             rows = int(raw_rows)
             columns = int(raw_columns)
             seats = rows * columns if raw_seats is None else int(raw_seats)
+            grid_row = int(raw_grid_row)
+            grid_column = int(raw_grid_column)
         except (TypeError, ValueError) as exc:
             raise ValidationError(f"Block {name or index} needs whole-number row and column counts.") from exc
         if not name or len(name) > 60 or name.casefold() in seen_names:
@@ -356,13 +360,39 @@ def save_hall_layout(hall, layout):
             raise ValidationError(f"Block {name} must have between 1 and 32,767 rows and columns.")
         if not 1 <= seats <= rows * columns:
             raise ValidationError(f"Block {name} must have between 1 and {rows * columns:,} seats for its row and column layout.")
+        if not 1 <= grid_row <= 1000 or not 1 <= grid_column <= 1000:
+            raise ValidationError(f"Block {name} must use block grid rows and columns from 1 to 1,000.")
+        if any(item["grid_row"] == grid_row and item["grid_column"] == grid_column for item in normalized_blocks):
+            raise ValidationError(f"More than one block is assigned to grid row {grid_row}, column {grid_column}.")
         seen_names.add(name.casefold())
         total_capacity += seats
         if total_capacity > 99999:
             raise ValidationError("A hall cannot contain more than 99,999 generated seats.")
         normalized_blocks.append({
-            "name": name, "rows": rows, "columns": columns, "seats": seats, "display_order": index,
+            "name": name, "rows": rows, "columns": columns, "seats": seats,
+            "grid_row": grid_row, "grid_column": grid_column, "display_order": index,
         })
+
+    column_widths = {}
+    row_heights = {}
+    for block_data in normalized_blocks:
+        column_widths[block_data["grid_column"]] = max(
+            column_widths.get(block_data["grid_column"], 0), block_data["columns"],
+        )
+        row_heights[block_data["grid_row"]] = max(
+            row_heights.get(block_data["grid_row"], 0), block_data["rows"],
+        )
+    default_column_width = max(column_widths.values(), default=0)
+    default_row_height = max(row_heights.values(), default=0)
+    for block_data in normalized_blocks:
+        block_data["horizontal_offset"] = sum(
+            column_widths.get(column, default_column_width)
+            for column in range(1, block_data["grid_column"])
+        )
+        block_data["vertical_offset"] = sum(
+            row_heights.get(row, default_row_height)
+            for row in range(1, block_data["grid_row"])
+        )
 
     existing_blocks = list(ExaminationSeatingBlock.objects.filter(hall=hall).order_by("pk"))
     blocks_by_name = {block.name.casefold(): block for block in existing_blocks}
@@ -377,7 +407,6 @@ def save_hall_layout(hall, layout):
         seats_by_position[key] = seat
 
     desired_positions = {}
-    horizontal_offset = 0
     seat_index = 0
     seat_number_width = max(4, len(str(total_capacity)))
     for block_data in normalized_blocks:
@@ -390,9 +419,9 @@ def save_hall_layout(hall, layout):
                 "row": row_number,
                 "column": column_number,
                 "number": f"{seat_index:0{seat_number_width}d}",
-                "x": horizontal_offset + column_number,
+                "x": block_data["horizontal_offset"] + column_number,
+                "y": block_data["vertical_offset"] + row_number,
             }
-        horizontal_offset += block_data["columns"]
 
     protected_seat_ids = set(StudentExamAllocation.objects.filter(
         institution_id=hall.institution_id,
@@ -408,11 +437,22 @@ def save_hall_layout(hall, layout):
             key = (seat.block.name.casefold(), seat.row_number, seat.column_number)
             target = desired_positions.get(key)
             current_x = seat.block.horizontal_offset + seat.column_number
-            if not target or target["number"] != seat.seat_number or target["x"] != current_x:
+            current_y = seat.block.vertical_offset + seat.row_number
+            if (
+                not target or target["number"] != seat.seat_number
+                or target["x"] != current_x or target["y"] != current_y
+            ):
                 raise ValidationError(
                     f"Seat {seat.seat_number} is assigned to a published upcoming examination. "
                     "Revise that allocation before changing its block order, position, or seat number."
                 )
+
+    for temporary_column, block in enumerate(existing_blocks, 1):
+        if temporary_column > 32767:
+            raise ValidationError("This hall has too many historical blocks to safely update its grid layout.")
+        block.grid_row = 32767
+        block.grid_column = temporary_column
+        block.save(update_fields=["grid_row", "grid_column", "updated_at"])
 
     desired_blocks = {}
     for block_data in normalized_blocks:
@@ -425,7 +465,10 @@ def save_hall_layout(hall, layout):
             )
         block.name = block_data["name"]
         block.display_order = block_data["display_order"]
-        block.horizontal_offset = sum(item["columns"] for item in normalized_blocks[:block_data["display_order"] - 1])
+        block.grid_row = block_data["grid_row"]
+        block.grid_column = block_data["grid_column"]
+        block.horizontal_offset = block_data["horizontal_offset"]
+        block.vertical_offset = block_data["vertical_offset"]
         block.row_count = block_data["rows"]
         block.column_count = block_data["columns"]
         block.seat_count = block_data["seats"]
@@ -434,7 +477,14 @@ def save_hall_layout(hall, layout):
         desired_blocks[block.name.casefold()] = block
 
     block_ids = {block.pk for block in desired_blocks.values()}
-    ExaminationSeatingBlock.objects.filter(hall=hall).exclude(pk__in=block_ids).update(is_active=False)
+    removed_blocks = list(ExaminationSeatingBlock.objects.filter(hall=hall).exclude(pk__in=block_ids).order_by("pk"))
+    for archived_column, block in enumerate(removed_blocks, 1):
+        if archived_column > 32767:
+            raise ValidationError("This hall has too many historical blocks to safely update its grid layout.")
+        block.grid_row = 32766
+        block.grid_column = archived_column
+        block.is_active = False
+        block.save(update_fields=["grid_row", "grid_column", "is_active", "updated_at"])
 
     old_numbers = {seat.seat_number.casefold() for seat in existing_seats}
     for seat in existing_seats:
@@ -651,7 +701,10 @@ def _numeric_seat_number(value):
 
 
 def _seat_coordinates(seat):
-    return seat.row_number, seat.block.horizontal_offset + seat.column_number
+    return (
+        seat.block.vertical_offset + seat.row_number,
+        seat.block.horizontal_offset + seat.column_number,
+    )
 
 
 def _same_separation_domain(course, other_course, scope):
@@ -909,8 +962,11 @@ def generate_period_allocations(period, actor, *, reason="", regenerate=False, a
             row_number, x_position = _seat_coordinates(candidate["seat"])
             position = {
                 "block": candidate["seat"].block.name,
-                "row": row_number,
+                "block_grid_row": candidate["seat"].block.grid_row,
+                "block_grid_column": candidate["seat"].block.grid_column,
+                "row": candidate["seat"].row_number,
                 "column": candidate["seat"].column_number,
+                "y": row_number,
                 "x": x_position,
                 "seat_number": candidate["seat"].seat_number,
             }

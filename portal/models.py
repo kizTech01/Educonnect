@@ -3452,6 +3452,9 @@ class ExaminationSeatingBlock(TimeStampedModel):
     name = models.CharField(max_length=60, default="A")
     display_order = models.PositiveSmallIntegerField(default=0)
     horizontal_offset = models.PositiveIntegerField(default=0)
+    vertical_offset = models.PositiveIntegerField(default=0)
+    grid_row = models.PositiveSmallIntegerField(default=1)
+    grid_column = models.PositiveSmallIntegerField(default=1)
     row_count = models.PositiveSmallIntegerField(default=1)
     column_count = models.PositiveSmallIntegerField(default=1)
     seat_count = models.PositiveIntegerField(default=1)
@@ -3461,6 +3464,7 @@ class ExaminationSeatingBlock(TimeStampedModel):
         ordering = ["display_order", "pk"]
         constraints = [
             models.UniqueConstraint(fields=["hall", "name"], name="unique_exam_hall_block_name"),
+            models.UniqueConstraint(fields=["hall", "grid_row", "grid_column"], name="unique_exam_hall_block_grid_position"),
         ]
 
     def __str__(self):

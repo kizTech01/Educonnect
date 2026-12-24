@@ -65,7 +65,14 @@ def _form_errors(form):
 
 def _layout_data(hall):
     return [
-        {"name": block.name, "rows": block.row_count, "columns": block.column_count, "seats": block.seat_count}
+        {
+            "name": block.name,
+            "rows": block.row_count,
+            "columns": block.column_count,
+            "seats": block.seat_count,
+            "grid_row": block.grid_row,
+            "grid_column": block.grid_column,
+        }
         for block in hall.blocks.filter(is_active=True).order_by("display_order", "pk")
     ]
 
@@ -543,8 +550,17 @@ def examination_period_detail(request, period_id):
                         ),
                     })
                 rendered_rows.append({"number": row_number, "seats": rendered_seats})
-            rendered_blocks.append({"name": block.name, "rows": rendered_rows})
-        hall_layouts.append({"assignment": assignment, "blocks": rendered_blocks})
+            rendered_blocks.append({
+                "name": block.name,
+                "rows": rendered_rows,
+                "grid_row": block.grid_row,
+                "grid_column": block.grid_column,
+            })
+        hall_layouts.append({
+            "assignment": assignment,
+            "blocks": rendered_blocks,
+            "grid_columns": max((block["grid_column"] for block in rendered_blocks), default=1),
+        })
     audits = period.audit_events.select_related("actor")[:20]
     return render(request, "portal/examination_period_detail.html", dashboard_context(
         request, "Examination Period", period=period, examinations=examinations, allocations=allocations,
