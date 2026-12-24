@@ -3454,6 +3454,7 @@ class ExaminationSeatingBlock(TimeStampedModel):
     horizontal_offset = models.PositiveIntegerField(default=0)
     row_count = models.PositiveSmallIntegerField(default=1)
     column_count = models.PositiveSmallIntegerField(default=1)
+    seat_count = models.PositiveIntegerField(default=1)
     is_active = models.BooleanField(default=True)
 
     class Meta:
@@ -3471,7 +3472,7 @@ class ExaminationSeatingBlock(TimeStampedModel):
 
     @property
     def capacity(self):
-        return self.row_count * self.column_count
+        return self.seat_count
 
 
 class ExaminationSeat(TimeStampedModel):

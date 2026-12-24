@@ -50,21 +50,25 @@ class ExaminationHallForm(forms.ModelForm):
             names.add(name.casefold())
             raw_rows = block.get("rows")
             raw_columns = block.get("columns")
-            if isinstance(raw_rows, bool) or isinstance(raw_columns, bool):
+            raw_seats = block.get("seats", None)
+            if isinstance(raw_rows, bool) or isinstance(raw_columns, bool) or isinstance(raw_seats, bool):
                 raise ValidationError(f"Block {name} needs whole-number row and column counts.")
-            if any(isinstance(raw, float) and not raw.is_integer() for raw in (raw_rows, raw_columns)):
+            if any(isinstance(raw, float) and not raw.is_integer() for raw in (raw_rows, raw_columns, raw_seats)):
                 raise ValidationError(f"Block {name} needs whole-number row and column counts.")
             try:
                 rows = int(raw_rows)
                 columns = int(raw_columns)
+                seats = rows * columns if raw_seats is None else int(raw_seats)
             except (TypeError, ValueError) as exc:
                 raise ValidationError(f"Block {name} needs whole-number row and column counts.") from exc
             if not 1 <= rows <= 32767 or not 1 <= columns <= 32767:
                 raise ValidationError(f"Block {name} must have between 1 and 32,767 rows and columns.")
-            total_capacity += rows * columns
+            if not 1 <= seats <= rows * columns:
+                raise ValidationError(f"Block {name} must have between 1 and {rows * columns:,} seats for its row and column layout.")
+            total_capacity += seats
             if total_capacity > 99999:
                 raise ValidationError("A hall cannot contain more than 99,999 generated seats.")
-            blocks.append({"name": name, "rows": rows, "columns": columns})
+            blocks.append({"name": name, "rows": rows, "columns": columns, "seats": seats})
         return blocks
 
 

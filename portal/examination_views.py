@@ -65,7 +65,7 @@ def _form_errors(form):
 
 def _layout_data(hall):
     return [
-        {"name": block.name, "rows": block.row_count, "columns": block.column_count}
+        {"name": block.name, "rows": block.row_count, "columns": block.column_count, "seats": block.seat_count}
         for block in hall.blocks.filter(is_active=True).order_by("display_order", "pk")
     ]
 
@@ -521,8 +521,14 @@ def examination_period_detail(request, period_id):
             }
             rendered_rows = []
             for row_number in range(1, block.row_count + 1):
+                seats_in_row = min(
+                    block.column_count,
+                    max(0, block.seat_count - (row_number - 1) * block.column_count),
+                )
+                if not seats_in_row:
+                    break
                 rendered_seats = []
-                for column_number in range(1, block.column_count + 1):
+                for column_number in range(1, seats_in_row + 1):
                     seat = seats_by_position.get((row_number, column_number))
                     occupant = occupied_by_seat.get(seat.pk) if seat else None
                     own_assignment = occupant and occupant.hall_assignment_id == assignment.pk

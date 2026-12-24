@@ -5,7 +5,7 @@
 {% block dashboard_content %}
 <section class="panel-card">
     <div class="panel-head"><h2>Lecture Halls</h2><span class="status-pill">Institution examination venues</span></div>
-    <p class="muted-note">Add one block for each section. Set rows and seats per row to define each block’s capacity; seat numbers are generated across the hall using a consistent digit width (for example, 0001–1500).</p>
+    <p class="muted-note">Add one block for each section. Enter total seats and seats per row; rows are calculated automatically. Seat numbers are generated across the hall with a consistent digit width (for example, 0001–1500).</p>
     <form method="post" class="form-grid" id="exam-hall-form">
         {% csrf_token %}
         {% if editing_hall %}<input type="hidden" name="hall_id" value="{{ editing_hall.id }}">{% endif %}
@@ -14,7 +14,7 @@
         <label>Notes {{ form.notes }}</label>
         <label class="inline-check">{{ form.is_active }} Hall is active</label>
         <div class="exam-layout-editor">
-            <div class="panel-head"><div><h3>Seating blocks</h3><p class="muted-note">Set the name, number of rows, and seats in each row.</p></div><button type="button" class="ghost-btn small" id="add-seat-block">Add block</button></div>
+            <div class="panel-head"><div><h3>Seating blocks</h3><p class="muted-note">Set each block's name, total seats, and seats per row. Rows are calculated automatically.</p></div><button type="button" class="ghost-btn small" id="add-seat-block">Add block</button></div>
             {{ form.layout }}
             <div id="seat-block-editor" class="seat-block-editor" aria-live="polite"></div>
             <div class="seat-layout-summary"><strong>Total hall capacity</strong><span id="hall-seat-capacity">0 seats</span></div>
@@ -45,9 +45,9 @@
 </section>
 
 <style>
-.exam-layout-editor{grid-column:1/-1;border:1px solid #d9e2dc;border-radius:12px;padding:1rem}.exam-layout-editor>p.muted-note{display:none}.seat-block-editor{display:grid;gap:.8rem}.seat-block-card{border:1px solid #d9e2dc;border-radius:10px;padding:.8rem}.seat-block-head{display:flex;align-items:center;justify-content:space-between;gap:.6rem}.seat-block-head h4{margin:0}.seat-block-actions{display:flex;gap:.35rem}.seat-block-fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.7rem;margin-top:.7rem}.seat-block-fields label{display:grid;gap:.25rem}.seat-block-capacity{margin:.65rem 0 0}.seat-layout-summary{display:flex;justify-content:space-between;gap:1rem;margin:1rem 0;padding:.8rem;border-radius:8px;background:#eef4ef}.hall-layout-preview{display:grid;gap:1rem;overflow-x:auto}.hall-preview-block{min-width:max-content;padding:.8rem;border:1px solid #d9e2dc;border-radius:10px}.hall-preview-block h4{margin:0 0 .6rem}.hall-preview-row{display:flex;align-items:center;gap:.5rem;margin:.25rem 0}.hall-preview-row>strong{min-width:4.5rem}.hall-preview-seats{display:grid;gap:.25rem}.hall-preview-seat{display:grid;place-items:center;min-width:3rem;min-height:2.1rem;padding:.2rem;border:1px solid #28734c;border-radius:5px;background:#e9f4ed;color:#163e28;font-size:.72rem}.inline-form{display:inline}.form-error{color:#a21d1d}@media(max-width:640px){.seat-block-fields{grid-template-columns:1fr}.seat-layout-summary{align-items:flex-start;flex-direction:column}.seat-block-head{align-items:flex-start;flex-direction:column}}
+.exam-layout-editor{grid-column:1/-1;border:1px solid #d9e2dc;border-radius:12px;padding:1rem}.exam-layout-editor>p.muted-note{display:none}.seat-block-editor{display:grid;gap:.8rem}.seat-block-card{border:1px solid #d9e2dc;border-radius:10px;padding:.8rem}.seat-block-head{display:flex;align-items:center;justify-content:space-between;gap:.6rem}.seat-block-head h4{margin:0}.seat-block-actions{display:flex;gap:.35rem}.seat-block-fields{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.7rem;margin-top:.7rem}.seat-block-fields label{display:grid;gap:.25rem}.seat-block-fields input[readonly]{background:#eef4ef}.seat-block-capacity{margin:.65rem 0 0}.seat-layout-summary{display:flex;justify-content:space-between;gap:1rem;margin:1rem 0;padding:.8rem;border-radius:8px;background:#eef4ef}.hall-layout-preview{display:grid;gap:1rem;overflow-x:auto}.hall-preview-block{min-width:max-content;padding:.8rem;border:1px solid #d9e2dc;border-radius:10px}.hall-preview-block h4{margin:0 0 .6rem}.hall-preview-row{display:flex;align-items:center;gap:.5rem;margin:.25rem 0}.hall-preview-row>strong{min-width:4.5rem}.hall-preview-seats{display:grid;gap:.25rem}.hall-preview-seat{display:grid;place-items:center;min-width:3rem;min-height:2.1rem;padding:.2rem;border:1px solid #28734c;border-radius:5px;background:#e9f4ed;color:#163e28;font-size:.72rem}.inline-form{display:inline}.form-error{color:#a21d1d}@media(max-width:640px){.seat-block-fields{grid-template-columns:1fr}.seat-layout-summary{align-items:flex-start;flex-direction:column}.seat-block-head{align-items:flex-start;flex-direction:column}}
 </style>
-<script>
+<script nonce="{{ request.csp_nonce }}">
 (() => {
   const form = document.getElementById("exam-hall-form");
   const input = document.getElementById("{{ form.layout.id_for_label }}");
@@ -64,6 +64,7 @@
       name: String(block.name || ""),
       rows: Number(block.rows) || 1,
       columns: Number(block.columns) || 1,
+      seats: Number(block.seats) || (Number(block.rows) || 1) * (Number(block.columns) || 1),
     }));
   } catch (_) {}
 
@@ -79,8 +80,9 @@
   const readEditor = () => {
     blocks = [...editor.querySelectorAll("[data-seat-block]")].map(card => ({
       name: card.querySelector("[data-block-name]").value.trim(),
-      rows: Number(card.querySelector("[data-block-rows]").value) || 0,
       columns: Number(card.querySelector("[data-block-columns]").value) || 0,
+      seats: Number(card.querySelector("[data-block-seats]").value) || 0,
+      rows: Math.ceil((Number(card.querySelector("[data-block-seats]").value) || 0) / (Number(card.querySelector("[data-block-columns]").value) || 1)),
     }));
     input.value = JSON.stringify(blocks);
   };
@@ -88,12 +90,14 @@
   const renderPreview = () => {
     preview.replaceChildren();
     let nextSeatNumber = 1;
-    const totalCapacity = blocks.reduce((total, block) => total + Math.max(0, block.rows) * Math.max(0, block.columns), 0);
+    const totalCapacity = blocks.reduce((total, block) => total + Math.max(0, block.seats), 0);
     const seatNumberWidth = Math.max(4, String(totalCapacity).length);
+    let invalidDimensions = false;
     blocks.forEach((block, blockIndex) => {
       const rows = Math.max(0, block.rows);
       const columns = Math.max(0, block.columns);
-      const blockCapacity = rows * columns;
+      const blockCapacity = block.seats;
+      invalidDimensions = invalidDimensions || rows > 32767 || columns > 32767;
       const section = document.createElement("section");
       section.className = "hall-preview-block";
       const title = document.createElement("h4");
@@ -107,7 +111,8 @@
         const seats = document.createElement("div");
         seats.className = "hall-preview-seats";
         seats.style.gridTemplateColumns = `repeat(${columns}, minmax(3rem, auto))`;
-        for (let column = 1; column <= columns; column += 1) {
+        const seatsInRow = Math.min(columns, blockCapacity - ((row - 1) * columns));
+        for (let column = 1; column <= seatsInRow; column += 1) {
           const seat = document.createElement("span");
           seat.className = "hall-preview-seat";
           seat.textContent = String(nextSeatNumber).padStart(seatNumberWidth, "0");
@@ -121,7 +126,7 @@
       preview.append(section);
     });
     capacityLabel.textContent = `${totalCapacity.toLocaleString()} seat${totalCapacity === 1 ? "" : "s"}`;
-    capacityLabel.classList.toggle("form-error", totalCapacity > 99999);
+    capacityLabel.classList.toggle("form-error", totalCapacity > 99999 || invalidDimensions);
     if (!blocks.length) {
       const empty = document.createElement("p");
       empty.className = "muted-note";
@@ -139,8 +144,9 @@
     field.required = true;
     if (type === "number") {
       field.min = "1";
-      field.max = "32767";
+      field.max = key === "blockSeats" ? "99999" : "32767";
       field.step = "1";
+      field.readOnly = key === "blockRows";
     } else {
       field.maxLength = 60;
     }
@@ -176,12 +182,13 @@
       fields.className = "seat-block-fields";
       fields.append(
         makeInput("Block name", "blockName", block.name, "text"),
-        makeInput("Rows", "blockRows", block.rows, "number"),
+        makeInput("Total seats", "blockSeats", block.seats, "number"),
         makeInput("Seats per row", "blockColumns", block.columns, "number"),
+        makeInput("Rows (automatic)", "blockRows", block.rows, "number"),
       );
       const capacity = document.createElement("p");
       capacity.className = "muted-note seat-block-capacity";
-      capacity.textContent = `Capacity: ${(block.rows * block.columns).toLocaleString()} seats`;
+      capacity.textContent = `Capacity: ${block.seats.toLocaleString()} seats`;
       card.append(head, fields, capacity);
       editor.append(card);
     });
@@ -192,9 +199,9 @@
   editor.addEventListener("input", () => {
     readEditor();
     editor.querySelectorAll("[data-seat-block]").forEach(card => {
-      const rows = Number(card.querySelector("[data-block-rows]").value) || 0;
-      const columns = Number(card.querySelector("[data-block-columns]").value) || 0;
-      card.querySelector(".seat-block-capacity").textContent = `Capacity: ${(rows * columns).toLocaleString()} seats`;
+      const block = blocks[[...editor.querySelectorAll("[data-seat-block]")].indexOf(card)];
+      card.querySelector("[data-block-rows]").value = block.rows;
+      card.querySelector(".seat-block-capacity").textContent = `Capacity: ${block.seats.toLocaleString()} seats`;
     });
     renderPreview();
   });
@@ -208,13 +215,13 @@
     const [block] = blocks.splice(index, 1);
     if (button.dataset.blockAction === "up") blocks.splice(index - 1, 0, block);
     if (button.dataset.blockAction === "down") blocks.splice(index + 1, 0, block);
-    if (button.dataset.blockAction === "remove") blocks.splice(index, 0);
+    if (button.dataset.blockAction === "remove") blocks.splice(index, 1);
     renderEditor();
   });
 
   addButton.addEventListener("click", () => {
     readEditor();
-    blocks.push({name: nextName(), rows: 1, columns: 1});
+    blocks.push({name: nextName(), rows: 1, columns: 10, seats: 10});
     renderEditor();
   });
   form.addEventListener("submit", readEditor);

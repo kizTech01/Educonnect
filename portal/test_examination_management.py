@@ -121,6 +121,37 @@ class ExaminationManagementTests(TestCase):
         self.assertEqual(second_hall.capacity, 2)
         self.assertEqual(hall.capacity, 10)
 
+    def test_hall_layout_generates_exact_seat_total_with_a_partial_final_row(self):
+        hall = ExaminationHall.objects.create(institution=self.institution, name="Partial Row Hall")
+        save_hall_layout(hall, [{"name": "A", "rows": 3, "columns": 5, "seats": 12}])
+
+        block = hall.blocks.get(name="A")
+        self.assertEqual(block.capacity, 12)
+        self.assertEqual(block.seats.count(), 12)
+        self.assertEqual(hall.capacity, 12)
+        self.assertEqual(
+            (block.seats.order_by("-row_number", "-column_number").first().row_number,
+             block.seats.order_by("-row_number", "-column_number").first().column_number),
+            (3, 2),
+        )
+        self.assertEqual(hall.seats.order_by("seat_number").first().seat_number, "0001")
+        self.assertEqual(hall.seats.order_by("-seat_number").first().seat_number, "0012")
+
+    def test_hall_form_accepts_explicit_total_seats_and_rejects_grid_overflow(self):
+        valid = ExaminationHallForm(data={
+            "name": "Exact Capacity Hall", "is_active": "on",
+            "layout": json.dumps([{"name": "A", "rows": 2, "columns": 5, "seats": 7}]),
+        })
+        self.assertTrue(valid.is_valid(), valid.errors)
+        self.assertEqual(valid.cleaned_data["layout"][0]["seats"], 7)
+
+        invalid = ExaminationHallForm(data={
+            "name": "Over Capacity Hall", "is_active": "on",
+            "layout": json.dumps([{"name": "A", "rows": 2, "columns": 5, "seats": 11}]),
+        })
+        self.assertFalse(invalid.is_valid())
+        self.assertIn("between 1 and 10 seats", str(invalid.errors["layout"]))
+
     def test_hall_form_rejects_duplicate_block_names(self):
         form = ExaminationHallForm(data={
             "name": "Duplicate hall", "is_active": "on",
@@ -174,7 +205,7 @@ class ExaminationManagementTests(TestCase):
 
     def test_seat_numbers_use_capacity_digit_width_for_large_halls(self):
         hall = ExaminationHall.objects.create(institution=self.institution, name="Large Hall")
-        save_hall_layout(hall, [{"name": "Main", "rows": 30, "columns": 50}])
+        save_hall_layout(hall, [{"name": "Main", "rows": 30, "columns": 50, "seats": 1500}])
         self.assertEqual(hall.capacity, 1500)
         self.assertEqual(hall.seats.order_by("seat_number").first().seat_number, "0001")
         self.assertEqual(hall.seats.order_by("-seat_number").first().seat_number, "1500")
@@ -184,6 +215,9 @@ class ExaminationManagementTests(TestCase):
         response = self.client.get(reverse("portal:exam-halls"))
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Add block")
+        self.assertContains(response, "Total seats")
+        self.assertContains(response, "nonce=\"%s\"" % response.context["request"].csp_nonce)
+        self.assertIn("'nonce-%s'" % response.context["request"].csp_nonce, response["Content-Security-Policy"])
         self.assertContains(response, "hall-layout-preview")
         self.assertNotContains(response, "Edit the layout data")
         self.assertNotContains(response, "exam-layout-json")

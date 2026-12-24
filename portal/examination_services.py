@@ -339,24 +339,30 @@ def save_hall_layout(hall, layout):
         name = str(block_data.get("name", "")).strip()
         raw_rows = block_data.get("rows")
         raw_columns = block_data.get("columns")
-        if isinstance(raw_rows, bool) or isinstance(raw_columns, bool):
+        raw_seats = block_data.get("seats", None)
+        if isinstance(raw_rows, bool) or isinstance(raw_columns, bool) or isinstance(raw_seats, bool):
             raise ValidationError(f"Block {name or index} needs whole-number row and column counts.")
-        if any(isinstance(raw, float) and not raw.is_integer() for raw in (raw_rows, raw_columns)):
+        if any(isinstance(raw, float) and not raw.is_integer() for raw in (raw_rows, raw_columns, raw_seats)):
             raise ValidationError(f"Block {name or index} needs whole-number row and column counts.")
         try:
             rows = int(raw_rows)
             columns = int(raw_columns)
+            seats = rows * columns if raw_seats is None else int(raw_seats)
         except (TypeError, ValueError) as exc:
             raise ValidationError(f"Block {name or index} needs whole-number row and column counts.") from exc
         if not name or len(name) > 60 or name.casefold() in seen_names:
             raise ValidationError(f"Block {index} needs a unique name of 1 to 60 characters.")
         if not 1 <= rows <= 32767 or not 1 <= columns <= 32767:
             raise ValidationError(f"Block {name} must have between 1 and 32,767 rows and columns.")
+        if not 1 <= seats <= rows * columns:
+            raise ValidationError(f"Block {name} must have between 1 and {rows * columns:,} seats for its row and column layout.")
         seen_names.add(name.casefold())
-        total_capacity += rows * columns
+        total_capacity += seats
         if total_capacity > 99999:
             raise ValidationError("A hall cannot contain more than 99,999 generated seats.")
-        normalized_blocks.append({"name": name, "rows": rows, "columns": columns, "display_order": index})
+        normalized_blocks.append({
+            "name": name, "rows": rows, "columns": columns, "seats": seats, "display_order": index,
+        })
 
     existing_blocks = list(ExaminationSeatingBlock.objects.filter(hall=hall).order_by("pk"))
     blocks_by_name = {block.name.casefold(): block for block in existing_blocks}
@@ -375,16 +381,17 @@ def save_hall_layout(hall, layout):
     seat_index = 0
     seat_number_width = max(4, len(str(total_capacity)))
     for block_data in normalized_blocks:
-        for row_number in range(1, block_data["rows"] + 1):
-            for column_number in range(1, block_data["columns"] + 1):
-                seat_index += 1
-                desired_positions[(block_data["name"].casefold(), row_number, column_number)] = {
-                    "name": block_data["name"],
-                    "row": row_number,
-                    "column": column_number,
-                    "number": f"{seat_index:0{seat_number_width}d}",
-                    "x": horizontal_offset + column_number,
-                }
+        for seat_offset in range(block_data["seats"]):
+            row_number = seat_offset // block_data["columns"] + 1
+            column_number = seat_offset % block_data["columns"] + 1
+            seat_index += 1
+            desired_positions[(block_data["name"].casefold(), row_number, column_number)] = {
+                "name": block_data["name"],
+                "row": row_number,
+                "column": column_number,
+                "number": f"{seat_index:0{seat_number_width}d}",
+                "x": horizontal_offset + column_number,
+            }
         horizontal_offset += block_data["columns"]
 
     protected_seat_ids = set(StudentExamAllocation.objects.filter(
@@ -421,6 +428,7 @@ def save_hall_layout(hall, layout):
         block.horizontal_offset = sum(item["columns"] for item in normalized_blocks[:block_data["display_order"] - 1])
         block.row_count = block_data["rows"]
         block.column_count = block_data["columns"]
+        block.seat_count = block_data["seats"]
         block.is_active = True
         block.save()
         desired_blocks[block.name.casefold()] = block
