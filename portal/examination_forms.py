@@ -107,7 +107,7 @@ class ExaminationConfigurationForm(forms.ModelForm):
         fields = ("courses_per_group",)
         labels = {"courses_per_group": "Maximum courses per group"}
         help_texts = {
-            "courses_per_group": "A hard cap. Each exam period is balanced into the fewest groups needed for its scheduled courses.",
+            "courses_per_group": "Each period is balanced. Periods with ten or fewer courses use pairs, subject to this maximum.",
         }
 
     def clean_courses_per_group(self):

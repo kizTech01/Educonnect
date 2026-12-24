@@ -300,8 +300,8 @@ class ExaminationManagementTests(TestCase):
 
     def test_course_group_count_and_distribution_match_configured_limit(self):
         self.assertEqual(ExaminationConfiguration().courses_per_group, 6)
-        self.assertEqual(distribute_course_counts(4, 6), [4])
-        for course_count, expected_groups in ((10, 2), (14, 3), (18, 3), (20, 4), (24, 4), (25, 5), (30, 5), (36, 6)):
+        self.assertEqual(distribute_course_counts(4, 6), [2, 2])
+        for course_count, expected_groups in ((10, 5), (14, 3), (18, 3), (20, 4), (24, 4), (25, 5), (30, 5), (36, 6)):
             with self.subTest(course_count=course_count):
                 group_sizes = distribute_course_counts(course_count, 6)
                 self.assertEqual(calculate_group_count(course_count, 6), expected_groups)
@@ -311,7 +311,9 @@ class ExaminationManagementTests(TestCase):
                 self.assertLessEqual(max(group_sizes) - min(group_sizes), 1)
 
         self.assertEqual(calculate_group_count(10, 1), 10)
-        self.assertEqual(distribute_course_counts(10, 4), [4, 3, 3])
+        self.assertEqual(distribute_course_counts(10, 4), [2, 2, 2, 2, 2])
+        self.assertEqual(distribute_course_counts(9, 6), [2, 2, 2, 2, 1])
+        self.assertEqual(distribute_course_counts(11, 6), [6, 5])
         with self.assertRaises(ValidationError):
             calculate_group_count(10, 0)
 
@@ -346,11 +348,13 @@ class ExaminationManagementTests(TestCase):
         generate_period_allocations(second_period, self.officer)
         first_period.refresh_from_db()
         second_period.refresh_from_db()
-        self.assertEqual(first_period.groups.count(), 2)
+        self.assertEqual(first_period.groups.count(), 5)
         self.assertEqual(second_period.groups.count(), 3)
         self.assertEqual(first_period.grouping_calculation["available_venue_count"], 1)
         self.assertEqual(second_period.grouping_calculation["available_venue_count"], 2)
-        self.assertEqual(first_period.grouping_calculation["group_course_counts"], [5, 5])
+        self.assertEqual(first_period.grouping_calculation["group_course_counts"], [2, 2, 2, 2, 2])
+        self.assertEqual(first_period.grouping_calculation["courses_per_group"], 2)
+        self.assertEqual(first_period.grouping_calculation["institution_max_courses_per_group"], 6)
         self.assertEqual(second_period.grouping_calculation["group_course_counts"], [6, 6, 6])
 
     def test_courses_are_grouped_before_students_are_seated_across_halls(self):
@@ -366,13 +370,13 @@ class ExaminationManagementTests(TestCase):
             )
 
         result = generate_period_allocations(period, self.officer)
-        self.assertEqual(result["groups"], 2)
+        self.assertEqual(result["groups"], 5)
         self.assertEqual(result["allocation_count"], 10)
         course_groups = [
             examination.hall_assignments.values_list("group__number", flat=True).distinct().get()
             for examination in period.examinations.all()
         ]
-        self.assertEqual(sorted(course_groups.count(number) for number in set(course_groups)), [5, 5])
+        self.assertEqual(sorted(course_groups.count(number) for number in set(course_groups)), [2, 2, 2, 2, 2])
         self.assertEqual(period.allocations.values("student_id").distinct().count(), 10)
         self.assertEqual(period.allocations.values("seat_id").distinct().count(), 10)
 
@@ -513,6 +517,33 @@ class ExaminationManagementTests(TestCase):
         self.assertGreaterEqual(rows[1] - rows[0], 2)
         self.assertGreaterEqual(numbers[1] - numbers[0], 3)
 
+    def test_same_course_separation_blocks_diagonal_neighbors_without_row_interval(self):
+        course = self.make_course()
+        students = [self.make_student(f"diagonal-distance-{index}", course, f"STU-DG-{index}") for index in range(2)]
+        hall = ExaminationHall.objects.create(institution=self.institution, name="Diagonal Distance Hall")
+        save_hall_layout(hall, [{"name": "A", "rows": 2, "columns": 5}])
+        ExaminationSeatingRules.objects.create(
+            institution=self.institution, hall=hall, academic_session=self.session,
+            minimum_seat_number_interval=0, minimum_row_interval=0,
+            prevent_adjacent_seats=True, separation_scope=ExaminationSeatingRules.SeparationScope.COURSE,
+        )
+        period = self.make_period()
+        from .models import ScheduledExamination
+
+        examination = ScheduledExamination.objects.create(
+            institution=self.institution, period=period, course=course, venue_names=[hall.name],
+        )
+        result = generate_period_allocations(period, self.officer)
+        allocations = list(examination.allocations.select_related("seat__block"))
+        self.assertEqual(result["allocation_count"], 2)
+        self.assertEqual({allocation.student_id for allocation in allocations}, {student.pk for student in students})
+        coordinates = [
+            (allocation.seat.block.vertical_offset + allocation.seat.row_number,
+             allocation.seat.block.horizontal_offset + allocation.seat.column_number)
+            for allocation in allocations
+        ]
+        self.assertGreater(max(abs(coordinates[0][0] - coordinates[1][0]), abs(coordinates[0][1] - coordinates[1][1])), 1)
+
     def test_gst_at_cbt_centre_has_no_seat_non_gst_at_cbt_does(self):
         hall = self.make_hall("CBT Centre", seat_numbers=["001", "002"])
         period = self.make_period()
@@ -631,7 +662,11 @@ class ExaminationManagementTests(TestCase):
         second = dispatch_due_exam_reminders(now=due_at + timedelta(minutes=2))
         self.assertEqual(first["sent"], 2)
         self.assertEqual(second["sent"], 0)
-        self.assertTrue(UserAlert.objects.filter(recipient=student, alert_type=UserAlert.AlertType.EXAMINATION).exists())
+        alert = UserAlert.objects.get(recipient=student, alert_type=UserAlert.AlertType.EXAMINATION)
+        self.assertEqual(
+            alert.target_url,
+            reverse("portal:student-daily-exam-card", args=[period.exam_date.isoformat()]),
+        )
 
     def test_student_daily_card_contains_every_published_exam_for_the_selected_day(self):
         from datetime import time
@@ -645,7 +680,7 @@ class ExaminationManagementTests(TestCase):
             institution=self.institution, student=student, course=course_b, session=self.session,
         )
         hall = self.make_hall(seat_numbers=["010", "020"])
-        exam_date = timezone.localdate() + timedelta(days=2)
+        exam_date = timezone.localdate() + timedelta(days=1)
         for course, start, end in (
             (course_a, time(8, 0), time(11, 0)),
             (course_b, time(11, 0), time(14, 0)),
@@ -666,6 +701,18 @@ class ExaminationManagementTests(TestCase):
         self.assertEqual(len(response.context["allocations"]), 2)
         self.assertContains(response, "CSC201")
         self.assertContains(response, "CSC301")
+        for allocation in response.context["allocations"]:
+            self.assertContains(response, allocation.hall_assignment.hall.name)
+            self.assertContains(response, allocation.assigned_seat_number)
+        seat_dashboard = self.client.get(reverse("portal:exam-seat-dashboard"))
+        self.assertEqual(seat_dashboard.status_code, 200)
+        daily_card_url = reverse("portal:student-daily-exam-card", args=[exam_date.isoformat()])
+        self.assertContains(seat_dashboard, daily_card_url)
+        # The same published card URL remains available when the student returns on exam day.
+        with patch("portal.examination_views.timezone.localdate", return_value=exam_date):
+            exam_day_response = self.client.get(daily_card_url)
+        self.assertEqual(exam_day_response.status_code, 200)
+        self.assertEqual(len(exam_day_response.context["allocations"]), 2)
         self.assertEqual(DailyExamCard.objects.filter(student=student, exam_date=exam_date, is_superseded=False).count(), 1)
 
     def test_student_seat_page_only_exposes_own_published_allocations(self):

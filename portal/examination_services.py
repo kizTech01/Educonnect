@@ -650,19 +650,27 @@ def _configuration_for(institution):
     return config
 
 
-def calculate_group_count(course_count, courses_per_group=6):
-    """Return ceil(distinct course count / configured courses per group)."""
+def _effective_courses_per_group(course_count, courses_per_group):
+    """Use pairs for small schedules, bounded by the institution's configured maximum."""
     course_count = max(0, int(course_count))
     courses_per_group = int(courses_per_group)
     if courses_per_group < 1:
         raise ValidationError("Courses per group must be greater than zero.")
+    return min(courses_per_group, 2) if course_count <= 10 else courses_per_group
+
+
+def calculate_group_count(course_count, courses_per_group=6):
+    """Return the number of groups, pairing courses when a schedule has ten or fewer."""
+    course_count = max(0, int(course_count))
+    courses_per_group = _effective_courses_per_group(course_count, courses_per_group)
     return (course_count + courses_per_group - 1) // courses_per_group
 
 
 def distribute_course_counts(course_count, courses_per_group=6):
-    """Return balanced group sizes without exceeding the configured course limit."""
+    """Return balanced group sizes, pairing small schedules within the admin limit."""
     course_count = max(0, int(course_count))
-    group_count = calculate_group_count(course_count, courses_per_group)
+    effective_limit = _effective_courses_per_group(course_count, courses_per_group)
+    group_count = calculate_group_count(course_count, effective_limit)
     if not group_count:
         return []
     base_size, remainder = divmod(course_count, group_count)
@@ -733,8 +741,11 @@ def _seat_is_allowed(examination, student, seat, accepted, rules):
                 return False
         if rules.minimum_row_interval and abs(row_number - other_row) < rules.minimum_row_interval:
             return False
-        if rules.prevent_adjacent_seats and abs(row_number - other_row) + abs(x - other_x) <= 1:
-            return False
+        if rules.prevent_adjacent_seats:
+            row_distance = abs(row_number - other_row)
+            column_distance = abs(x - other_x)
+            if max(row_distance, column_distance) <= 1:
+                return False
     return True
 
 
@@ -907,7 +918,8 @@ def generate_period_allocations(period, actor, *, reason="", regenerate=False, a
         "available_venue_count": len(venue_ids),
         "candidate_counts": candidate_counts,
         "total_candidate_population": sum(candidate_counts.values()),
-        "courses_per_group": config.courses_per_group,
+        "courses_per_group": min(config.courses_per_group, 2) if len(examinations) <= 10 else config.courses_per_group,
+        "institution_max_courses_per_group": config.courses_per_group,
         "group_course_counts": group_course_counts,
         "number_of_groups": group_count,
     }
@@ -1033,7 +1045,8 @@ def generate_period_allocations(period, actor, *, reason="", regenerate=False, a
     return {
         "allocation_count": len(final_accepted),
         "groups": group_count,
-        "courses_per_group": config.courses_per_group,
+        "courses_per_group": min(config.courses_per_group, 2) if len(examinations) <= 10 else config.courses_per_group,
+        "institution_max_courses_per_group": config.courses_per_group,
     }
 
 
@@ -1201,7 +1214,10 @@ def dispatch_due_exam_reminders(now=None, limit=500):
                     UserAlert.AlertType.EXAMINATION,
                     "Your examination is tomorrow",
                     content,
-                    reverse("portal:exam-seat-dashboard"),
+                    reverse(
+                        "portal:student-daily-exam-card",
+                        args=[allocation.period.exam_date.isoformat()],
+                    ),
                     f"exam-reminder:{allocation.pk}",
                 )
                 if not alert:
