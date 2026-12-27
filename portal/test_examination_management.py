@@ -341,6 +341,90 @@ class ExaminationManagementTests(TestCase):
         examination = upload.periods.get().examinations.get(course=course)
         self.assertEqual(examination.venue_names, [hall.name])
 
+    def test_four_column_csv_keeps_each_course_venue_and_groups_display_by_date_and_time(self):
+        courses = [
+            self.make_course("CSC101", "Computing 101"),
+            self.make_course("GST202", "General Studies"),
+            self.make_course("MAT101", "Mathematics 101"),
+            self.make_course("ENG101", "English 101"),
+        ]
+        halls = [self.make_hall(name) for name in ("CBT Centre", "LT5", "LT6")]
+        exam_date = timezone.localdate() + timedelta(days=10)
+        date_text = exam_date.strftime("%d %B %Y")
+        csv_text = "\n".join([
+            "Exam Date,Time,Course Code,Venue",
+            f"{date_text},08:00 AM - 11:00 AM,CSC101,CBT Centre",
+            f"{date_text},08:00 AM - 11:00 AM,GST202,LT5",
+            f"{date_text},11:00 AM - 02:00 PM,MAT101,LT6",
+            f"{date_text},03:00 PM - 06:00 PM,ENG101,CBT Centre",
+        ])
+        self.client.force_login(self.admin)
+
+        response = self.client.post(
+            reverse("portal:exam-timetables"),
+            {"file": SimpleUploadedFile("four-column-timetable.csv", csv_text.encode("utf-8"))},
+        )
+
+        self.assertRedirects(response, reverse("portal:exam-timetable"))
+        upload = ExaminationTimetableUpload.objects.get(institution=self.institution)
+        self.assertEqual(upload.academic_session_id, self.session.pk)
+        self.assertEqual(upload.status, ExaminationTimetableUpload.Status.APPROVED)
+        self.assertEqual(upload.periods.count(), 3)
+        period_by_time = {
+            period.starts_at.strftime("%H:%M"): period
+            for period in upload.periods.all()
+        }
+        expected = {
+            "CSC101": halls[0].name,
+            "GST202": halls[1].name,
+            "MAT101": halls[2].name,
+            "ENG101": halls[0].name,
+        }
+        actual = {
+            exam.course.code: exam.venue_names[0]
+            for period in upload.periods.all()
+            for exam in period.examinations.select_related("course")
+        }
+        self.assertEqual(actual, expected)
+        self.assertEqual(period_by_time["08:00"].examinations.count(), 2)
+        self.assertEqual(period_by_time["08:00"].examinations.get(course=courses[0]).venue_names, ["CBT Centre"])
+        self.assertEqual(period_by_time["08:00"].examinations.get(course=courses[1]).venue_names, ["LT5"])
+
+        timetable = self.client.get(reverse("portal:exam-timetable"))
+        self.assertEqual(timetable.status_code, 200)
+        self.assertEqual(len(timetable.context["timetable_days"]), 1)
+        self.assertEqual(len(timetable.context["timetable_slots"]), 3)
+        for course_code, venue_name in expected.items():
+            self.assertContains(timetable, course_code)
+            self.assertContains(timetable, venue_name)
+
+    def test_four_column_csv_reports_duplicate_course_and_invalid_registered_values(self):
+        course = self.make_course("CSC101")
+        self.make_hall("CBT Centre")
+        upload = ExaminationTimetableUpload.objects.create(
+            institution=self.institution,
+            academic_session=self.session,
+            uploaded_by=self.admin,
+            file=SimpleUploadedFile(
+                "conflicting-timetable.csv",
+                (
+                    "Exam Date,Time,Course Code,Venue\n"
+                    "12 January 2027,08:00 AM - 11:00 AM,CSC101,CBT Centre\n"
+                    "12 January 2027,08:00 AM - 11:00 AM,CSC101,LT5\n"
+                    "12 January 2027,11:00 AM - 02:00 PM,ZZZ999,Unregistered Hall\n"
+                ).encode("utf-8"),
+            ),
+        )
+
+        records, conflicts, ai_used = interpret_timetable_upload(upload)
+
+        self.assertFalse(ai_used)
+        self.assertEqual(len(records), 3)
+        self.assertIn(course.code, records[0]["course_code"])
+        self.assertTrue(any("listed more than once" in conflict for conflict in conflicts), conflicts)
+        self.assertTrue(any("ZZZ999" in conflict and "not registered" in conflict for conflict in conflicts), conflicts)
+        self.assertTrue(any("Unregistered Hall" in conflict and "active registered" in conflict for conflict in conflicts), conflicts)
+
     def test_uploaded_course_codes_and_venues_drive_group_and_hall_assignments(self):
         courses = [
             self.make_course("CSC101", "Computing 101"),

@@ -7,8 +7,10 @@ import re
 import base64
 import uuid
 import urllib.request
+import csv
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
+from io import StringIO
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.conf import settings
@@ -110,6 +112,100 @@ def _parse_clock(value):
         except ValueError:
             pass
     return None
+
+
+def _structured_csv_timetable(text, institution, session):
+    """Parse the explicit four-column Exam Date, Time, Course Code, Venue CSV.
+
+    Return ``None`` for older free-form CSV exports so they continue through
+    the general local text interpreter.  A recognized table is intentionally
+    parsed row by row: venue text belongs only to the course on that row, and
+    duplicate course rows remain visible to timetable validation.
+    """
+    try:
+        rows = list(csv.reader(StringIO(text)))
+    except csv.Error:
+        return None
+    first_data_row = next((row for row in rows if any(cell.strip() for cell in row)), None)
+    if not first_data_row:
+        return None
+
+    def normalize_header(value):
+        return re.sub(r"[^a-z0-9]", "", value.replace("\ufeff", "").casefold())
+
+    header = tuple(normalize_header(cell) for cell in first_data_row)
+    if header not in {
+        ("examdate", "time", "coursecode", "venue"),
+        ("date", "time", "coursecode", "venue"),
+        ("daydate", "time", "coursecode", "venue"),
+    }:
+        return None
+
+    courses = {
+        _normalise_code(course.code): course
+        for course in session.courses.filter(
+            institution_id=institution.pk, semester=session.semester,
+        )
+    }
+    halls = {
+        hall.name.casefold(): hall
+        for hall in ExaminationHall.objects.filter(institution_id=institution.pk, is_active=True)
+    }
+    records = []
+    conflicts = []
+    header_seen = False
+    for line_number, row in enumerate(rows, 1):
+        if not any(cell.strip() for cell in row):
+            continue
+        if not header_seen:
+            header_seen = True
+            continue
+        if len(row) != 4:
+            conflicts.append(f"Row {line_number}: expected four columns (Exam Date, Time, Course Code, Venue).")
+            continue
+
+        date_text, time_text, course_text, venue_text = (cell.strip() for cell in row)
+        exam_date = _parse_date(date_text)
+        if not exam_date:
+            try:
+                exam_date = date.fromisoformat(date_text)
+            except ValueError:
+                exam_date = None
+        time_match = TIME_RANGE_RE.search(time_text)
+        start = _parse_clock(time_match.group(1)) if time_match else None
+        end = _parse_clock(time_match.group(2)) if time_match else None
+        course_matches = COURSE_CODE_RE.findall(course_text)
+        course_code = _normalise_code(course_matches[0]) if len(course_matches) == 1 else ""
+        if not course_code or _normalise_code(course_text) != course_code:
+            conflicts.append(f"Row {line_number}: enter exactly one registered course code in the Course Code column.")
+            course_code = course_text
+        course = courses.get(course_code)
+        venue = halls.get(venue_text.casefold())
+        if not exam_date:
+            conflicts.append(f"Row {line_number}: examination date is missing or invalid.")
+        if not start or not end or end <= start:
+            conflicts.append(f"Row {line_number}: examination time range is missing or invalid.")
+        if not course:
+            conflicts.append(f"Row {line_number}: course code {course_text or '(missing)'} is not registered in {session.name}.")
+        if not venue:
+            conflicts.append(f"Row {line_number}: venue {venue_text or '(missing)'} is not an active registered examination hall.")
+
+        records.append({
+            "date": exam_date.isoformat() if exam_date else "",
+            "start_time": start.strftime("%H:%M") if start else "",
+            "end_time": end.strftime("%H:%M") if end else "",
+            "course_code": course.code if course else course_code,
+            "course_title": course.title if course else "",
+            "venues": [venue.name] if venue else ([venue_text] if venue_text else []),
+            "confidence": 1,
+            "source_line": line_number,
+        })
+
+    if not records:
+        conflicts.append("The CSV contains a header but no examination rows.")
+    _parsed, validation_conflicts = validate_timetable_records(records, institution, session)
+    conflicts.extend(validation_conflicts)
+    return records, list(dict.fromkeys(conflicts))
 
 
 def _local_interpretation(text, institution, session):
@@ -338,6 +434,12 @@ def interpret_timetable_upload(upload):
     except Exception:
         logger.exception("Unable to read examination timetable upload id=%s", upload.pk)
         return [], ["The document could not be read. Check the file and upload it again."], False
+
+    if suffix == "csv":
+        structured = _structured_csv_timetable(text, upload.institution, upload.academic_session)
+        if structured is not None:
+            records, conflicts = structured
+            return records, conflicts, False
 
     records, conflicts = _local_interpretation(text, upload.institution, upload.academic_session)
     ai_used = False
@@ -605,7 +707,12 @@ def validate_timetable_records(records, institution, session):
         if course and exam_date and start and end:
             for previous_start, previous_end in course_slots[(course.pk, exam_date)]:
                 if start < previous_end and end > previous_start:
-                    conflicts.append(f"{course.code} has overlapping examination times on {exam_date:%d %B %Y}.")
+                    if start == previous_start and end == previous_end:
+                        conflicts.append(
+                            f"{course.code} is listed more than once for the {start:%H:%M}–{end:%H:%M} examination on {exam_date:%d %B %Y}."
+                        )
+                    else:
+                        conflicts.append(f"{course.code} has overlapping examination times on {exam_date:%d %B %Y}.")
             course_slots[(course.pk, exam_date)].append((start, end))
         if course and exam_date and start and end and venues:
             parsed.append((exam_date, start, end, course, list(dict.fromkeys(venues)), str(record.get("course_title", ""))[:200]))
