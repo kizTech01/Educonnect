@@ -46,7 +46,7 @@ from .services import create_alert
 
 logger = logging.getLogger(__name__)
 COURSE_CODE_RE = re.compile(r"(?<![A-Z0-9])([A-Z]{2,6}\s?-?\s?\d{3,4})(?!\d)", re.I)
-DATE_RE = re.compile(r"\b(\d{1,2})\s+([A-Za-z]{3,12})\s+(\d{4})\b")
+DATE_RE = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,12})\s+(\d{4})\b", re.I)
 ISO_DATE_RE = re.compile(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b")
 TIME_RANGE_RE = re.compile(
     r"\b(\d{1,2}[:.]\d{2}\s*(?:a\.?m\.?|p\.?m\.?)?)\s*(?:-|–|—|\bto\b)\s*"
@@ -62,6 +62,28 @@ SUSPICIOUS_TIMETABLE_CONTENT_RE = re.compile(
 
 def _normalise_code(value):
     return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+
+
+def _matching_halls_in_text(text, halls):
+    normalized_text = re.sub(r"[^A-Z0-9]+", " ", str(text or "").upper()).strip()
+    occupied_spans = []
+    matches = {}
+    sorted_halls = sorted(
+        halls,
+        key=lambda hall: len(re.sub(r"[^A-Z0-9]+", " ", hall.name.upper()).strip()),
+        reverse=True,
+    )
+    for hall in sorted_halls:
+        normalized_name = re.sub(r"[^A-Z0-9]+", " ", hall.name.upper()).strip()
+        if not normalized_name:
+            continue
+        pattern = re.compile(r"(?<![A-Z0-9])" + re.escape(normalized_name) + r"(?![A-Z0-9])")
+        for match in pattern.finditer(normalized_text):
+            if any(start < match.end() and end > match.start() for start, end in occupied_spans):
+                continue
+            occupied_spans.append((match.start(), match.end()))
+            matches.setdefault(hall.pk, (match.start(), hall))
+    return [hall for _position, hall in sorted(matches.values(), key=lambda item: item[0])]
 
 
 def _parse_date(text):
@@ -115,16 +137,17 @@ def _local_interpretation(text, institution, session):
             current_start = _parse_clock(time_match.group(1))
             current_end = _parse_clock(time_match.group(2))
 
-        codes = [_normalise_code(match) for match in COURSE_CODE_RE.findall(line)]
+        code_search_line = ISO_DATE_RE.sub(" ", DATE_RE.sub(" ", line))
+        codes = [_normalise_code(match) for match in COURSE_CODE_RE.findall(code_search_line)]
         # University tables often abbreviate a combined course as CSC201/202.
-        abbreviated = re.search(r"\b([A-Z]{2,6})\s?(\d{3,4})\s*/\s*(\d{3,4})\b", line, re.I)
+        abbreviated = re.search(r"\b([A-Z]{2,6})\s?(\d{3,4})\s*/\s*(\d{3,4})\b", code_search_line, re.I)
         if abbreviated:
             codes.extend((_normalise_code(abbreviated.group(1) + abbreviated.group(3)),))
         codes = list(dict.fromkeys(code for code in codes if code))
         if not codes:
             continue
 
-        venue_matches = [hall.name for hall in halls if hall.name.casefold() in line.casefold()]
+        venue_matches = [hall.name for hall in _matching_halls_in_text(line, halls)]
         for code in codes:
             course = courses.get(code)
             if not current_date:

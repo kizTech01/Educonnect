@@ -341,6 +341,58 @@ class ExaminationManagementTests(TestCase):
         examination = upload.periods.get().examinations.get(course=course)
         self.assertEqual(examination.venue_names, [hall.name])
 
+    def test_uploaded_course_codes_and_venues_drive_group_and_hall_assignments(self):
+        courses = [
+            self.make_course("CSC101", "Computing 101"),
+            self.make_course("CSC102", "Computing 102"),
+            self.make_course("MAT101", "Mathematics 101"),
+            self.make_course("MAT102", "Mathematics 102"),
+        ]
+        first_hall = self.make_hall("Main Hall", seat_numbers=["001", "002", "003", "004"])
+        second_hall = self.make_hall("CBT Centre", seat_numbers=["001", "002", "003", "004"])
+        for index, course in enumerate(courses):
+            self.make_student(f"upload-student-{index}", course, f"UPL-{index:03d}")
+        exam_date = timezone.localdate() + timedelta(days=3)
+        date_label = exam_date.strftime("%A, %d %B %Y")
+        rows = [
+            f"{date_label}, 8:00 AM - 11:00 AM, CSC101, {first_hall.name}",
+            f"{date_label}, 8:00 AM - 11:00 AM, CSC102, {first_hall.name}",
+            f"{date_label}, 8:00 AM - 11:00 AM, MAT101, {second_hall.name}",
+            f"{date_label}, 8:00 AM - 11:00 AM, MAT102, {second_hall.name}",
+        ]
+        self.client.force_login(self.admin)
+
+        response = self.client.post(
+            reverse("portal:exam-timetables"),
+            {"file": SimpleUploadedFile("grouped-timetable.csv", "\n".join(rows).encode())},
+        )
+
+        self.assertRedirects(response, reverse("portal:exam-timetable"))
+        upload = ExaminationTimetableUpload.objects.get(institution=self.institution)
+        period = upload.periods.get()
+        examinations = {examination.course.code: examination for examination in period.examinations.all()}
+        self.assertEqual(set(examinations), {course.code for course in courses})
+        self.assertEqual(examinations["CSC101"].venue_names, [first_hall.name])
+        self.assertEqual(examinations["CSC102"].venue_names, [first_hall.name])
+        self.assertEqual(examinations["MAT101"].venue_names, [second_hall.name])
+        self.assertEqual(examinations["MAT102"].venue_names, [second_hall.name])
+
+        result = generate_period_allocations(period, self.officer)
+
+        period.refresh_from_db()
+        self.assertEqual(result["groups"], 2)
+        self.assertEqual(period.grouping_calculation["group_course_counts"], [2, 2])
+        course_groups = []
+        for examination in period.examinations.prefetch_related("hall_assignments__hall"):
+            course_groups.append(
+                examination.hall_assignments.values_list("group__number", flat=True).distinct().get()
+            )
+            self.assertEqual(
+                set(examination.hall_assignments.values_list("hall__name", flat=True)),
+                set(examination.venue_names),
+            )
+        self.assertEqual(sorted(course_groups.count(number) for number in set(course_groups)), [2, 2])
+
     def test_hod_can_edit_its_department_timetable_entry(self):
         course = self.make_course("CSC101")
         hall = self.make_hall("MPH")
@@ -542,6 +594,26 @@ class ExaminationManagementTests(TestCase):
         self.assertEqual(len(records), 2)
         self.assertEqual(records[0]["course_code"], course.code)
         self.assertEqual(records[0]["venues"], ["MPH", "LTI 1"])
+
+    def test_timetable_parser_ignores_month_year_as_course_and_prefers_full_hall_name(self):
+        course = self.make_course("CSC101")
+        self.make_hall("LT1")
+        long_hall = self.make_hall("LT1&2")
+        upload = ExaminationTimetableUpload.objects.create(
+            institution=self.institution, academic_session=self.session, uploaded_by=self.admin,
+            file=SimpleUploadedFile(
+                "abbreviated-date.csv",
+                b"Tuesday, 22 Dec 2026, 8:00 AM - 11:00 AM, CSC101, LT1&2",
+            ),
+        )
+
+        records, conflicts, ai_used = interpret_timetable_upload(upload)
+
+        self.assertFalse(ai_used)
+        self.assertEqual(conflicts, [])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["course_code"], course.code)
+        self.assertEqual(records[0]["venues"], [long_hall.name])
 
     def test_allocation_respects_capacity_physical_rows_and_number_interval(self):
         course = self.make_course()
