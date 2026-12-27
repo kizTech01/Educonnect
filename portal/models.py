@@ -2333,6 +2333,13 @@ class DepartmentalAssociation(TimeStampedModel):
     name = models.CharField(max_length=120)
     code = models.SlugField(max_length=50)
     is_constant = models.BooleanField(default=False)
+    student_level = models.CharField(
+        max_length=20,
+        choices=[("", "All levels"), *LEVEL_CHOICES],
+        blank=True,
+        default="",
+        help_text="Leave blank to require this association from every level.",
+    )
 
     class Meta:
         ordering = ["created_at", "name"]
@@ -3520,6 +3527,10 @@ class ExaminationSeatingRules(TimeStampedModel):
     minimum_row_interval = models.PositiveSmallIntegerField(default=2)
     prevent_adjacent_seats = models.BooleanField(default=True)
     separation_scope = models.CharField(max_length=20, choices=SeparationScope.choices, default=SeparationScope.COURSE)
+    overrides_scoped_rules = models.BooleanField(
+        default=False,
+        help_text="An explicitly saved all-halls rule takes precedence over hall-specific rules.",
+    )
 
     class Meta:
         ordering = ["hall__name", "academic_session__name"]

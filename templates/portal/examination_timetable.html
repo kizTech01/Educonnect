@@ -1,10 +1,10 @@
 {% extends 'portal/dashboard_base.html' %}
 
-{% block title %}EXAM TIMETABLE | EduConnect{% endblock %}
+{% block title %}Exam Timetable | EduConnect{% endblock %}
 
 {% block dashboard_content %}
 <section class="panel-card">
-    <div class="panel-head"><h2>EXAM TIMETABLE</h2>{% if can_export %}<a class="ghost-btn" href="{{ export_url }}">Export CSV</a>{% endif %}</div>
+    <div class="panel-head"><h2>Exam Timetable</h2>{% if can_export %}<a class="ghost-btn" href="{{ export_url }}">Export CSV</a>{% endif %}</div>
     {% if department %}<p class="muted-note">Scope: {{ department.name }}. Only its examination arrangements are shown.</p>{% endif %}
     <form method="get" class="form-grid exam-filter-grid">
         <label>Search<input type="search" name="search" value="{{ search }}" placeholder="Course, hall, department, or faculty"></label>
@@ -18,13 +18,39 @@
         <label>Allocation status<select name="status"><option value="">All statuses</option><option value="draft" {% if filters.status == "draft" %}selected{% endif %}>Draft</option><option value="approved" {% if filters.status == "approved" %}selected{% endif %}>Approved</option><option value="published" {% if filters.status == "published" %}selected{% endif %}>Published</option></select></label>
         <div><button type="submit" class="primary-btn">Search</button> <a class="ghost-btn" href="{% url 'portal:exam-timetable' %}">Clear</a></div>
     </form>
-    {% if periods %}<div class="table-wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Session</th><th>Courses</th><th>Allocated</th><th>Status</th><th></th></tr></thead><tbody>
-        {% for period in periods %}<tr>
-            <td>{{ period.exam_date|date:"D, d M Y" }}</td><td>{{ period.starts_at|time:"g:i A" }} – {{ period.ends_at|time:"g:i A" }}</td>
-            <td>{{ period.academic_session.name }}</td><td>{{ period.course_count }}</td><td>{{ period.allocation_count }}</td>
-            <td><span class="status-pill">{{ period.get_status_display }}</span></td><td><a class="ghost-btn small" href="{% url 'portal:exam-period-detail' period.id %}">Open</a></td>
-        </tr>{% endfor %}
-    </tbody></table></div>{% else %}<p class="muted-note">No examination periods match these filters.</p>{% endif %}
+    {% if timetable_days %}
+        <div class="table-wrap">
+            <table class="exam-timetable-grid">
+                <thead><tr><th>Day / Date</th>{% for slot in timetable_slots %}<th>{{ slot.label }}</th>{% endfor %}</tr></thead>
+                <tbody>
+                    {% for day in timetable_days %}
+                        <tr>
+                            <th scope="row">{{ day.date|date:"l" }}<br>{{ day.date|date:"d F Y" }}</th>
+                            {% for cell in day.slots %}
+                                <td>
+                                    {% for period in cell.periods %}
+                                        <div class="exam-timetable-period">
+                                            <small>{{ period.academic_session.name }} · {{ period.get_status_display }}</small>
+                                            {% for examination in period.visible_examinations %}
+                                                <div class="exam-timetable-course">
+                                                    <strong>{{ examination.course.code }}</strong> — {{ examination.title }}<br>
+                                                    <span>{{ examination.venue_names|join:", " }}</span>
+                                                </div>
+                                            {% endfor %}
+                                            <a class="ghost-btn small" href="{% url 'portal:exam-period-detail' period.id %}">Open / edit</a>
+                                        </div>
+                                    {% empty %}<span class="table-cell-muted">—</span>{% endfor %}
+                                </td>
+                            {% endfor %}
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    {% else %}<p class="muted-note">No examination periods match these filters.</p>{% endif %}
 </section>
-<style>.exam-filter-grid{grid-template-columns:repeat(auto-fit,minmax(180px,1fr));align-items:end}.exam-filter-grid label{display:flex;flex-direction:column;gap:.25rem}</style>
+<style>
+.exam-filter-grid{grid-template-columns:repeat(auto-fit,minmax(180px,1fr));align-items:end}.exam-filter-grid label{display:flex;flex-direction:column;gap:.25rem}
+.exam-timetable-grid{min-width:760px}.exam-timetable-grid th:first-child{min-width:150px}.exam-timetable-grid td{vertical-align:top;min-width:220px}.exam-timetable-period{display:grid;gap:.45rem}.exam-timetable-course{padding:.45rem 0;border-top:1px solid var(--border-color,#ddd)}.exam-timetable-course span{font-size:.9em;color:var(--muted-color,#666)}
+</style>
 {% endblock %}

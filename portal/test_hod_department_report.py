@@ -215,3 +215,52 @@ class HODDepartmentReportTests(TestCase):
         response = self.client.get(reverse("portal:hod-department-report"))
 
         self.assertEqual(response.status_code, 403, response.headers.get("Location"))
+
+    def test_level_association_report_and_download_only_include_eligible_paid_students(self):
+        association = DepartmentalAssociation.objects.create(
+            institution=self.institution,
+            department=self.department,
+            name="Level 200 Society",
+            code="level-200-society",
+            student_level="200",
+        )
+        DepartmentalFee.objects.create(
+            institution=self.institution,
+            session=self.session,
+            department=self.department,
+            association=association,
+            amount=Decimal("20.00"),
+        )
+        eligible = self.make_student("level-200-paid", level="200")
+        eligible.id_number = "REPORT-200"
+        eligible.save(update_fields=["id_number"])
+        ineligible = self.make_student("level-300-paid", level="300")
+        ineligible.id_number = "REPORT-300"
+        ineligible.save(update_fields=["id_number"])
+        for student in (eligible, ineligible):
+            payment = self.make_payment(student, amount="20.00", summary=association.name)
+            if student == eligible:
+                DepartmentalPaymentItem.objects.create(
+                    institution=self.institution,
+                    payment=payment,
+                    association=association,
+                    amount=Decimal("20.00"),
+                )
+        self.client.force_login(self.hod)
+
+        report = self.client.get(reverse("portal:hod-department-report"))
+        level_row = next(
+            row for row in report.context["association_report"]
+            if row["association"].pk == association.pk
+        )
+        self.assertEqual(level_row["eligible_students"], 1)
+        self.assertEqual(level_row["paid_students"], 1)
+        self.assertEqual(level_row["student_level_label"], "200")
+
+        response = self.client.get(reverse(
+            "portal:hod-association-paid-students", kwargs={"association_id": association.pk},
+        ))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("REPORT-200", response.content.decode("utf-8-sig"))
+        self.assertNotIn("REPORT-300", response.content.decode("utf-8-sig"))

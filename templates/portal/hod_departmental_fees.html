@@ -11,8 +11,9 @@
     <form method="post" class="stack-form">
         {% csrf_token %}
         <input type="hidden" name="action" value="create-association">
-        <p class="muted-note">New associations are required for {{ department.name }} students. Create them before current-session payments begin, then set a positive fee for each session.</p>
+        <p class="muted-note">Choose a student level to make the association apply only to that level. Leave it at All levels to require payment from every student in {{ department.name }}. Create it before current-session payments begin, then set a positive fee.</p>
         <label>{{ association_form.name.label }} {{ association_form.name }} {{ association_form.name.errors }}</label>
+        <label>{{ association_form.student_level.label }} {{ association_form.student_level }} {{ association_form.student_level.errors }}</label>
         <button type="submit" class="ghost-btn">Create New Association</button>
     </form>
     <div class="message-list association-list">
@@ -21,7 +22,7 @@
                 <div class="message-item shell">
                     <div>
                         <strong>{{ fee.association.name }}</strong>
-                        <span>Custom association for {{ department.name }}</span>
+                        <span>Custom association for {{ department.name }} · {{ fee.association.get_student_level_display }}</span>
                     </div>
                     <form method="post">
                         {% csrf_token %}

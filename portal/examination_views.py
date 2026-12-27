@@ -22,6 +22,7 @@ from .examination_forms import (
     ExaminationConfigurationForm,
     ExaminationHallForm,
     ExaminationSeatingRulesForm,
+    ExaminationTimetableEntryForm,
     ExaminationTimetableUploadForm,
     TimetableReviewForm,
 )
@@ -46,6 +47,7 @@ from .models import (
     ExaminationPeriod,
     ExaminationSeatingRules,
     ExaminationTimetableUpload,
+    AcademicSession,
     RoleAssignment,
     ScheduledExamination,
     StudentExamAllocation,
@@ -177,6 +179,50 @@ def examination_seating_rules(request):
                 messages.success(request, "Examination grouping defaults were saved.")
                 return redirect("portal:exam-seating-rules")
             messages.error(request, _form_errors(configuration_form))
+        elif action == "delete-rule":
+            rule = get_object_or_404(
+                ExaminationSeatingRules, pk=request.POST.get("rule_id"), institution_id=institution.pk,
+            )
+            old_values = {
+                "hall_id": rule.hall_id,
+                "academic_session_id": rule.academic_session_id,
+                "minimum_seat_number_interval": rule.minimum_seat_number_interval,
+                "minimum_row_interval": rule.minimum_row_interval,
+                "prevent_adjacent_seats": rule.prevent_adjacent_seats,
+                "separation_scope": rule.separation_scope,
+                "overrides_scoped_rules": rule.overrides_scoped_rules,
+            }
+            if rule.hall_id is None and rule.academic_session_id is None:
+                rule.minimum_seat_number_interval = 3
+                rule.minimum_row_interval = 2
+                rule.prevent_adjacent_seats = True
+                rule.separation_scope = ExaminationSeatingRules.SeparationScope.COURSE
+                rule.overrides_scoped_rules = False
+                rule.save(update_fields=[
+                    "minimum_seat_number_interval", "minimum_row_interval", "prevent_adjacent_seats",
+                    "separation_scope", "overrides_scoped_rules", "updated_at",
+                ])
+                messages.success(request, "The institution-wide rule was reset to the default seating rules.")
+                action_name = "seating_rule_reset"
+            else:
+                rule.delete()
+                messages.success(request, "The seating rule was deleted.")
+                action_name = "seating_rule_deleted"
+            ExamAllocationAudit.objects.create(
+                institution_id=institution.pk, actor=request.user, action=action_name,
+                old_value=old_values,
+            )
+            return redirect("portal:exam-seating-rules")
+        elif action == "reset-rules":
+            with transaction.atomic():
+                removed_count, _ = ExaminationSeatingRules.objects.filter(institution_id=institution.pk).delete()
+                default_rule = ExaminationSeatingRules.objects.create(institution_id=institution.pk)
+            ExamAllocationAudit.objects.create(
+                institution_id=institution.pk, actor=request.user, action="seating_rules_reset",
+                new_value={"removed_rules": removed_count, "default_rule_id": default_rule.pk},
+            )
+            messages.success(request, "All seating rules were reset to the institution defaults.")
+            return redirect("portal:exam-seating-rules")
         elif action == "rule":
             hall_id = request.POST.get("hall") or None
             session_id = request.POST.get("academic_session") or None
@@ -198,6 +244,7 @@ def examination_seating_rules(request):
                 try:
                     saved_rule = rule_form.save(commit=False)
                     saved_rule.institution_id = institution.pk
+                    saved_rule.overrides_scoped_rules = saved_rule.hall_id is None
                     saved_rule.full_clean()
                     saved_rule.save()
                     new_values = {
@@ -207,6 +254,7 @@ def examination_seating_rules(request):
                         "minimum_row_interval": saved_rule.minimum_row_interval,
                         "prevent_adjacent_seats": saved_rule.prevent_adjacent_seats,
                         "separation_scope": saved_rule.separation_scope,
+                        "overrides_scoped_rules": saved_rule.overrides_scoped_rules,
                     }
                     if old_values != new_values:
                         ExamAllocationAudit.objects.create(
@@ -229,6 +277,9 @@ def examination_seating_rules(request):
 @require_http_methods(["GET", "POST"])
 def examination_timetables(request):
     institution = request.user.institution
+    current_session = AcademicSession.objects.filter(
+        institution_id=institution.pk, is_current=True,
+    ).first()
     form = ExaminationTimetableUploadForm(institution=institution)
     egress = AIDataEgressApproval.all_objects.filter(
         institution_id=institution.pk,
@@ -267,26 +318,50 @@ def examination_timetables(request):
             return redirect("portal:exam-timetables")
         form = ExaminationTimetableUploadForm(request.POST, request.FILES, institution=institution)
         if form.is_valid():
-            upload = form.save(commit=False)
-            upload.institution_id = institution.pk
-            upload.uploaded_by = request.user
-            upload.save()
-            records, conflicts, ai_used = interpret_timetable_upload(upload)
-            upload.extracted_records = records
-            upload.conflicts = conflicts
-            upload.ai_extraction_used = ai_used
-            upload.save(update_fields=["extracted_records", "conflicts", "ai_extraction_used", "updated_at"])
-            ExamAllocationAudit.objects.create(
-                institution_id=institution.pk, actor=request.user, action="timetable_uploaded",
-                new_value={"upload_id": upload.pk, "file_name": upload.file.name.rsplit("/", 1)[-1], "records": len(records)},
-            )
-            messages.success(request, "The timetable was uploaded. Review and correct the extracted entries before approval.")
-            return redirect("portal:exam-timetable-review", upload_id=upload.pk)
+            if not current_session:
+                form.add_error(None, "Create and select the current academic session before uploading a timetable.")
+            else:
+                upload = form.save(commit=False)
+                upload.institution_id = institution.pk
+                upload.academic_session = current_session
+                upload.uploaded_by = request.user
+                upload.save()
+                records, conflicts, ai_used = interpret_timetable_upload(upload)
+                upload.extracted_records = records
+                upload.conflicts = conflicts
+                upload.ai_extraction_used = ai_used
+                upload.save(update_fields=["extracted_records", "conflicts", "ai_extraction_used", "updated_at"])
+                ExamAllocationAudit.objects.create(
+                    institution_id=institution.pk, actor=request.user, action="timetable_uploaded",
+                    new_value={
+                        "upload_id": upload.pk,
+                        "file_name": upload.file.name.rsplit("/", 1)[-1],
+                        "records": len(records),
+                        "semester": current_session.semester,
+                    },
+                )
+                if records and not conflicts:
+                    try:
+                        created_periods = approve_timetable_upload(upload, records, request.user)
+                    except ValidationError as exc:
+                        upload.conflicts = exc.messages
+                        upload.save(update_fields=["conflicts", "updated_at"])
+                        messages.warning(request, "The timetable was read, but needs review before it can be saved.")
+                        return redirect("portal:exam-timetable-review", upload_id=upload.pk)
+                    messages.success(
+                        request,
+                        f"The {current_session.get_semester_display()} timetable was saved with "
+                        f"{len(records)} entries across {len(created_periods)} examination periods.",
+                    )
+                    return redirect("portal:exam-timetable")
+                messages.warning(request, "The timetable upload needs review. Correct any flagged entries before saving it.")
+                return redirect("portal:exam-timetable-review", upload_id=upload.pk)
         messages.error(request, _form_errors(form))
     uploads = ExaminationTimetableUpload.objects.filter(institution_id=institution.pk).select_related("academic_session", "uploaded_by", "approved_by")
     periods = ExaminationPeriod.objects.filter(institution_id=institution.pk).annotate(course_count=Count("examinations", distinct=True)).order_by("-exam_date", "-starts_at")[:100]
     return render(request, "portal/examination_timetables.html", dashboard_context(
         request, "Upload Examination Timetable", form=form, uploads=uploads, periods=periods,
+        current_session=current_session,
         ai_available=bool(getattr(settings, "OPENAI_API_KEY", "") and settings.OPENAI_DOCUMENT_EXTRACTION_ENABLED),
         ai_approved=ai_timetable_egress_approved(institution), egress=egress,
     ))
@@ -371,8 +446,18 @@ def download_timetable_file(request, upload_id):
 def _period_scope(request):
     periods = ExaminationPeriod.objects.filter(institution_id=request.user.institution_id)
     department = None
-    if request.user.has_role(User.Role.HOD) and not request.user.has_role(User.Role.EXAM_OFFICER, User.Role.ADMIN):
+    if request.user.has_role(User.Role.ADMIN):
+        return periods, department
+    if request.user.has_role(User.Role.HOD):
         department = hod_department_for(request)
+        periods = periods.filter(examinations__course__department=department).distinct()
+    elif request.user.has_role(User.Role.EXAM_OFFICER):
+        assignment = request.user.role_assignments.filter(
+            role=User.Role.EXAM_OFFICER, is_active=True, department__isnull=False,
+        ).select_related("department").first()
+        department = assignment.department if assignment else request.user.department
+        if not department:
+            raise PermissionDenied("An Exam Officer must be assigned to a department.")
         periods = periods.filter(examinations__course__department=department).distinct()
     return periods, department
 
@@ -422,11 +507,16 @@ def examination_timetable(request):
             periods = periods.filter(exam_date=date.fromisoformat(selected_date))
         except ValueError:
             messages.error(request, "Choose a valid examination date.")
-    periods = periods.annotate(course_count=Count("examinations", distinct=True), allocation_count=Count("allocations", distinct=True)).select_related("academic_session").prefetch_related(
+    visible_exam_filter = Q(examinations__course__department=department) if department else Q()
+    visible_allocation_filter = Q(allocations__examination__course__department=department) if department else Q()
+    periods = periods.annotate(
+        course_count=Count("examinations", filter=visible_exam_filter, distinct=True),
+        allocation_count=Count("allocations", filter=visible_allocation_filter, distinct=True),
+    ).select_related("academic_session").prefetch_related(
         "examinations__course__department__faculty",
         "examinations__hall_assignments__group",
         "examinations__hall_assignments__hall",
-    ).order_by("exam_date", "starts_at")
+    ).order_by("-exam_date", "starts_at")
     can_export = request.user.has_role(User.Role.ADMIN, User.Role.EXAM_OFFICER)
     if request.GET.get("export") == "csv" and can_export:
         response = HttpResponse(content_type="text/csv; charset=utf-8")
@@ -435,7 +525,10 @@ def examination_timetable(request):
         report = csv.writer(response)
         report.writerow(["Date", "Start", "End", "Session", "Course code", "Course title", "Faculty", "Department", "Group", "Hall", "Allocated candidates", "Status"])
         for period in periods:
-            for examination in period.examinations.all():
+            examinations = period.examinations.all()
+            if department:
+                examinations = examinations.filter(course__department=department)
+            for examination in examinations:
                 assignments = list(examination.hall_assignments.all())
                 if assignments:
                     for assignment in assignments:
@@ -456,8 +549,76 @@ def examination_timetable(request):
     export_params = request.GET.copy()
     export_params["export"] = "csv"
     export_url = "?" + urlencode(export_params)
+    periods = list(periods)
+    slot_keys = sorted({
+        (period.starts_at, period.ends_at)
+        for period in periods
+    })
+    timetable_slots = [
+        {
+            "key": key,
+            "label": (
+                f"{key[0].strftime('%I:%M %p').lstrip('0')} – "
+                f"{key[1].strftime('%I:%M %p').lstrip('0')}"
+            ),
+        }
+        for key in slot_keys
+    ]
+    periods_by_date = {}
+    for period in periods:
+        examinations = list(period.examinations.all())
+        if department:
+            examinations = [exam for exam in examinations if exam.course.department_id == department.pk]
+        if search:
+            term = search.casefold()
+            examinations = [exam for exam in examinations if any(
+                term in str(value or "").casefold()
+                for value in (
+                    exam.course.code,
+                    exam.course.title,
+                    exam.course.department.name,
+                    exam.course.department.faculty.name,
+                    " ".join(exam.venue_names or []),
+                )
+            )]
+        if filters["course"]:
+            term = filters["course"].casefold()
+            examinations = [exam for exam in examinations if term in exam.course.code.casefold() or term in exam.course.title.casefold()]
+        if filters["venue"]:
+            term = filters["venue"].casefold()
+            examinations = [exam for exam in examinations if term in " ".join(exam.venue_names or []).casefold()]
+        if filters["department"]:
+            term = filters["department"].casefold()
+            examinations = [exam for exam in examinations if term in exam.course.department.name.casefold()]
+        if filters["faculty"]:
+            term = filters["faculty"].casefold()
+            examinations = [exam for exam in examinations if term in exam.course.department.faculty.name.casefold()]
+        if filters["group"]:
+            try:
+                requested_group = int(filters["group"])
+            except ValueError:
+                requested_group = None
+            if requested_group is not None:
+                examinations = [exam for exam in examinations if any(
+                    assignment.group.number == requested_group for assignment in exam.hall_assignments.all()
+                )]
+        period.visible_examinations = examinations
+        periods_by_date.setdefault(period.exam_date, {}).setdefault((period.starts_at, period.ends_at), []).append(period)
+    timetable_days = [
+        {
+            "date": exam_date,
+            "slots": [
+                {
+                    "periods": date_periods.get(slot["key"], []),
+                }
+                for slot in timetable_slots
+            ],
+        }
+        for exam_date, date_periods in sorted(periods_by_date.items(), reverse=True)
+    ]
     return render(request, "portal/examination_timetable.html", dashboard_context(
-        request, "EXAM TIMETABLE", periods=periods, department=department, search=search, selected_date=selected_date,
+        request, "Exam Timetable", periods=periods, timetable_days=timetable_days, timetable_slots=timetable_slots,
+        department=department, search=search, selected_date=selected_date,
         filters=filters, can_export=can_export, export_url=export_url,
     ))
 
@@ -468,36 +629,151 @@ def examination_period_detail(request, period_id):
     periods, department = _period_scope(request)
     period = get_object_or_404(periods.select_related("academic_session"), pk=period_id)
     can_manage = request.user.has_role(User.Role.ADMIN, User.Role.EXAM_OFFICER)
+    can_edit_timetable = request.user.has_role(User.Role.ADMIN, User.Role.EXAM_OFFICER, User.Role.HOD)
+    bound_edit_form = None
+    editing_exam_id = None
     if request.method == "POST":
-        if not can_manage:
-            raise PermissionDenied("HOD access is read-only for examination allocations.")
         action = request.POST.get("action")
-        reason = request.POST.get("reason", "").strip()[:1000]
-        try:
-            if action == "generate":
-                result = generate_period_allocations(period, request.user, reason=reason)
-                messages.success(request, f"Generated {result['allocation_count']} student allocations across {result['groups']} groups.")
-            elif action == "regenerate":
-                result = generate_period_allocations(period, request.user, reason=reason, regenerate=True)
-                messages.success(request, f"Generated a replacement draft for {result['allocation_count']} students.")
-            elif action == "revise-published":
-                result = generate_period_allocations(
-                    period, request.user, reason=reason, regenerate=True, allow_published=True,
-                )
-                messages.success(request, f"Revised published arrangements for {result['allocation_count']} students. Affected students have been notified.")
-            elif action == "publish":
-                count = publish_period_allocations(period, request.user)
-                messages.success(request, f"Published {count} student examination allocations.")
+        if action == "edit-timetable":
+            if not can_edit_timetable:
+                raise PermissionDenied("You cannot edit this timetable.")
+            examination_queryset = period.examinations.select_related("course")
+            if department:
+                examination_queryset = examination_queryset.filter(course__department=department)
+            examination = get_object_or_404(examination_queryset, pk=request.POST.get("examination_id"))
+            editing_exam_id = examination.pk
+            bound_edit_form = ExaminationTimetableEntryForm(
+                request.POST,
+                institution=request.user.institution,
+                session=period.academic_session,
+                department=department,
+            )
+            if bound_edit_form.is_valid():
+                data = bound_edit_form.cleaned_data
+                try:
+                    with transaction.atomic():
+                        old_period = ExaminationPeriod.objects.select_for_update().get(
+                            pk=period.pk, institution_id=period.institution_id,
+                        )
+                        if old_period.status == ExaminationPeriod.Status.PUBLISHED:
+                            raise ValidationError("Published examination timetables cannot be edited.")
+                        if old_period.allocations.exists():
+                            raise ValidationError("Edit this timetable before generating student seat allocations.")
+                        course = data["course"]
+                        target_period, _ = ExaminationPeriod.objects.get_or_create(
+                            institution_id=period.institution_id,
+                            academic_session=period.academic_session,
+                            exam_date=data["exam_date"],
+                            starts_at=data["starts_at"],
+                            ends_at=data["ends_at"],
+                            defaults={
+                                "timetable_upload": period.timetable_upload,
+                                "status": period.status,
+                            },
+                        )
+                        if target_period.status == ExaminationPeriod.Status.PUBLISHED:
+                            raise ValidationError("The selected date and time belong to a published period.")
+                        if target_period.allocations.exists():
+                            raise ValidationError("Edit the timetable before generating student seat allocations for its new period.")
+                        if target_period.examinations.exclude(pk=examination.pk).filter(course=course).exists():
+                            raise ValidationError(f"{course.code} is already scheduled in that date and time period.")
+                        old_values = {
+                            "period_id": old_period.pk,
+                            "date": old_period.exam_date.isoformat(),
+                            "starts_at": old_period.starts_at.strftime("%H:%M"),
+                            "ends_at": old_period.ends_at.strftime("%H:%M"),
+                            "course_id": examination.course_id,
+                            "venue_names": examination.venue_names,
+                        }
+                        examination.period = target_period
+                        examination.course = course
+                        examination.course_title = course.title
+                        examination.venue_names = [hall.name for hall in data["venues"]]
+                        examination.full_clean()
+                        examination.save()
+                        affected_periods = {old_period.pk: old_period, target_period.pk: target_period}
+                        for affected_period in affected_periods.values():
+                            affected_period.groups.all().delete()
+                            affected_period.grouping_calculation = {}
+                            affected_period.save(update_fields=["grouping_calculation", "updated_at"])
+                        ExamAllocationAudit.objects.create(
+                            institution_id=period.institution_id,
+                            period=target_period,
+                            actor=request.user,
+                            action="timetable_entry_updated",
+                            reason=f"Updated {course.code} timetable details.",
+                            old_value=old_values,
+                            new_value={
+                                "period_id": target_period.pk,
+                                "date": target_period.exam_date.isoformat(),
+                                "starts_at": target_period.starts_at.strftime("%H:%M"),
+                                "ends_at": target_period.ends_at.strftime("%H:%M"),
+                                "course_id": course.pk,
+                                "venue_names": examination.venue_names,
+                            },
+                        )
+                    messages.success(request, f"{course.code} timetable details were updated.")
+                    return redirect("portal:exam-period-detail", period_id=target_period.pk)
+                except (ValidationError, IntegrityError) as exc:
+                    error_text = "; ".join(exc.messages) if isinstance(exc, ValidationError) else "Another timetable entry already uses those details."
+                    bound_edit_form.add_error(None, error_text)
+                    messages.error(request, error_text)
             else:
-                messages.error(request, "Choose a valid examination action.")
-        except ValidationError as exc:
-            messages.error(request, "; ".join(exc.messages))
-        return redirect("portal:exam-period-detail", period_id=period.pk)
+                messages.error(request, _form_errors(bound_edit_form))
+        else:
+            if not can_manage:
+                raise PermissionDenied("HODs can edit timetable entries, but only an Institution Admin or Exam Officer can manage allocations.")
+            reason = request.POST.get("reason", "").strip()[:1000]
+            try:
+                if action == "generate":
+                    result = generate_period_allocations(period, request.user, reason=reason)
+                    messages.success(request, f"Generated {result['allocation_count']} student allocations across {result['groups']} groups.")
+                elif action == "regenerate":
+                    result = generate_period_allocations(period, request.user, reason=reason, regenerate=True)
+                    messages.success(request, f"Generated a replacement draft for {result['allocation_count']} students.")
+                elif action == "revise-published":
+                    result = generate_period_allocations(
+                        period, request.user, reason=reason, regenerate=True, allow_published=True,
+                    )
+                    messages.success(request, f"Revised published arrangements for {result['allocation_count']} students. Affected students have been notified.")
+                elif action == "publish":
+                    count = publish_period_allocations(period, request.user)
+                    messages.success(request, f"Published {count} student examination allocations.")
+                else:
+                    messages.error(request, "Choose a valid examination action.")
+            except ValidationError as exc:
+                messages.error(request, "; ".join(exc.messages))
+            return redirect("portal:exam-period-detail", period_id=period.pk)
     examinations = period.examinations.select_related("course", "course__department").prefetch_related(
         "hall_assignments__hall", "hall_assignments__group",
     ).annotate(candidate_count=Count("allocations", distinct=True))
     if department:
         examinations = examinations.filter(course__department=department)
+    examinations = list(examinations)
+    can_edit_period_entries = (
+        can_edit_timetable
+        and period.status != ExaminationPeriod.Status.PUBLISHED
+        and not period.allocations.exists()
+    )
+    for examination in examinations:
+        if bound_edit_form is not None and examination.pk == editing_exam_id:
+            examination.edit_form = bound_edit_form
+        elif can_edit_period_entries:
+            examination.edit_form = ExaminationTimetableEntryForm(
+                institution=request.user.institution,
+                session=period.academic_session,
+                department=department,
+                initial={
+                    "course": examination.course_id,
+                    "exam_date": period.exam_date,
+                    "starts_at": period.starts_at,
+                    "ends_at": period.ends_at,
+                    "venues": list(ExaminationHall.objects.filter(
+                        institution_id=period.institution_id,
+                        name__in=examination.venue_names,
+                    ).values_list("pk", flat=True)),
+                },
+            )
     allocations = StudentExamAllocation.objects.filter(
         institution_id=request.user.institution_id,
         period=period,
@@ -565,6 +841,7 @@ def examination_period_detail(request, period_id):
     return render(request, "portal/examination_period_detail.html", dashboard_context(
         request, "Examination Period", period=period, examinations=examinations, allocations=allocations,
         hall_layouts=hall_layouts, department=department, can_manage=can_manage, audits=audits,
+        can_edit_period_entries=can_edit_period_entries,
     ))
 
 

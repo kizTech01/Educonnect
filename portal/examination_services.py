@@ -93,7 +93,9 @@ def _parse_clock(value):
 def _local_interpretation(text, institution, session):
     courses = {
         _normalise_code(course.code): course
-        for course in session.courses.filter(institution_id=institution.pk)
+        for course in session.courses.filter(
+            institution_id=institution.pk, semester=session.semester,
+        )
     }
     halls = list(ExaminationHall.objects.filter(institution_id=institution.pk, is_active=True).order_by("-name"))
     current_date = None
@@ -247,9 +249,11 @@ def _openai_timetable_image_extract(uploaded_file, *, institution):
     mime_type = "image/png" if suffix == "png" else "image/jpeg"
     data_url = f"data:{mime_type};base64," + base64.b64encode(content).decode("ascii")
     prompt = (
-        "Read this official examination timetable image. Return a JSON object with an items array. Each item must contain "
-        "date (YYYY-MM-DD), start_time and end_time (24 hour HH:MM), course_code, course_title, venues (array), and "
-        "confidence from 0 to 1. Keep concurrent courses as separate items and never invent missing values."
+        "Read this official examination timetable image. It may be a grid with dates in the first column and time slots "
+        "across the other columns. Return a JSON object with an items array. Each course listed in a time-slot cell must "
+        "be a separate item with date (YYYY-MM-DD), start_time and end_time (24 hour HH:MM), course_code, course_title, "
+        "venues (array), and confidence from 0 to 1. Apply the date and time-slot headers to every course in their cells. "
+        "Keep concurrent courses separate, read all visible entries, and never invent or silently combine missing values."
     )
     body = json.dumps({
         "model": getattr(settings, "OPENAI_AUTOMATION_MODEL", "gpt-4.1-mini"),
@@ -535,7 +539,9 @@ def validate_timetable_records(records, institution, session):
     conflicts = []
     course_map = {
         _normalise_code(course.code): course
-        for course in session.courses.filter(institution_id=institution.pk)
+        for course in session.courses.filter(
+            institution_id=institution.pk, semester=session.semester,
+        )
     }
     halls_by_name = {hall.name.casefold(): hall for hall in ExaminationHall.objects.filter(institution_id=institution.pk, is_active=True)}
     parsed = []
@@ -694,6 +700,10 @@ def _rules_for(institution_id, session_id, hall_id):
     rules = list(ExaminationSeatingRules.objects.filter(institution_id=institution_id).filter(
         Q(academic_session__isnull=True) | Q(academic_session_id=session_id)
     ).filter(Q(hall__isnull=True) | Q(hall_id=hall_id)))
+    overriding_defaults = [rule for rule in rules if rule.hall_id is None and rule.overrides_scoped_rules]
+    if overriding_defaults:
+        overriding_defaults.sort(key=lambda item: item.academic_session_id == session_id, reverse=True)
+        return overriding_defaults[0]
     if not rules:
         default, _ = ExaminationSeatingRules.objects.get_or_create(
             institution_id=institution_id, hall=None, academic_session=None,
@@ -749,10 +759,6 @@ def _seat_is_allowed(examination, student, seat, accepted, rules):
     return True
 
 
-def _is_gst_cbt(examination, hall):
-    return examination.course.code.upper().startswith("GST") and re.sub(r"\s+", " ", hall.name.casefold()).strip() == "cbt centre"
-
-
 def _candidate_assignments(examination, students, group_number, groups, seats_by_hall, loads, accepted, assignment_map):
     halls = list(ExaminationHall.objects.filter(
         institution_id=examination.institution_id,
@@ -770,31 +776,30 @@ def _candidate_assignments(examination, students, group_number, groups, seats_by
         for hall in choices:
             if loads[hall.pk] >= loads.capacity_by_hall.get(hall.pk, 0):
                 continue
-            seat = None
-            if not _is_gst_cbt(examination, hall):
-                available = seats_by_hall[hall.pk]
-                if hall.pk not in loads.rules_by_hall:
-                    loads.rules_by_hall[hall.pk] = _rules_for(
-                        examination.institution_id, examination.period.academic_session_id, hall.pk,
-                    )
-                rules = loads.rules_by_hall[hall.pk]
-                random.shuffle(available)
-                scope_key = (
-                    examination.course.pk
-                    if rules and rules.separation_scope == ExaminationSeatingRules.SeparationScope.COURSE
-                    else examination.course.department_id
-                    if rules and rules.separation_scope == ExaminationSeatingRules.SeparationScope.DEPARTMENT
-                    else None
+            available = seats_by_hall[hall.pk]
+            if hall.pk not in loads.rules_by_hall:
+                loads.rules_by_hall[hall.pk] = _rules_for(
+                    examination.institution_id, examination.period.academic_session_id, hall.pk,
                 )
-                relevant = loads.separation_index[(hall.pk, rules.separation_scope, scope_key)] if rules else []
-                for candidate in available:
-                    if candidate.pk in loads.seat_ids:
-                        continue
-                    if _seat_is_allowed(examination, student, candidate, relevant, rules):
-                        seat = candidate
-                        break
-                if seat is None:
+            rules = loads.rules_by_hall[hall.pk]
+            random.shuffle(available)
+            scope_key = (
+                examination.course.pk
+                if rules and rules.separation_scope == ExaminationSeatingRules.SeparationScope.COURSE
+                else examination.course.department_id
+                if rules and rules.separation_scope == ExaminationSeatingRules.SeparationScope.DEPARTMENT
+                else None
+            )
+            relevant = loads.separation_index[(hall.pk, rules.separation_scope, scope_key)] if rules else []
+            seat = None
+            for candidate in available:
+                if candidate.pk in loads.seat_ids:
                     continue
+                if _seat_is_allowed(examination, student, candidate, relevant, rules):
+                    seat = candidate
+                    break
+            if seat is None:
+                continue
             key = (examination.pk, group_number, hall.pk)
             assignment = assignment_map.get(key)
             if assignment is None:

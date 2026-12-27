@@ -18,6 +18,7 @@ from .examination_services import (
     dispatch_due_exam_reminders,
     generate_period_allocations,
     interpret_timetable_upload,
+    _rules_for,
     publish_period_allocations,
     save_hall_layout,
 )
@@ -298,6 +299,85 @@ class ExaminationManagementTests(TestCase):
         self.assertEqual(rule_form.fields["academic_session"].empty_label, "All sessions")
         self.assertNotIn("Foreign Rules Hall", [hall.name for hall in rule_form.fields["hall"].queryset])
 
+    def test_saved_all_halls_rule_overrides_hall_specific_rules(self):
+        hall = self.make_hall("Override Hall")
+        all_halls_rule = ExaminationSeatingRules.objects.create(
+            institution=self.institution,
+            minimum_seat_number_interval=1,
+            minimum_row_interval=0,
+            prevent_adjacent_seats=False,
+            overrides_scoped_rules=True,
+        )
+        ExaminationSeatingRules.objects.create(
+            institution=self.institution,
+            hall=hall,
+            academic_session=self.session,
+            minimum_seat_number_interval=8,
+            minimum_row_interval=4,
+            prevent_adjacent_seats=True,
+            separation_scope=ExaminationSeatingRules.SeparationScope.SESSION,
+        )
+
+        selected = _rules_for(self.institution.pk, self.session.pk, hall.pk)
+
+        self.assertEqual(selected.pk, all_halls_rule.pk)
+
+    def test_current_semester_timetable_upload_is_saved_automatically(self):
+        course = self.make_course("CSC101")
+        hall = self.make_hall("MPH")
+        self.client.force_login(self.admin)
+        response = self.client.post(
+            reverse("portal:exam-timetables"),
+            {"file": SimpleUploadedFile(
+                "semester-timetable.csv",
+                b"Tuesday, 22 December 2026, 8:00 AM - 11:00 AM, CSC101, MPH",
+            )},
+        )
+
+        self.assertRedirects(response, reverse("portal:exam-timetable"))
+        upload = ExaminationTimetableUpload.objects.get(institution=self.institution)
+        self.assertEqual(upload.academic_session_id, self.session.pk)
+        self.assertEqual(upload.status, ExaminationTimetableUpload.Status.APPROVED)
+        examination = upload.periods.get().examinations.get(course=course)
+        self.assertEqual(examination.venue_names, [hall.name])
+
+    def test_hod_can_edit_its_department_timetable_entry(self):
+        course = self.make_course("CSC101")
+        hall = self.make_hall("MPH")
+        replacement_hall = self.make_hall("LTI 1")
+        period = self.make_period()
+        from .models import ScheduledExamination
+
+        examination = ScheduledExamination.objects.create(
+            institution=self.institution, period=period, course=course, venue_names=[hall.name],
+        )
+        hod = User.objects.create_user(
+            username="timetable-hod", password="test-password-123", role=User.Role.HOD,
+            institution=self.institution, department=self.department,
+        )
+        self.department.head_of_department = hod
+        self.department.save(update_fields=["head_of_department"])
+        self.client.force_login(hod)
+
+        response = self.client.post(
+            reverse("portal:exam-period-detail", args=[period.pk]),
+            {
+                "action": "edit-timetable",
+                "examination_id": examination.pk,
+                "course": course.pk,
+                "exam_date": (period.exam_date + timedelta(days=2)).isoformat(),
+                "starts_at": "11:00",
+                "ends_at": "14:00",
+                "venues": [replacement_hall.pk],
+            },
+        )
+
+        examination.refresh_from_db()
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(examination.period.exam_date, period.exam_date + timedelta(days=2))
+        self.assertEqual(examination.period.starts_at.isoformat(), "11:00:00")
+        self.assertEqual(examination.venue_names, [replacement_hall.name])
+
     def test_course_group_count_and_distribution_match_configured_limit(self):
         self.assertEqual(ExaminationConfiguration().courses_per_group, 6)
         self.assertEqual(distribute_course_counts(4, 6), [2, 2])
@@ -544,7 +624,7 @@ class ExaminationManagementTests(TestCase):
         ]
         self.assertGreater(max(abs(coordinates[0][0] - coordinates[1][0]), abs(coordinates[0][1] - coordinates[1][1])), 1)
 
-    def test_gst_at_cbt_centre_has_no_seat_non_gst_at_cbt_does(self):
+    def test_every_course_at_cbt_centre_uses_hall_seat_layout(self):
         hall = self.make_hall("CBT Centre", seat_numbers=["001", "002"])
         period = self.make_period()
         from .models import ScheduledExamination
@@ -556,7 +636,7 @@ class ExaminationManagementTests(TestCase):
         ScheduledExamination.objects.create(institution=self.institution, period=period, course=gst, venue_names=[hall.name])
         ScheduledExamination.objects.create(institution=self.institution, period=period, course=csc, venue_names=[hall.name])
         generate_period_allocations(period, self.officer)
-        self.assertIsNone(gst.scheduled_examinations.get(period=period).allocations.get(student=gst_student).seat)
+        self.assertIsNotNone(gst.scheduled_examinations.get(period=period).allocations.get(student=gst_student).seat)
         self.assertIsNotNone(csc.scheduled_examinations.get(period=period).allocations.get(student=csc_student).seat)
 
     def test_gst_in_a_physical_hall_receives_a_seat(self):

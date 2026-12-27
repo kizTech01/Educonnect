@@ -6,6 +6,7 @@ import mimetypes
 import re
 import secrets
 import time
+import csv
 from io import BytesIO
 from zipfile import BadZipFile, ZipFile
 from decimal import Decimal, InvalidOperation
@@ -958,7 +959,7 @@ ROLE_MODULES = {
     # day-to-day workspace. The HOD-specific navigation is assembled with the
     # lecturer menu in ``sidebar_links`` below.
     User.Role.HOD: (("Lecturers", "lecturers"),),
-    User.Role.EXAM_OFFICER: (("EXAM TIMETABLE", "exam-timetable"), ("Exam Eligibility", "eligibility"), ("Course Registrations", "registrations"), ("Exam Cards", "exam-cards"), ("All Results", "results"), ("Reports", "reports")),
+    User.Role.EXAM_OFFICER: (("Exam Timetable", "exam-timetable"), ("Exam Eligibility", "eligibility"), ("Course Registrations", "registrations"), ("Exam Cards", "exam-cards"), ("All Results", "results"), ("Reports", "reports")),
     User.Role.SENATE_MEMBER: (("Academic Reports", "reports"), ("Course Catalogue", "courses")),
     User.Role.PARENT_GUARDIAN: (("Linked Students", "linked-students"), ("Academic Progress", "progress"), ("Payments", "payments")),
 }
@@ -1105,15 +1106,16 @@ def sidebar_links(request):
                 {"label": "Upload Examination Timetable", "url_name": "portal:exam-timetables"},
             ]},
             {"label": "Courses", "url_name": "portal:admin-courses"},
-            {
-                "label": "Paid Courses",
-                "url": f'{reverse("portal:admin-courses")}?fee_type=paid',
-                "active": current == "admin-courses" and request.GET.get("fee_type") == "paid",
-            },
             {"label": "Users", "url_name": "portal:admin-users"},
             {"label": "Subscription & Billing", "url_name": "portal:billing-overview"},
             {"label": "Profile", "url_name": "portal:profile"},
         ]
+        if paid_courses_enabled:
+            links.insert(9, {
+                "label": "Paid Courses",
+                "url": f'{reverse("portal:admin-courses")}?fee_type=paid',
+                "active": current == "admin-courses" and request.GET.get("fee_type") == "paid",
+            })
         links.insert(-1, {"label": "EduConnect AI", "url_name": "portal:ai-assistant"})
         if not request.user.is_superuser:
             links.insert(-2, {"label": "Project validation", "url_name": "portal:project-settings"})
@@ -1142,7 +1144,7 @@ def sidebar_links(request):
             })
         links = [
             {"label": "Dashboard", "url_name": "portal:lecturer-dashboard"},
-            {"label": "EXAM TIMETABLE", "url_name": "portal:exam-timetable"},
+            {"label": "Exam Timetable", "url_name": "portal:exam-timetable"},
             {"label": "Programmes", "url_name": "portal:hod-programmes"},
             {"label": "Project", "children": project_children},
             {
@@ -1221,7 +1223,7 @@ def sidebar_links(request):
         if project_children:
             links.insert(1, {"label": "Project", "children": project_children})
         if request.user.has_role(User.Role.EXAM_OFFICER, User.Role.HOD):
-            links.insert(1, {"label": "EXAM TIMETABLE", "url_name": "portal:exam-timetable"})
+            links.insert(1, {"label": "Exam Timetable", "url_name": "portal:exam-timetable"})
         if request.user.has_role(User.Role.EXAM_OFFICER):
             links.insert(-1, {
                 "label": "Exam Cards",
@@ -1270,7 +1272,12 @@ def sidebar_links(request):
         institution_id=request.user.institution_id,
         lecturer=request.user,
     ).exists()
-    if request.user.is_authenticated and not request.user.has_role(User.Role.HOD) and not is_project_coordinator:
+    if (
+        request.user.is_authenticated
+        and selected_role != User.Role.ADMIN
+        and not request.user.has_role(User.Role.HOD)
+        and not is_project_coordinator
+    ):
         links.insert(-1, {"label": "Project documents", "url_name": "portal:project-documents"})
     resolved_links = []
     for item in links:
@@ -1847,7 +1854,7 @@ def current_departmental_semester_label(reference_time=None):
     return current_departmental_session().get_semester_display()
 
 
-def fee_map_for_session(session, department):
+def fee_map_for_session(session, department, *, student_level=None):
     ensure_departmental_defaults()
     fee_map = {}
     associations = sorted(
@@ -1859,6 +1866,11 @@ def fee_map_for_session(session, department):
             association.pk,
         ),
     )
+    if student_level is not None:
+        associations = [
+            association for association in associations
+            if not association.student_level or association.student_level == student_level
+        ]
     for association in associations:
         fee, _ = DepartmentalFee.objects.get_or_create(
             session=session,
@@ -4188,7 +4200,9 @@ def student_dashboard(request):
 @role_required(User.Role.STUDENT)
 def student_departmental(request):
     session = current_departmental_session()
-    fee_map = fee_map_for_session(session, request.user.department) if request.user.department_id else {}
+    fee_map = fee_map_for_session(
+        session, request.user.department, student_level=request.user.level,
+    ) if request.user.department_id else {}
     payment_enabled = request.user.institution.departmental_payment_enabled
     history = (
         DepartmentalPayment.objects.filter(student=request.user)
@@ -5835,6 +5849,25 @@ def hod_department_for(request):
     return department
 
 
+def hod_department_required(view_func):
+    """Allow HOD roles and legacy department heads with an exact assignment."""
+    @wraps(view_func)
+    def _wrapped(request, *args, **kwargs):
+        user = request.user
+        if not user.is_authenticated:
+            return redirect("portal:home")
+        assigned_hod_role = user.has_role(User.Role.HOD)
+        legacy_department_head = (
+            user.role == User.Role.LECTURER
+            and bool(user.department_id)
+            and Department.objects.filter(pk=user.department_id, head_of_department=user).exists()
+        )
+        if not (assigned_hod_role or legacy_department_head):
+            raise PermissionDenied
+        return view_func(request, *args, **kwargs)
+    return never_cache(_wrapped)
+
+
 @role_required(User.Role.LECTURER, User.Role.HOD)
 def hod_practical_manual(request):
     """Let an HOD manage paid-course pricing in their department only."""
@@ -6172,13 +6205,22 @@ def hod_department_report(request):
     }
     total_students = students.count()
     association_report = []
+    level_labels = dict(User._meta.get_field("level").choices)
     for association in associations:
-        paid_count = len(paid_students_by_association[association.pk])
+        eligible_students = (
+            students.filter(level=association.student_level)
+            if association.student_level else students
+        )
+        eligible_student_ids = set(eligible_students.values_list("pk", flat=True))
+        paid_count = len(paid_students_by_association[association.pk] & eligible_student_ids)
+        eligible_count = len(eligible_student_ids)
         association_report.append({
             "association": association,
             "fee_amount": fee_amounts.get(association.pk),
             "paid_students": paid_count,
-            "paid_percentage": round(paid_count * 100 / total_students, 1) if total_students else 0,
+            "eligible_students": eligible_count,
+            "student_level_label": level_labels.get(association.student_level, "All levels"),
+            "paid_percentage": round(paid_count * 100 / eligible_count, 1) if eligible_count else 0,
             "is_departmental_fee": association.pk == getattr(base_association, "pk", None),
         })
 
@@ -6191,7 +6233,6 @@ def hod_department_report(request):
     )
     paid_departmental_fee_count = len(paid_departmental_fee_student_ids)
     level_counts = {}
-    level_labels = dict(User._meta.get_field("level").choices)
     for student_id, level in students.values_list("pk", "level"):
         row = level_counts.setdefault(level, {"level": level, "student_count": 0, "paid_count": 0})
         row["student_count"] += 1
@@ -6222,6 +6263,67 @@ def hod_department_report(request):
         association_report=association_report,
         students_by_level=students_by_level,
     ))
+
+
+@hod_department_required
+@require_http_methods(["GET"])
+def hod_association_paid_students_csv(request, association_id):
+    department = hod_department_for(request)
+    if not request.user.institution.departmental_payment_enabled:
+        raise PermissionDenied("Departmental payments are disabled for this institution.")
+    association = get_object_or_404(
+        DepartmentalAssociation.objects.filter(Q(department=department) | Q(department__isnull=True)),
+        pk=association_id,
+    )
+    session = current_departmental_session()
+    paid_student_ids = set(DepartmentalPaymentItem.objects.filter(
+        association=association,
+        payment__department=department,
+        payment__session=session,
+        payment__status=DepartmentalPayment.Status.PAID,
+        payment__student__department=department,
+        payment__student__role=User.Role.STUDENT,
+        payment__student__is_active=True,
+        payment__student__is_approved=True,
+    ).values_list("payment__student_id", flat=True))
+    legacy_payments = DepartmentalPayment.objects.filter(
+        department=department,
+        session=session,
+        status=DepartmentalPayment.Status.PAID,
+        items__isnull=True,
+        student__department=department,
+        student__role=User.Role.STUDENT,
+        student__is_active=True,
+        student__is_approved=True,
+    ).values_list("student_id", "association_summary")
+    for student_id, summary in legacy_payments:
+        names = [name.strip().casefold() for name in (summary or "").split(",") if name.strip()]
+        if not names and association.is_constant and association.code == "departmental_fee":
+            names = [association.name.casefold()]
+        if association.name.casefold() in names:
+            paid_student_ids.add(student_id)
+    students = User.objects.filter(pk__in=paid_student_ids, department=department)
+    if association.student_level:
+        students = students.filter(level=association.student_level)
+    students = students.order_by("id_number", "last_name", "first_name", "username")
+
+    response = HttpResponse(content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = (
+        f'attachment; filename="{slugify(association.name) or "association"}-paid-students.csv"'
+    )
+    response.write("\ufeff")
+    writer = csv.writer(response)
+    writer.writerow(["Student ID", "Student name", "Level", "Department", "Association", "Academic session"])
+    for student in students:
+        writer.writerow([
+            student.id_number or student.username,
+            student.full_name,
+            student.level or "",
+            department.name,
+            association.name,
+            session.name,
+        ])
+    return response
 
 
 @role_required(User.Role.LECTURER, User.Role.HOD)
@@ -6683,8 +6785,11 @@ def admin_programmes(request):
 
     form = ProgrammeForm(prefix="programme", institution=institution)
     import_form = ProgrammeImportForm(prefix="import", institution=institution)
+    edit_programme = None
+    edit_form = None
     if request.method == "POST":
-        if request.POST.get("action") == "upload-programmes":
+        action = request.POST.get("action")
+        if action == "upload-programmes":
             import_form = ProgrammeImportForm(
                 request.POST, request.FILES, prefix="import", institution=institution
             )
@@ -6705,6 +6810,42 @@ def admin_programmes(request):
                     )
                     messages.success(request, summary)
                     return redirect("portal:admin-programmes")
+        elif action == "update-programme":
+            edit_programme = get_object_or_404(
+                Programme, pk=request.POST.get("programme_id"), institution=institution,
+            )
+            old_values = {
+                "name": edit_programme.name,
+                "code": edit_programme.code,
+                "department_id": edit_programme.department_id,
+                "award": edit_programme.award,
+                "duration_years": edit_programme.duration_years,
+                "is_active": edit_programme.is_active,
+            }
+            edit_form = ProgrammeForm(
+                request.POST, prefix="edit", institution=institution, instance=edit_programme,
+            )
+            if edit_form.is_valid():
+                programme = edit_form.save(commit=False)
+                programme.institution = institution
+                programme.full_clean()
+                programme.save()
+                AuditLog.objects.create(
+                    institution=institution, user=request.user, action="programme_updated",
+                    object_type="Programme", object_id=str(programme.pk),
+                    old_value=old_values,
+                    new_value={
+                        "name": programme.name,
+                        "code": programme.code,
+                        "department_id": programme.department_id,
+                        "award": programme.award,
+                        "duration_years": programme.duration_years,
+                        "is_active": programme.is_active,
+                    },
+                    description="Institution Admin updated a programme.", ip_address=_client_ip(request),
+                )
+                messages.success(request, "Programme updated.")
+                return redirect("portal:admin-programmes")
         else:
             form = ProgrammeForm(request.POST, prefix="programme", institution=institution)
             if form.is_valid():
@@ -6720,6 +6861,11 @@ def admin_programmes(request):
                 )
                 messages.success(request, "Programme created.")
                 return redirect("portal:admin-programmes")
+
+    edit_id = request.GET.get("edit")
+    if edit_id and edit_form is None:
+        edit_programme = get_object_or_404(Programme, pk=edit_id, institution=institution)
+        edit_form = ProgrammeForm(prefix="edit", institution=institution, instance=edit_programme)
 
     programme_search = request.GET.get("search", "").strip()
     programmes = Programme.objects.filter(institution=institution).select_related("department", "department__faculty")
@@ -6738,6 +6884,8 @@ def admin_programmes(request):
         "Programmes",
         form=form,
         import_form=import_form,
+        edit_form=edit_form,
+        edit_programme=edit_programme,
         programmes=programmes,
         programme_search=programme_search,
         programme_departments=list(
@@ -6923,7 +7071,9 @@ def admin_courses(request):
                 return redirect(_redirect_with_query(request, "portal:admin-courses"))
         elif action == "update-course":
             edit_course = get_object_or_404(Course, pk=request.POST.get("course_id"), institution=institution)
-            edit_form = LecturerCourseUpdateForm(request.POST, request.FILES, instance=edit_course)
+            edit_form = LecturerCourseUpdateForm(
+                request.POST, request.FILES, instance=edit_course, institution=institution,
+            )
             if edit_form.is_valid():
                 edit_form.save()
                 messages.success(request, "Course details updated.")
@@ -6931,7 +7081,7 @@ def admin_courses(request):
     edit_id = request.GET.get("edit")
     if edit_id and edit_form is None:
         edit_course = get_object_or_404(Course, pk=edit_id, institution=institution)
-        edit_form = LecturerCourseUpdateForm(instance=edit_course)
+        edit_form = LecturerCourseUpdateForm(instance=edit_course, institution=institution)
     context = dashboard_context(
         request,
         "Manage Courses",
@@ -6940,6 +7090,7 @@ def admin_courses(request):
         edit_course=edit_course,
         edit_form=edit_form,
         courses=courses,
+        paid_courses_enabled=institution.paid_courses_enabled,
         course_programmes=list(Programme.objects.filter(institution=institution, is_active=True).values("id", "name", "code", "department_id")),
         course_lecturers=list(User.objects.filter(
             institution=institution,

@@ -2485,6 +2485,7 @@ class DashboardAndCourseFlowTests(TestCase):
             name="Computer Society Levy",
         )
         self.assertFalse(association.is_constant)
+        self.assertEqual(association.student_level, "")
         self.assertTrue(
             DepartmentalFee.objects.filter(
                 session=self.session,

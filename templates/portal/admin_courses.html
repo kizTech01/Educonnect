@@ -15,14 +15,18 @@
             <label>Course title {{ form.title }} {{ form.title.errors }}</label>
             <label>Course code {{ form.code }} {{ form.code.errors }}</label>
             <label>Lecturer {{ form.lecturer }} {{ form.lecturer.errors }}</label>
-            <label>Programme(s) {{ form.programmes }} {{ form.programmes.errors }}</label>
+            <label id="course-programmes-field" {% if not form.department.value %}hidden{% endif %}>Programme(s) {{ form.programmes }} {{ form.programmes.errors }}<small class="muted-note">Choose from programmes in the selected department. Leave empty for a department-wide course.</small></label>
             <label>Level {{ form.level }} {{ form.level.errors }}</label>
             <label>Semester {{ form.semester }} {{ form.semester.errors }}</label>
             <label>Course file {{ form.file }} {{ form.file.errors }}</label>
             <label>Available for registration {{ form.is_available }} {{ form.is_available.errors }}</label>
-            <label>Free course {{ form.is_free }} {{ form.is_free.errors }}</label>
-            <label>Amount {{ form.amount }} {{ form.amount.errors }}</label>
-            <p class="muted-note">The selected department owns this course, so only one of its lecturers can teach it. Select any programmes in this institution that use the course to share it across departments. Leave programmes empty for a department-wide course. Entering an amount marks the course as paid automatically.</p>
+            {% if paid_courses_enabled %}
+                <label>Free course {{ form.is_free }} {{ form.is_free.errors }}</label>
+                <label>Amount {{ form.amount }} {{ form.amount.errors }}</label>
+            {% else %}
+                <p class="muted-note">Paid courses are disabled by the institution administrator. New courses are saved as free.</p>
+            {% endif %}
+            <p class="muted-note">The selected department owns this course, so only one of its lecturers can teach it. Select programmes from that department to limit the course to those programmes. Leave programmes empty for a department-wide course.</p>
             <button type="submit" class="primary-btn">Save Course</button>
         </form>
     </div>
@@ -80,7 +84,7 @@
                         </td>
                         <td>{{ course.level }}</td>
                         <td>{{ course.lecturer.full_name|default:"Pending" }}</td>
-                        <td>{% if course.is_free %}Free{% else %}Paid {{ course.amount }}{% endif %}</td>
+                        <td>{% if not paid_courses_enabled or course.is_free %}Free{% else %}Paid {{ course.amount }}{% endif %}</td>
                         <td>{% if course.file %}<a href="{% url 'portal:download-course-file' course.id %}" class="ghost-btn small file-action-btn" target="_blank" rel="noopener">View</a> <a href="{% url 'portal:download-course-file' course.id %}?download=1" class="ghost-btn small file-action-btn">Download</a>{% else %}<span class="muted-note">No file</span>{% endif %}</td>
                         <td>{{ course.schedule_day|default:"TBA" }} {{ course.schedule_time|time:"H:i"|default:"" }} {{ course.venue|default:"" }}{% if not course.is_available %} <span class="status-pill warning">Unavailable</span>{% endif %}</td>
                         <td class="actions-cell">
@@ -120,9 +124,13 @@
         <label>Venue {{ edit_form.venue }} {{ edit_form.venue.errors }}</label>
         <label>Course file {{ edit_form.file }} {{ edit_form.file.errors }}</label>
         <label>Available for registration {{ edit_form.is_available }} {{ edit_form.is_available.errors }}</label>
-        <label>Course type {{ edit_form.is_free }} {{ edit_form.is_free.errors }}</label>
-        <label>Amount {{ edit_form.amount }} {{ edit_form.amount.errors }}</label>
-        <p class="muted-note">Entering an amount marks the course as paid automatically. Leave it blank or at 0.00 for free courses.</p>
+        {% if paid_courses_enabled %}
+            <label>Course type {{ edit_form.is_free }} {{ edit_form.is_free.errors }}</label>
+            <label>Amount {{ edit_form.amount }} {{ edit_form.amount.errors }}</label>
+            <p class="muted-note">Entering an amount marks the course as paid automatically. Leave it blank or at 0.00 for free courses.</p>
+        {% else %}
+            <p class="muted-note">Paid courses are disabled by the institution administrator. This course will remain free.</p>
+        {% endif %}
         <button type="submit" class="primary-btn">Update Course</button>
     </form>
 </section>
@@ -140,14 +148,25 @@
   if (!dataNode || !lecturersNode || !department || !programmes || !lecturers) return;
   const items = JSON.parse(dataNode.textContent);
   const lecturerItems = JSON.parse(lecturersNode.textContent);
-  const selected = new Set(Array.from(programmes.selectedOptions).map(option => option.value));
+  let selected = new Set(Array.from(programmes.selectedOptions).map(option => option.value));
   const selectedLecturer = lecturers.value;
   const updateProgrammes = () => {
+    const chosenDepartment = department.value;
+    const container = document.getElementById("course-programmes-field");
+    if (container) container.hidden = !chosenDepartment;
     programmes.replaceChildren();
-    programmes.disabled = false;
-    items.forEach(item => {
+    programmes.disabled = !chosenDepartment;
+    if (!chosenDepartment) return;
+    const matching = items.filter(item => String(item.department_id) === chosenDepartment);
+    if (!matching.length) {
+      programmes.add(new Option("No programmes in this department", ""));
+      programmes.disabled = true;
+      return;
+    }
+    matching.forEach(item => {
       programmes.add(new Option(`${item.name} (${item.code})`, item.id, selected.has(String(item.id)), selected.has(String(item.id))));
     });
+    selected = new Set(Array.from(programmes.selectedOptions).map(option => option.value));
   };
   const updateLecturers = () => {
     const chosenDepartment = department.value;
@@ -159,6 +178,7 @@
     });
   };
   department.addEventListener("change", () => {
+    selected = new Set();
     updateProgrammes();
     updateLecturers();
   });

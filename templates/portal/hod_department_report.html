@@ -48,7 +48,9 @@
                     <th>Association</th>
                     <th>Current fee</th>
                     <th>Students paid</th>
-                    <th>Share of department</th>
+                    <th>Eligible level</th>
+                    <th>Paid share</th>
+                    <th>Student IDs</th>
                 </tr>
             </thead>
             <tbody>
@@ -60,10 +62,12 @@
                         </td>
                         <td>{% if row.fee_amount != None %}₦{{ row.fee_amount|floatformat:2 }}{% else %}<span class="table-cell-muted">Not set</span>{% endif %}</td>
                         <td>{{ row.paid_students }}</td>
+                        <td>{{ row.student_level_label }} · {{ row.eligible_students }} students</td>
                         <td>{{ row.paid_percentage|floatformat:1 }}%</td>
+                        <td><a class="ghost-btn small" href="{% url 'portal:hod-association-paid-students' row.association.id %}">Download CSV</a></td>
                     </tr>
                 {% empty %}
-                    <tr><td colspan="4" class="empty-text">No associations are configured for this department.</td></tr>
+                    <tr><td colspan="6" class="empty-text">No associations are configured for this department.</td></tr>
                 {% endfor %}
             </tbody>
         </table>

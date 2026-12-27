@@ -13,16 +13,16 @@
 
 <section class="panel-card">
     <div class="panel-head"><h2>Separation rule</h2></div>
-    <p class="muted-note">Choose “All halls (institution-wide)” to apply the rule to every hall. A hall-specific rule takes priority when an allocation is generated.</p>
+    <p class="muted-note">An explicitly saved “All halls” rule overrides hall-specific rules for its session. Without that override, the most specific hall and session rule applies.</p>
     <form method="post" class="form-grid">{% csrf_token %}<input type="hidden" name="action" value="rule">
         {{ rule_form.as_p }}<button type="submit" class="primary-btn">Save seating rule</button>
     </form>
 </section>
 
 <section class="panel-card">
-    <div class="panel-head"><h2>Saved rules</h2></div>
-    {% if rules %}<div class="table-wrap"><table><thead><tr><th>Hall</th><th>Academic session</th><th>Seat number interval</th><th>Row interval</th><th>Adjacent seats</th><th>Apply between</th></tr></thead><tbody>
-        {% for rule in rules %}<tr><td>{{ rule.hall.name|default:"All halls" }}</td><td>{{ rule.academic_session.name|default:"All sessions" }}</td><td>{{ rule.minimum_seat_number_interval }}</td><td>{{ rule.minimum_row_interval }}</td><td>{{ rule.prevent_adjacent_seats|yesno:"Prevent,Allow" }}</td><td>{{ rule.get_separation_scope_display }}</td></tr>{% endfor %}
+    <div class="panel-head"><h2>Saved rules</h2><form method="post">{% csrf_token %}<input type="hidden" name="action" value="reset-rules"><button type="submit" class="danger-btn small">Reset all rules</button></form></div>
+    {% if rules %}<div class="table-wrap"><table><thead><tr><th>Hall</th><th>Academic session</th><th>Seat number interval</th><th>Row interval</th><th>Adjacent seats</th><th>Apply between</th><th></th></tr></thead><tbody>
+        {% for rule in rules %}<tr><td>{{ rule.hall.name|default:"All halls" }}{% if rule.overrides_scoped_rules %}<span class="status-pill success">Overrides hall rules</span>{% endif %}</td><td>{{ rule.academic_session.name|default:"All sessions" }}</td><td>{{ rule.minimum_seat_number_interval }}</td><td>{{ rule.minimum_row_interval }}</td><td>{{ rule.prevent_adjacent_seats|yesno:"Prevent,Allow" }}</td><td>{{ rule.get_separation_scope_display }}</td><td><form method="post">{% csrf_token %}<input type="hidden" name="action" value="delete-rule"><input type="hidden" name="rule_id" value="{{ rule.id }}"><button type="submit" class="danger-btn small">{% if not rule.hall_id and not rule.academic_session_id %}Reset{% else %}Delete{% endif %}</button></form></td></tr>{% endfor %}
     </tbody></table></div>{% else %}<p class="muted-note">No separation rules have been saved. The allocation service uses the defaults shown in the form.</p>{% endif %}
 </section>
 {% endblock %}

@@ -8,6 +8,7 @@ from django.core.exceptions import ValidationError
 
 from .models import (
     AcademicSession,
+    Course,
     ExaminationConfiguration,
     ExaminationHall,
     ExaminationSeatingRules,
@@ -120,12 +121,11 @@ class ExaminationConfigurationForm(forms.ModelForm):
 class ExaminationTimetableUploadForm(forms.ModelForm):
     class Meta:
         model = ExaminationTimetableUpload
-        fields = ("academic_session", "file")
+        fields = ("file",)
 
     def __init__(self, *args, institution=None, **kwargs):
         super().__init__(*args, **kwargs)
-        if institution:
-            self.fields["academic_session"].queryset = AcademicSession.objects.filter(institution_id=institution.pk).order_by("-is_current", "-name")
+        self.institution = institution
 
     def clean_file(self):
         uploaded = self.cleaned_data["file"]
@@ -135,6 +135,40 @@ class ExaminationTimetableUploadForm(forms.ModelForm):
         if uploaded.size > 20 * 1024 * 1024:
             raise ValidationError("The timetable file must be 20 MB or smaller.")
         return uploaded
+
+
+class ExaminationTimetableEntryForm(forms.Form):
+    course = forms.ModelChoiceField(queryset=Course.objects.none())
+    exam_date = forms.DateField(widget=forms.DateInput(attrs={"type": "date"}))
+    starts_at = forms.TimeField(widget=forms.TimeInput(attrs={"type": "time"}))
+    ends_at = forms.TimeField(widget=forms.TimeInput(attrs={"type": "time"}))
+    venues = forms.ModelMultipleChoiceField(
+        queryset=ExaminationHall.objects.none(),
+        widget=forms.SelectMultiple(attrs={"size": 4}),
+    )
+
+    def __init__(self, *args, institution, session, department=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        courses = Course.objects.filter(
+            institution_id=institution.pk,
+            academic_session=session,
+            semester=session.semester,
+        ).order_by("code")
+        if department is not None:
+            courses = courses.filter(department=department)
+        self.fields["course"].queryset = courses
+        self.fields["venues"].queryset = ExaminationHall.objects.filter(
+            institution_id=institution.pk,
+            is_active=True,
+        ).order_by("name")
+
+    def clean(self):
+        cleaned = super().clean()
+        starts_at = cleaned.get("starts_at")
+        ends_at = cleaned.get("ends_at")
+        if starts_at and ends_at and ends_at <= starts_at:
+            self.add_error("ends_at", "The examination end time must be later than its start time.")
+        return cleaned
 
 
 class TimetableReviewForm(forms.Form):

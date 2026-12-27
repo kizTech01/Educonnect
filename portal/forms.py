@@ -139,8 +139,19 @@ class StyledModelForm(forms.ModelForm):
 
 
 class CoursePricingMixin:
+    def __init__(self, *args, paid_courses_enabled=True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.paid_courses_enabled = bool(paid_courses_enabled)
+        if not self.paid_courses_enabled:
+            self.fields.pop("is_free", None)
+            self.fields.pop("amount", None)
+
     def clean(self):
         cleaned_data = super().clean()
+        if not self.paid_courses_enabled:
+            cleaned_data["is_free"] = True
+            cleaned_data["amount"] = Decimal("0.00")
+            return cleaned_data
         is_free = cleaned_data.get("is_free")
         amount = cleaned_data.get("amount")
         if amount in (None, ""):
@@ -153,6 +164,15 @@ class CoursePricingMixin:
         elif amount <= 0:
             self.add_error("amount", "Paid courses must include an amount greater than zero.")
         return cleaned_data
+
+    def save(self, commit=True):
+        course = super().save(commit=False)
+        if not self.paid_courses_enabled:
+            course.is_free = True
+            course.amount = Decimal("0.00")
+        if commit:
+            course.save()
+        return course
 
 
 class MultipleFileInput(forms.ClearableFileInput):
@@ -545,17 +565,19 @@ class CourseForm(CoursePricingMixin, StyledModelForm):
         }
 
     def __init__(self, *args, institution=None, **kwargs):
-        super().__init__(*args, **kwargs)
+        super().__init__(
+            *args,
+            paid_courses_enabled=getattr(institution, "paid_courses_enabled", True),
+            **kwargs,
+        )
         self.institution = institution
         if institution is not None:
             self.fields["department"].queryset = Department.objects.filter(institution=institution)
-            self.fields["programmes"].queryset = Programme.objects.select_related("department").filter(
-                institution=institution,
-                is_active=True,
-            )
+            self.fields["programmes"].queryset = Programme.objects.none()
         else:
-            self.fields["programmes"].queryset = Programme.objects.select_related("department").filter(is_active=True)
-        self.fields["amount"].required = False
+            self.fields["programmes"].queryset = Programme.objects.none()
+        if self.paid_courses_enabled:
+            self.fields["amount"].required = False
         # Do not expose an institution-wide lecturer list. The course's owning
         # department determines who may teach it, and the queryset below also
         # protects against a crafted POST that names another department's user.
@@ -564,6 +586,12 @@ class CourseForm(CoursePricingMixin, StyledModelForm):
         if not selected_department and self.instance.department_id:
             selected_department = self.instance.department_id
         if selected_department:
+            self.fields["programmes"].queryset = Programme.objects.select_related("department").filter(
+                department_id=selected_department,
+                is_active=True,
+            )
+            if institution is not None:
+                self.fields["programmes"].queryset = self.fields["programmes"].queryset.filter(institution=institution)
             lecturer_queryset = User.objects.filter(
                 role=User.Role.LECTURER,
                 department_id=selected_department,
@@ -579,8 +607,10 @@ class CourseForm(CoursePricingMixin, StyledModelForm):
         cleaned = super().clean()
         department = cleaned.get("department")
         programmes = cleaned.get("programmes")
-        if department and programmes and programmes.exclude(institution=department.institution).exists():
-            self.add_error("programmes", "Every selected programme must belong to this institution.")
+        if programmes and not department:
+            self.add_error("programmes", "Select the department before choosing its programmes.")
+        elif department and programmes and programmes.exclude(department=department).exists():
+            self.add_error("programmes", "Every selected programme must belong to the selected department.")
         lecturer = cleaned.get("lecturer")
         if lecturer and (not department or lecturer.department_id != department.id):
             self.add_error("lecturer", "Choose a lecturer in the selected department.")
@@ -599,6 +629,9 @@ class CourseForm(CoursePricingMixin, StyledModelForm):
         # scripts and tests that run outside a request context.
         if self.institution is not None:
             course.institution = self.institution
+        if not self.paid_courses_enabled:
+            course.is_free = True
+            course.amount = Decimal("0.00")
         if commit:
             course.save()
             programmes = self.cleaned_data.get("programmes")
@@ -647,9 +680,14 @@ class CourseDetailsForm(CoursePricingMixin, StyledModelForm):
             "amount": forms.NumberInput(attrs={"step": "0.01"}),
         }
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.fields["amount"].required = False
+    def __init__(self, *args, institution=None, **kwargs):
+        super().__init__(
+            *args,
+            paid_courses_enabled=getattr(institution, "paid_courses_enabled", True),
+            **kwargs,
+        )
+        if self.paid_courses_enabled:
+            self.fields["amount"].required = False
 
 
 class LecturerCourseUpdateForm(CourseDetailsForm):
@@ -1876,7 +1914,7 @@ class ResultReportFilterForm(forms.Form):
 class DepartmentalAssociationForm(StyledModelForm):
     class Meta:
         model = DepartmentalAssociation
-        fields = ["name"]
+        fields = ["name", "student_level"]
 
     def __init__(self, *args, department=None, **kwargs):
         super().__init__(*args, **kwargs)
