@@ -2294,11 +2294,9 @@ def _student_curriculum(user):
 
 def _student_course_catalog_queryset(student):
     curriculum = _student_curriculum(student)
-    if not curriculum and not student.programme_id:
-        return Course.objects.none()
     # Curriculum membership or an explicit mapping to the student's own
-    # programme decides eligibility. This permits a programme to use a course
-    # owned by another department while keeping the tenant and cohort boundary.
+    # programme decides eligibility. Department-wide courses without a
+    # programme mapping are also available within their owning department.
     entries = (
         CurriculumCourse.objects.filter(curriculum=curriculum).select_related("curriculum")
         if curriculum else CurriculumCourse.objects.none()
@@ -2322,6 +2320,19 @@ def _student_course_catalog_queryset(student):
         # Admin-assigned programme courses remain available even when a
         # programme does not yet have a current handbook curriculum.
         eligible_courses |= Q(programmes=student.programme_id)
+    if student.department_id:
+        programme_mapped_courses = Course.objects.filter(
+            institution_id=student.institution_id,
+        ).filter(
+            Q(programmes__isnull=False)
+            | Q(curriculum_entries__curriculum__programme__isnull=False)
+            | Q(curricula__programme__isnull=False)
+            | Q(curriculum__programme__isnull=False)
+        ).values("pk")
+        eligible_courses |= (
+            Q(department_id=student.department_id)
+            & ~Q(pk__in=programme_mapped_courses)
+        )
     queryset = Course.objects.select_related("department", "lecturer", "curriculum").prefetch_related(
         Prefetch("curriculum_entries", queryset=entries, to_attr="current_curriculum_entries")
     ).annotate(
@@ -4084,7 +4095,7 @@ def lecturer_registered_courses_queryset(user):
     # A continuing curriculum can legitimately use a catalogue course first
     # published in an earlier session, so its session is not a visibility
     # boundary here; the active allocation row is.
-    return Course.objects.filter(
+    return Course.objects.filter(institution_id=user.institution_id).filter(
         Q(lecturer=user) | Q(lecturer_registrations__lecturer=user, lecturer_registrations__is_active=True)
     ).select_related("department", "lecturer").distinct()
 
@@ -4162,6 +4173,7 @@ def student_dashboard(request):
     current_session = current_departmental_session()
     registrations = StudentCourseRegistration.objects.filter(
         student=request.user,
+        course__institution_id=request.user.institution_id,
         session=current_session,
         is_active=True,
     ).select_related("course", "course__lecturer")
@@ -5937,14 +5949,15 @@ def hod_practical_manual(request):
 def hod_programmes(request):
     """Show only the programmes owned by the signed-in HOD's department."""
     department = hod_department_for(request)
-    programmes = list(Programme.objects.filter(department=department).annotate(
-        student_total=Count("students", distinct=True),
-        handbook_total=Count("handbooks", distinct=True),
+    programmes = list(Programme.objects.filter(
+        institution_id=request.user.institution_id,
+        department=department,
+    ).annotate(
+        student_total=Count("students", filter=Q(students__institution_id=request.user.institution_id), distinct=True),
+        handbook_total=Count(
+            "handbooks", filter=Q(handbooks__institution_id=request.user.institution_id), distinct=True,
+        ),
     ).order_by("name"))
-    programme_courses = _programme_course_map(programmes)
-    for programme in programmes:
-        programme.programme_courses = programme_courses[programme.pk]
-        programme.course_total = len(programme.programme_courses)
     return render(request, "portal/hod_programmes.html", dashboard_context(
         request, "Programmes", department=department, programmes=programmes,
     ))
@@ -5955,7 +5968,9 @@ def hod_programmes(request):
 def hod_programme_detail(request, programme_id):
     """Manage a programme handbook and its student directory."""
     department = hod_department_for(request)
-    programme = get_object_or_404(Programme, pk=programme_id, department=department)
+    programme = get_object_or_404(
+        Programme, pk=programme_id, department=department, institution_id=request.user.institution_id,
+    )
     current_session = current_departmental_session()
     active_curriculum = curriculum_for_programme(programme, current_session)
     handbook_form = HandbookForm(initial={"department": department, "programme": programme})
@@ -5985,13 +6000,19 @@ def hod_programme_detail(request, programme_id):
             return redirect("portal:hod-programme-detail", programme_id=programme.pk)
         messages.error(request, "Choose a valid handbook file.")
 
-    students = User.objects.filter(role=User.Role.STUDENT, programme=programme).order_by(
+    students = User.objects.filter(
+        institution_id=request.user.institution_id,
+        role=User.Role.STUDENT,
+        programme=programme,
+    ).order_by(
         "level", "last_name", "first_name", "username",
     )
     student_search = request.GET.get("student_search", "").strip()
     students = _search_filter(students, student_search, "first_name", "last_name", "username", "id_number")
-    handbooks = Handbook.objects.filter(programme=programme).order_by("-created_at")
-    programme_courses = _programme_course_map([programme])[programme.pk]
+    handbooks = Handbook.objects.filter(
+        institution_id=request.user.institution_id,
+        programme=programme,
+    ).order_by("-created_at")
     return render(request, "portal/hod_programme_detail.html", dashboard_context(
         request,
         programme.name,
@@ -6001,7 +6022,6 @@ def hod_programme_detail(request, programme_id):
         students=students,
         student_search=student_search,
         handbooks=handbooks,
-        programme_courses=programme_courses,
         handbook_form=handbook_form,
     ))
 
@@ -6010,9 +6030,15 @@ def hod_programme_detail(request, programme_id):
 def hod_programme_students_pdf(request, programme_id):
     """Download the HOD's filtered programme student directory."""
     department = hod_department_for(request)
-    programme = get_object_or_404(Programme, pk=programme_id, department=department)
+    programme = get_object_or_404(
+        Programme, pk=programme_id, department=department, institution_id=request.user.institution_id,
+    )
     student_search = request.GET.get("student_search", "").strip()
-    students = User.objects.filter(role=User.Role.STUDENT, programme=programme).order_by(
+    students = User.objects.filter(
+        institution_id=request.user.institution_id,
+        role=User.Role.STUDENT,
+        programme=programme,
+    ).order_by(
         "last_name", "first_name", "username",
     )
     students = _search_filter(students, student_search, "first_name", "last_name", "username", "id_number")

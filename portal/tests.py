@@ -1883,11 +1883,11 @@ class DashboardAndCourseFlowTests(TestCase):
         hod_detail_response = self.client.get(
             reverse("portal:hod-programme-detail", args=[programme.pk]),
         )
-        self.assertContains(hod_list_response, assigned_course.code)
-        self.assertContains(hod_list_response, curriculum_course.code)
-        self.assertContains(hod_detail_response, assigned_course.code)
-        self.assertContains(hod_detail_response, curriculum_course.code)
-        self.assertContains(hod_detail_response, self.free_course.code)
+        self.assertNotContains(hod_list_response, assigned_course.code)
+        self.assertNotContains(hod_list_response, curriculum_course.code)
+        self.assertNotContains(hod_detail_response, assigned_course.code)
+        self.assertNotContains(hod_detail_response, curriculum_course.code)
+        self.assertNotContains(hod_detail_response, self.free_course.code)
 
     def test_lecturer_can_amend_paid_course_amount(self):
         self.client.force_login(self.lecturer)

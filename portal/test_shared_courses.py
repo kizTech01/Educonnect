@@ -148,6 +148,82 @@ class SharedCourseCurriculumTests(TestCase):
             student=student, course=course, session=self.session, is_active=True,
         ).exists())
 
+    def test_student_can_filter_and_register_department_wide_courses(self):
+        department_course = Course.objects.create(
+            department=self.department,
+            academic_session=self.session,
+            code="CMP101",
+            title="Department Foundations",
+            level="100",
+            is_free=True,
+        )
+        student = User.objects.create_user(
+            username="department-course-student", password="pass1234", role=User.Role.STUDENT,
+            department=self.department, programme=self.cyber_security, level="100",
+            id_number="CMP-DEP-1", email="department-course@example.com",
+        )
+        self.client.force_login(student)
+
+        response = self.client.get(reverse("portal:student-courses"), {
+            "department": self.department.pk,
+            "search": "CMP101",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, department_course.code)
+        registration_response = self.client.post(reverse("portal:student-courses"), {
+            "action": "register-course", "course_id": department_course.pk,
+        })
+        self.assertEqual(registration_response.status_code, 302)
+        self.assertTrue(StudentCourseRegistration.objects.filter(
+            student=student, course=department_course, session=self.session, is_active=True,
+        ).exists())
+
+        no_programme_student = User.objects.create_user(
+            username="department-only-student", password="pass1234", role=User.Role.STUDENT,
+            department=self.department, level="100", id_number="CMP-DEP-2",
+            email="department-only@example.com",
+        )
+        self.client.force_login(no_programme_student)
+        no_programme_response = self.client.get(reverse("portal:student-courses"), {
+            "department": self.department.pk,
+            "search": "CMP101",
+        })
+        self.assertEqual(no_programme_response.status_code, 200)
+        self.assertContains(no_programme_response, department_course.code)
+        registration_response = self.client.post(reverse("portal:student-courses"), {
+            "action": "register-course", "course_id": department_course.pk,
+        })
+        self.assertEqual(registration_response.status_code, 302)
+        self.assertTrue(StudentCourseRegistration.objects.filter(
+            student=no_programme_student, course=department_course, session=self.session, is_active=True,
+        ).exists())
+
+    def test_student_registration_cannot_cross_institution_boundary(self):
+        other = Institution.objects.create(
+            name="Other University", institution_code="OTHER", email="other@example.com", subdomain="other",
+        )
+        other_department = Department.objects.create(
+            institution=other, name="Computing", code="CMP",
+        )
+        foreign_course = Course.objects.create(
+            institution=other, department=other_department, code="OTH101",
+            title="Foreign Course", level="100", is_free=True,
+        )
+        student = User.objects.create_user(
+            username="tenant-student", password="pass1234", role=User.Role.STUDENT,
+            department=self.department, programme=self.computer_science,
+            id_number="TENANT-1", email="tenant-student@example.com",
+        )
+        self.client.force_login(student)
+
+        response = self.client.post(reverse("portal:student-courses"), {
+            "action": "register-course", "course_id": foreign_course.pk,
+        })
+
+        self.assertEqual(response.status_code, 404)
+        self.assertFalse(StudentCourseRegistration.objects.filter(student=student, course=foreign_course).exists())
+
     def test_student_can_filter_and_register_a_directly_mapped_programme_course(self):
         programme = Programme.objects.create(
             institution=self.department.institution,
@@ -397,6 +473,59 @@ class SharedCourseCurriculumTests(TestCase):
         self.assertFalse(
             no_programme_response.context["filter_form"].fields["programme"].queryset.exists()
         )
+
+    def test_lecturer_can_filter_and_register_department_wide_courses(self):
+        department_course = Course.objects.create(
+            department=self.department,
+            academic_session=self.session,
+            code="CMP401",
+            title="Department Teaching Course",
+            level="400",
+            is_free=True,
+        )
+        lecturer = User.objects.create_user(
+            username="department-course-lecturer", password="pass1234", role=User.Role.LECTURER,
+            department=self.department, email="department-lecturer@example.com",
+        )
+        self.client.force_login(lecturer)
+
+        response = self.client.get(reverse("portal:lecturer-courses"), {
+            "department": self.department.pk,
+            "search": "CMP401",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, department_course.code)
+        registration_response = self.client.post(reverse("portal:lecturer-courses"), {
+            "action": "register-course", "course_id": department_course.pk,
+        })
+        self.assertEqual(registration_response.status_code, 302)
+        self.assertTrue(LecturerCourseRegistration.objects.filter(
+            lecturer=lecturer, course=department_course, is_active=True,
+        ).exists())
+
+    def test_lecturer_registration_cannot_cross_institution_boundary(self):
+        other = Institution.objects.create(
+            name="Other University", institution_code="OTHER", email="other@example.com", subdomain="other",
+        )
+        other_department = Department.objects.create(
+            institution=other, name="Computing", code="CMP",
+        )
+        foreign_course = Course.objects.create(
+            institution=other, department=other_department, code="OTH401",
+            title="Foreign Course", level="400", is_free=True,
+        )
+        lecturer = User.objects.create_user(
+            username="tenant-lecturer", password="pass1234", role=User.Role.LECTURER,
+            department=self.department, email="tenant-lecturer@example.com",
+        )
+        self.client.force_login(lecturer)
+
+        response = self.client.post(reverse("portal:lecturer-courses"), {
+            "action": "register-course", "course_id": foreign_course.pk,
+        })
+
+        self.assertEqual(response.status_code, 404)
+        self.assertFalse(LecturerCourseRegistration.objects.filter(lecturer=lecturer, course=foreign_course).exists())
 
     def test_course_codes_are_isolated_by_institution(self):
         other = Institution.objects.create(

@@ -738,26 +738,32 @@ class StudentCourseFilterForm(forms.Form):
                 )
             if student.programme_id:
                 eligible_course_filter |= Q(programmes=student.programme_id)
-            if curriculum or student.programme_id:
-                allowed_departments = Q(
-                    pk__in=Course.objects.filter(
-                        institution_id=student.institution_id,
-                    ).filter(eligible_course_filter).values("department_id")
-                )
-                if student.programme_id:
-                    # A shared course may be owned by another department. Keep
-                    # the student's own programme department selectable so its
-                    # programme can still be chosen in the dependent filter.
-                    allowed_departments |= Q(pk=student.programme.department_id)
-                department_queryset = Department.objects.filter(
+            if student.department_id:
+                programme_mapped_courses = Course.objects.filter(
                     institution_id=student.institution_id,
-                ).filter(allowed_departments).distinct()
-            else:
-                department_queryset = (
-                    Department.objects.filter(pk=student.department_id)
-                    if student.department_id
-                    else Department.objects.none()
+                ).filter(
+                    Q(programmes__isnull=False)
+                    | Q(curriculum_entries__curriculum__programme__isnull=False)
+                    | Q(curricula__programme__isnull=False)
+                    | Q(curriculum__programme__isnull=False)
+                ).values("pk")
+                eligible_course_filter |= (
+                    Q(department_id=student.department_id)
+                    & ~Q(pk__in=programme_mapped_courses)
                 )
+            allowed_departments = Q(
+                pk__in=Course.objects.filter(
+                    institution_id=student.institution_id,
+                ).filter(eligible_course_filter).values("department_id")
+            )
+            if student.programme_id:
+                # A shared course may be owned by another department. Keep
+                # the student's own programme department selectable so its
+                # programme can still be chosen in the dependent filter.
+                allowed_departments |= Q(pk=student.programme.department_id)
+            department_queryset = Department.objects.filter(
+                institution_id=student.institution_id,
+            ).filter(allowed_departments).distinct()
             self.allowed_department_ids = list(department_queryset.values_list("pk", flat=True))
             self.fields["faculty"].queryset = Faculty.objects.filter(
                 institution_id=student.institution_id,
