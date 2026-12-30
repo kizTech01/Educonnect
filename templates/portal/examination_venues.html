@@ -1,0 +1,43 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}{% if department %}Exam Venue{% else %}Examination Venues{% endif %} | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card">
+    <div class="panel-head"><div><h2>{% if department %}Department examination venues{% else %}Institution examination venues{% endif %}</h2><p class="muted-note">{% if department %}{{ department.name }} · View-only venue information for this department.{% else %}View course venues across departments in {{ institution.name }}.{% endif %}</p></div>{% if download_url %}<a class="ghost-btn no-print" href="{{ download_url }}">Download timetable PDF</a>{% endif %}</div>
+    <form method="get" class="form-grid venue-filter-grid">
+        <label>Examination session<select name="session"><option value="">Choose a session</option>{% for session in sessions %}<option value="{{ session.id }}" {% if selected_session.id == session.id %}selected{% endif %}>{{ session.name }} · {{ session.get_semester_display }}</option>{% endfor %}</select></label>
+        {% if not department %}<label>Department<select name="department"><option value="">All departments</option>{% for item in departments %}<option value="{{ item.id }}" {% if selected_department.id == item.id %}selected{% endif %}>{{ item.name }}</option>{% endfor %}</select></label>{% endif %}
+        <label>Examination date<select name="date"><option value="">All dates</option>{% for exam_date in date_options %}<option value="{{ exam_date|date:'Y-m-d' }}" {% if selected_date == exam_date|date:'Y-m-d' %}selected{% endif %}>{{ exam_date|date:'l, d F Y' }}</option>{% endfor %}</select></label>
+        <label>Section<input type="search" name="section" value="{{ section_filter }}" placeholder="Section 1"></label>
+        <label>Course code or title<input type="search" name="course" value="{{ course_filter }}" placeholder="CSC101"></label>
+        <label>Hall<input type="search" name="hall" value="{{ hall_filter }}" placeholder="Main Hall"></label>
+        <label>Search<input type="search" name="search" value="{{ search }}" placeholder="Course code or title"></label>
+        <div><button type="submit" class="primary-btn">Apply filters</button> <a class="ghost-btn" href="{% url 'portal:exam-venues' %}">Clear</a></div>
+    </form>
+</section>
+
+{% for period in venue_sections %}
+    <section class="panel-card venue-period">
+        <div class="panel-head"><div><h2>{{ period.exam_date|date:"l, d F Y" }} · {{ period.section_name }}</h2><p>{{ period.starts_at|time:"g:i A" }} – {{ period.ends_at|time:"g:i A" }} · {{ period.academic_session.name }} · {{ period.get_status_display }}</p></div></div>
+        {% for examination in period.visible_examinations %}
+            <article class="venue-course">
+                <div class="venue-course-heading"><div><h3>{{ examination.course.code }} — {{ examination.title }}</h3><p class="muted-note">{{ examination.course.department.name }}{% if examination.course.level %} · Level {{ examination.course.level }}{% endif %}</p></div>
+                    {% if examination.has_candidate_allocations %}<strong class="venue-total">Course total: {{ examination.allocated_candidate_total }}</strong>{% else %}<strong class="venue-total">Registered: {{ examination.registered_candidate_count }}</strong>{% endif %}
+                </div>
+                <div class="table-wrap"><table><thead><tr><th>Examination hall</th><th>Candidates allocated</th></tr></thead><tbody>
+                    {% for row in examination.venue_rows %}<tr><td>{{ row.hall.name }}</td><td>{% if row.candidate_count != None %}{{ row.candidate_count }}{% else %}<span class="table-cell-muted">Seat allocation pending</span>{% endif %}</td></tr>{% empty %}<tr><td colspan="2">No examination hall has been assigned to this course.</td></tr>{% endfor %}
+                    {% if examination.has_candidate_allocations %}<tr class="venue-total-row"><th>Course total across assigned halls</th><th>{{ examination.allocated_candidate_total }}</th></tr>{% endif %}
+                </tbody></table></div>
+                {% if not examination.has_candidate_allocations %}<p class="muted-note">{{ examination.registered_candidate_count }} eligible candidates are registered. Per-hall candidate counts appear after seat allocation is generated.</p>{% endif %}
+            </article>
+        {% endfor %}
+    </section>
+{% empty %}
+    <section class="panel-card"><div class="empty-state"><h2>No examination venues found</h2><p class="muted-note">Choose a session or adjust the date, department, section, course, and hall filters. No timetable or hall allocations may exist for the selected criteria yet.</p></div></section>
+{% endfor %}
+
+<style>
+.venue-filter-grid{grid-template-columns:repeat(auto-fit,minmax(175px,1fr));align-items:end}.venue-filter-grid label{display:flex;flex-direction:column;gap:.3rem}.venue-period .panel-head{margin-bottom:.4rem}.venue-course{padding:1rem 0;border-top:1px solid var(--border-color,#ddd)}.venue-course-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem}.venue-course-heading h3,.venue-course-heading p{margin:.2rem 0}.venue-total{white-space:nowrap;color:var(--primary-color,#17603a)}.venue-total-row{background:rgba(23,96,58,.07)}.empty-state{padding:1.5rem 0}@media(max-width:640px){.venue-course-heading{display:block}.venue-total{display:inline-block;margin-top:.35rem}}@media print{.dashboard-sidebar,.dashboard-topbar,.no-print,.venue-filter-grid{display:none!important}.dashboard-layout{display:block}.dashboard-main{width:100%;padding:0}.panel-card{box-shadow:none;border:0;break-inside:avoid}.venue-period{break-before:page}.venue-course{break-inside:avoid}body{background:#fff}}
+</style>
+{% endblock %}

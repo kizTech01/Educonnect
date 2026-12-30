@@ -1,0 +1,813 @@
+from datetime import time, timedelta
+
+from django.core.exceptions import ValidationError
+from django.test import TestCase
+from django.urls import reverse
+from django.utils import timezone
+
+from .examination_services import generate_period_allocations, publish_period_allocations, save_hall_layout
+from .models import (
+    AcademicSession,
+    Course,
+    Department,
+    ExamAllocationAudit,
+    ExaminationHall,
+    ExaminationGroup,
+    ExaminationHallAssignment,
+    ExaminationPeriod,
+    ExaminationSeat,
+    ExaminationSeatingRules,
+    Faculty,
+    Institution,
+    ScheduledExamination,
+    StudentCourseRegistration,
+    StudentExamAllocation,
+    User,
+)
+
+
+class ExaminationTimetableWorkflowTests(TestCase):
+    def setUp(self):
+        self.institution = Institution.objects.create(
+            name="Timetable University", institution_code="TT-U", email="timetable@example.test", subdomain="tt-u",
+        )
+        self.faculty = Faculty.objects.create(institution=self.institution, name="Science", code="SCI")
+        self.department = Department.objects.create(
+            institution=self.institution, faculty=self.faculty, name="Computer Science", code="CSC",
+        )
+        self.other_department = Department.objects.create(
+            institution=self.institution, faculty=self.faculty, name="Mathematics", code="MTH",
+        )
+        self.session = AcademicSession.objects.create(
+            institution=self.institution, name="2026/2027", is_current=True,
+        )
+        self.officer = User.objects.create_user(
+            username="timetable-officer", password="test-password-123", role=User.Role.EXAM_OFFICER,
+            institution=self.institution, department=self.department,
+        )
+        self.admin = User.objects.create_user(
+            username="timetable-admin", password="test-password-123", role=User.Role.ADMIN,
+            institution=self.institution,
+        )
+        self.hod = User.objects.create_user(
+            username="timetable-hod", password="test-password-123", role=User.Role.HOD,
+            institution=self.institution, department=self.department,
+        )
+        self.department.head_of_department = self.hod
+        self.department.save(update_fields=["head_of_department"])
+        ExaminationSeatingRules.objects.create(
+            institution=self.institution,
+            minimum_seat_number_interval=1,
+            minimum_row_interval=0,
+            prevent_adjacent_seats=False,
+        )
+        self.exam_date = timezone.localdate() + timedelta(days=14)
+
+    def make_course(self, code, department=None):
+        return Course.objects.create(
+            institution=self.institution,
+            department=department or self.department,
+            code=code,
+            title=f"{code} Test Course",
+            level="100",
+            semester=Course.Semester.FIRST,
+            is_free=True,
+        )
+
+    def make_hall(self, name, seats):
+        hall = ExaminationHall.objects.create(institution=self.institution, name=name)
+        save_hall_layout(hall, [{"name": "Main", "rows": 1, "columns": seats}])
+        return hall
+
+    def register(self, course, count, *, prefix=None):
+        prefix = prefix or course.code.lower()
+        students = [
+            User(
+                username=f"{prefix}-{index}", password="test-password-123", role=User.Role.STUDENT,
+                institution=self.institution, department=course.department, id_number=f"{prefix[:4].upper()}-{index:04d}",
+            )
+            for index in range(count)
+        ]
+        for student in students:
+            student.password = "!"
+        User.objects.bulk_create(students)
+        StudentCourseRegistration.objects.bulk_create([
+            StudentCourseRegistration(
+                institution=self.institution,
+                student=student,
+                course=course,
+                session=self.session,
+                is_active=True,
+            )
+            for student in students
+        ])
+        return students
+
+    def post_section(self, *, officer=None, course, hall, name="Section 1", starts="09:00", ends="12:00", date=None):
+        officer = officer or self.officer
+        selected_halls = hall if isinstance(hall, (list, tuple)) else [hall]
+        payload = {
+            "action": "save-section",
+            "session": str(self.session.pk),
+            "exam_date": (date or self.exam_date).isoformat(),
+            "section_name": name,
+            "starts_at": starts,
+            "ends_at": ends,
+            "course_ids": [str(course.pk)],
+            f"halls_{course.pk}": [str(item.pk) for item in selected_halls],
+        }
+        self.client.force_login(officer)
+        return self.client.post(reverse("portal:exam-timetable-manage"), payload)
+
+    def generate_draft_for(self, period, actor=None):
+        period.status = ExaminationPeriod.Status.APPROVED
+        period.save(update_fields=["status", "updated_at"])
+        generate_period_allocations(period, actor or self.officer)
+        allocation = StudentExamAllocation.objects.select_related(
+            "seat", "hall_assignment", "hall_assignment__group",
+        ).get(period=period)
+        return allocation
+
+    def test_exam_officer_creates_multiple_named_sections_on_the_same_date(self):
+        morning = self.make_course("CSC101")
+        afternoon = self.make_course("CSC102")
+        hall = self.make_hall("Main Hall", 20)
+
+        first = self.post_section(course=morning, hall=hall, name="Section 1", starts="09:00", ends="12:00")
+        self.assertEqual(first.status_code, 302)
+        second = self.post_section(course=afternoon, hall=hall, name="Section 2", starts="13:00", ends="16:00")
+        self.assertEqual(second.status_code, 302)
+
+        periods = ExaminationPeriod.objects.filter(institution=self.institution, department=self.department).order_by("starts_at")
+        self.assertEqual(list(periods.values_list("section_name", flat=True)), ["Section 1", "Section 2"])
+        self.assertEqual(periods.filter(exam_date=self.exam_date).count(), 2)
+
+    def test_exam_officer_can_schedule_sections_on_multiple_dates(self):
+        first_course = self.make_course("CSC101")
+        second_course = self.make_course("CSC102")
+        hall = self.make_hall("Main Hall", 20)
+        next_date = self.exam_date + timedelta(days=1)
+
+        first = self.post_section(course=first_course, hall=hall, date=self.exam_date)
+        second = self.post_section(course=second_course, hall=hall, name="Section 1", date=next_date)
+
+        self.assertEqual(first.status_code, 302)
+        self.assertEqual(second.status_code, 302)
+        self.assertEqual(
+            set(ExaminationPeriod.objects.filter(department=self.department).values_list("exam_date", flat=True)),
+            {self.exam_date, next_date},
+        )
+
+    def test_exam_officer_can_edit_a_section_before_generating_allocations(self):
+        old_course = self.make_course("CSC101")
+        new_course = self.make_course("CSC102")
+        hall = self.make_hall("Main Hall", 20)
+        self.post_section(course=old_course, hall=hall)
+        period = ExaminationPeriod.objects.get(department=self.department, exam_date=self.exam_date)
+        self.client.force_login(self.officer)
+
+        response = self.client.post(reverse("portal:exam-timetable-manage"), {
+            "action": "save-section",
+            "period_id": str(period.pk),
+            "session": str(self.session.pk),
+            "exam_date": self.exam_date.isoformat(),
+            "section_name": "Section 1",
+            "starts_at": "09:00",
+            "ends_at": "12:00",
+            "course_ids": [str(new_course.pk)],
+            f"halls_{new_course.pk}": [str(hall.pk)],
+        })
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(ScheduledExamination.objects.filter(period=period, course=old_course).exists())
+        self.assertTrue(ScheduledExamination.objects.filter(period=period, course=new_course).exists())
+
+    def test_exam_officer_can_remove_a_section_before_generating_allocations(self):
+        course = self.make_course("CSC101")
+        hall = self.make_hall("Main Hall", 20)
+        self.post_section(course=course, hall=hall)
+        period = ExaminationPeriod.objects.get(department=self.department, exam_date=self.exam_date)
+        self.client.force_login(self.officer)
+
+        response = self.client.post(reverse("portal:exam-timetable-manage"), {
+            "action": "delete-section",
+            "period_id": str(period.pk),
+            "confirm_remove": "yes",
+        })
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(ExaminationPeriod.objects.filter(pk=period.pk).exists())
+        self.assertTrue(ExamAllocationAudit.objects.filter(
+            institution=self.institution,
+            action="departmental_timetable_section_removed",
+            old_value__section_name="Section 1",
+        ).exists())
+
+    def test_edit_cleans_draft_allocations_and_allows_fresh_engine_generation(self):
+        old_course = self.make_course("CSC101")
+        new_course = self.make_course("CSC102")
+        hall = self.make_hall("Main Hall", 10)
+        old_student = self.register(old_course, 1)[0]
+        new_student = self.register(new_course, 1, prefix="new-csc")[0]
+        self.post_section(course=old_course, hall=hall)
+        period = ExaminationPeriod.objects.get(department=self.department, exam_date=self.exam_date)
+        allocation = self.generate_draft_for(period)
+        group_id = allocation.hall_assignment.group_id
+        assignment_id = allocation.hall_assignment_id
+        seat_id = allocation.seat_id
+        registration_id = StudentCourseRegistration.objects.get(student=old_student, course=old_course).pk
+        self.assertFalse(allocation.is_published)
+
+        edit_url = reverse("portal:exam-timetable-manage")
+        edit_page = self.client.get(edit_url, {"edit": period.pk})
+        self.assertContains(edit_page, "Saving this edit will remove 1 existing draft seat allocation")
+        self.assertContains(edit_page, 'name="confirm_draft_reset"')
+        edit_payload = {
+            "action": "save-section",
+            "period_id": str(period.pk),
+            "session": str(self.session.pk),
+            "exam_date": self.exam_date.isoformat(),
+            "section_name": "Section 1",
+            "starts_at": "09:00",
+            "ends_at": "12:00",
+            "course_ids": [str(new_course.pk)],
+            f"halls_{new_course.pk}": [str(hall.pk)],
+        }
+        response = self.client.post(edit_url, edit_payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Confirm to continue; fresh allocations must be generated afterward.")
+        self.assertTrue(StudentExamAllocation.objects.filter(pk=allocation.pk, is_published=False).exists())
+
+        edit_payload["confirm_draft_reset"] = "yes"
+        response = self.client.post(edit_url, edit_payload, follow=True)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(StudentExamAllocation.objects.filter(pk=allocation.pk).exists())
+        self.assertFalse(ExaminationGroup.objects.filter(pk=group_id).exists())
+        self.assertFalse(ExaminationHallAssignment.objects.filter(pk=assignment_id).exists())
+        self.assertTrue(ExaminationSeat.objects.filter(pk=seat_id, hall=hall, is_active=True).exists())
+        self.assertTrue(ExaminationHall.objects.filter(pk=hall.pk, is_active=True).exists())
+        self.assertTrue(User.objects.filter(pk=old_student.pk).exists())
+        self.assertTrue(StudentCourseRegistration.objects.filter(pk=registration_id).exists())
+        self.assertTrue(ScheduledExamination.objects.filter(period=period, course=new_course).exists())
+        self.assertContains(response, "generate fresh allocations before publishing")
+
+        response = self.client.post(reverse("portal:exam-timetable-manage"), {
+            "action": "publish-section",
+            "period_id": str(period.pk),
+            "confirm_publish": "yes",
+        }, follow=True)
+        self.assertEqual(response.status_code, 200)
+        fresh = StudentExamAllocation.objects.get(period=period, student=new_student)
+        self.assertTrue(fresh.is_published)
+
+    def test_removing_section_cleans_draft_allocations_and_groups_only(self):
+        course = self.make_course("CSC101")
+        hall = self.make_hall("Main Hall", 10)
+        student = self.register(course, 1)[0]
+        self.post_section(course=course, hall=hall)
+        period = ExaminationPeriod.objects.get(department=self.department, exam_date=self.exam_date)
+        allocation = self.generate_draft_for(period)
+        group_id = allocation.hall_assignment.group_id
+        assignment_id = allocation.hall_assignment_id
+        seat_id = allocation.seat_id
+        registration_id = StudentCourseRegistration.objects.get(student=student, course=course).pk
+
+        response = self.client.post(reverse("portal:exam-timetable-manage"), {
+            "action": "delete-section",
+            "period_id": str(period.pk),
+            "confirm_remove": "yes",
+        }, follow=True)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(ExaminationPeriod.objects.filter(pk=period.pk).exists())
+        self.assertFalse(StudentExamAllocation.objects.filter(pk=allocation.pk).exists())
+        self.assertFalse(ExaminationGroup.objects.filter(pk=group_id).exists())
+        self.assertFalse(ExaminationHallAssignment.objects.filter(pk=assignment_id).exists())
+        self.assertTrue(ExaminationSeat.objects.filter(pk=seat_id, hall=hall, is_active=True).exists())
+        self.assertTrue(ExaminationHall.objects.filter(pk=hall.pk, is_active=True).exists())
+        self.assertTrue(User.objects.filter(pk=student.pk).exists())
+        self.assertTrue(StudentCourseRegistration.objects.filter(pk=registration_id).exists())
+        self.assertContains(response, "unpublished draft seat allocation")
+
+    def test_edit_and_remove_reject_published_allocations(self):
+        course = self.make_course("CSC101")
+        replacement = self.make_course("CSC102")
+        hall = self.make_hall("Main Hall", 10)
+        self.register(course, 1)
+        self.post_section(course=course, hall=hall)
+        period = ExaminationPeriod.objects.get(department=self.department, exam_date=self.exam_date)
+        allocation = self.generate_draft_for(period)
+        from .examination_services import publish_period_allocations
+        publish_period_allocations(period, self.officer)
+
+        edit_response = self.client.post(reverse("portal:exam-timetable-manage"), {
+            "action": "save-section",
+            "period_id": str(period.pk),
+            "confirm_draft_reset": "yes",
+            "session": str(self.session.pk),
+            "exam_date": self.exam_date.isoformat(),
+            "section_name": "Section 1",
+            "starts_at": "09:00",
+            "ends_at": "12:00",
+            "course_ids": [str(replacement.pk)],
+            f"halls_{replacement.pk}": [str(hall.pk)],
+        })
+        self.assertEqual(edit_response.status_code, 200)
+        self.assertContains(edit_response, "Published examination allocations cannot be removed through this operation.")
+        self.assertTrue(ScheduledExamination.objects.filter(period=period, course=course).exists())
+        self.assertFalse(ScheduledExamination.objects.filter(period=period, course=replacement).exists())
+
+        remove_response = self.client.post(reverse("portal:exam-timetable-manage"), {
+            "action": "delete-section",
+            "period_id": str(period.pk),
+            "confirm_remove": "yes",
+        })
+        self.assertEqual(remove_response.status_code, 200)
+        self.assertContains(remove_response, "Published examination allocations cannot be removed through this operation.")
+        self.assertTrue(ExaminationPeriod.objects.filter(pk=period.pk).exists())
+        self.assertTrue(StudentExamAllocation.objects.filter(pk=allocation.pk, is_published=True).exists())
+
+    def test_edit_rolls_back_draft_cleanup_when_section_save_fails(self):
+        from unittest.mock import patch
+        from django.core.exceptions import ValidationError
+
+        old_course = self.make_course("CSC101")
+        replacement = self.make_course("CSC102")
+        hall = self.make_hall("Main Hall", 10)
+        self.register(old_course, 1)
+        self.post_section(course=old_course, hall=hall)
+        period = ExaminationPeriod.objects.get(department=self.department, exam_date=self.exam_date)
+        allocation = self.generate_draft_for(period)
+        group_id = allocation.hall_assignment.group_id
+
+        with patch.object(ScheduledExamination, "save", side_effect=ValidationError("forced section save failure")):
+            response = self.client.post(reverse("portal:exam-timetable-manage"), {
+                "action": "save-section",
+                "period_id": str(period.pk),
+                "confirm_draft_reset": "yes",
+                "session": str(self.session.pk),
+                "exam_date": self.exam_date.isoformat(),
+                "section_name": "Section 1",
+                "starts_at": "09:00",
+                "ends_at": "12:00",
+                "course_ids": [str(replacement.pk)],
+                f"halls_{replacement.pk}": [str(hall.pk)],
+            })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "forced section save failure")
+        self.assertTrue(StudentExamAllocation.objects.filter(pk=allocation.pk, is_published=False).exists())
+        self.assertTrue(ExaminationGroup.objects.filter(pk=group_id).exists())
+        self.assertTrue(ScheduledExamination.objects.filter(period=period, course=old_course).exists())
+        self.assertFalse(ScheduledExamination.objects.filter(period=period, course=replacement).exists())
+
+    def test_exam_officer_cannot_remove_another_department_or_institution_section(self):
+        from .examination_services import generate_period_allocations
+
+        hall = self.make_hall("Main Hall", 10)
+        other_course = self.make_course("MTH101", self.other_department)
+        self.register(other_course, 1, prefix="math")
+        other_period = ExaminationPeriod.objects.create(
+            institution=self.institution, department=self.other_department, academic_session=self.session,
+            exam_date=self.exam_date, section_name="Other Department", starts_at=time(13), ends_at=time(16),
+            status=ExaminationPeriod.Status.APPROVED,
+        )
+        ScheduledExamination.objects.create(
+            institution=self.institution, period=other_period, course=other_course, venue_names=[hall.name],
+        )
+        generate_period_allocations(other_period, self.officer)
+        other_allocation_id = other_period.allocations.get().pk
+        other_group_id = other_period.groups.get().pk
+
+        foreign_institution = Institution.objects.create(
+            name="Foreign University", institution_code="FU", email="foreign@example.test", subdomain="foreign-u",
+        )
+        foreign_faculty = Faculty.objects.create(institution=foreign_institution, name="Arts", code="ART")
+        foreign_department = Department.objects.create(
+            institution=foreign_institution, faculty=foreign_faculty, name="Foreign Department", code="FD",
+        )
+        foreign_session = AcademicSession.objects.create(institution=foreign_institution, name="2026/2027")
+        foreign_course = Course.objects.create(
+            institution=foreign_institution, department=foreign_department, academic_session=foreign_session,
+            code="ART101", title="Foreign Course", level="100", semester=Course.Semester.FIRST, is_free=True,
+        )
+        foreign_hall = ExaminationHall.objects.create(institution=foreign_institution, name="Foreign Hall")
+        save_hall_layout(foreign_hall, [{"name": "Main", "rows": 1, "columns": 10}])
+        foreign_student = User.objects.create_user(
+            username="foreign-student", password="test-password-123", role=User.Role.STUDENT,
+            institution=foreign_institution, department=foreign_department, id_number="FD-0001",
+        )
+        StudentCourseRegistration.objects.create(
+            institution=foreign_institution, student=foreign_student, course=foreign_course, session=foreign_session,
+        )
+        foreign_officer = User.objects.create_user(
+            username="foreign-exam-officer", password="test-password-123", role=User.Role.EXAM_OFFICER,
+            institution=foreign_institution, department=foreign_department,
+        )
+        foreign_period = ExaminationPeriod.objects.create(
+            institution=foreign_institution, department=foreign_department, academic_session=foreign_session,
+            exam_date=self.exam_date, section_name="Foreign Section", starts_at=time(9), ends_at=time(12),
+            status=ExaminationPeriod.Status.APPROVED,
+        )
+        ScheduledExamination.objects.create(
+            institution=foreign_institution, period=foreign_period, course=foreign_course, venue_names=[foreign_hall.name],
+        )
+        generate_period_allocations(foreign_period, foreign_officer)
+        foreign_allocation_id = foreign_period.allocations.get().pk
+        foreign_group_id = foreign_period.groups.get().pk
+
+        self.client.force_login(self.officer)
+        for scoped_period, allocation_id, group_id in (
+            (other_period, other_allocation_id, other_group_id),
+            (foreign_period, foreign_allocation_id, foreign_group_id),
+        ):
+            response = self.client.post(reverse("portal:exam-timetable-manage"), {
+                "action": "delete-section",
+                "period_id": str(scoped_period.pk),
+                "confirm_remove": "yes",
+            })
+            self.assertEqual(response.status_code, 404)
+            self.assertTrue(ExaminationPeriod.objects.filter(pk=scoped_period.pk).exists())
+            self.assertTrue(StudentExamAllocation.objects.filter(pk=allocation_id, is_published=False).exists())
+            self.assertTrue(ExaminationGroup.objects.filter(pk=group_id).exists())
+
+    def test_overlapping_sections_are_rejected(self):
+        first_course = self.make_course("CSC101")
+        second_course = self.make_course("CSC102")
+        hall = self.make_hall("Main Hall", 20)
+        self.post_section(course=first_course, hall=hall)
+
+        response = self.post_section(course=second_course, hall=hall, name="Section 2", starts="11:00", ends="14:00")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "already overlaps this time")
+        self.assertEqual(ExaminationPeriod.objects.filter(department=self.department).count(), 1)
+
+    def test_course_cannot_be_assigned_to_two_sections_in_one_session(self):
+        course = self.make_course("CSC101")
+        hall = self.make_hall("Main Hall", 20)
+        self.post_section(course=course, hall=hall)
+
+        response = self.post_section(course=course, hall=hall, name="Section 2", starts="13:00", ends="16:00")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "already assigned to an examination section in this session")
+        self.assertEqual(ScheduledExamination.objects.filter(course=course).count(), 1)
+
+    def test_hall_capacity_is_validated_before_section_is_saved(self):
+        course = self.make_course("CSC101")
+        hall = self.make_hall("Small Hall", 2)
+        self.register(course, 3)
+
+        response = self.post_section(course=course, hall=hall)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "3 registered candidates")
+        self.assertFalse(ExaminationPeriod.objects.filter(department=self.department).exists())
+
+    def test_officer_cannot_assign_another_department_course(self):
+        foreign_course = self.make_course("MTH101", self.other_department)
+        hall = self.make_hall("Main Hall", 20)
+        response = self.post_section(course=foreign_course, hall=hall)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "not eligible for this session and department")
+        self.assertFalse(ScheduledExamination.objects.filter(course=foreign_course).exists())
+
+    def test_hall_conflicts_between_departments_are_rejected(self):
+        first_course = self.make_course("CSC101")
+        other_officer = User.objects.create_user(
+            username="math-officer", password="test-password-123", role=User.Role.EXAM_OFFICER,
+            institution=self.institution, department=self.other_department,
+        )
+        other_course = self.make_course("MTH101", self.other_department)
+        hall = self.make_hall("Shared Hall", 30)
+        self.post_section(course=first_course, hall=hall)
+
+        response = self.post_section(
+            officer=other_officer, course=other_course, hall=hall,
+            name="Section 1", starts="10:00", ends="13:00",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "already assigned to an overlapping examination")
+        self.assertFalse(ScheduledExamination.objects.filter(course=other_course).exists())
+
+    def test_candidates_cannot_be_scheduled_in_overlapping_department_sections(self):
+        first_course = self.make_course("CSC101")
+        other_course = self.make_course("MTH101", self.other_department)
+        first_hall = self.make_hall("Computer Hall", 10)
+        second_hall = self.make_hall("Math Hall", 10)
+        student = self.register(first_course, 1)[0]
+        StudentCourseRegistration.objects.create(
+            institution=self.institution,
+            student=student,
+            course=other_course,
+            session=self.session,
+            is_active=True,
+        )
+        other_officer = User.objects.create_user(
+            username="math-officer-conflict", password="test-password-123", role=User.Role.EXAM_OFFICER,
+            institution=self.institution, department=self.other_department,
+        )
+        self.post_section(course=first_course, hall=first_hall)
+
+        response = self.post_section(
+            officer=other_officer,
+            course=other_course,
+            hall=second_hall,
+            name="Section 1",
+            starts="10:00",
+            ends="13:00",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "candidates are already registered")
+        self.assertFalse(ScheduledExamination.objects.filter(course=other_course).exists())
+
+    def test_allocation_rejects_candidates_already_scheduled_in_overlapping_section(self):
+        first_course = self.make_course("CSC101")
+        other_course = self.make_course("MTH101", self.other_department)
+        hall = self.make_hall("Main Hall", 10)
+        student = self.register(first_course, 1)[0]
+        StudentCourseRegistration.objects.create(
+            institution=self.institution,
+            student=student,
+            course=other_course,
+            session=self.session,
+            is_active=True,
+        )
+        existing_period = ExaminationPeriod.objects.create(
+            institution=self.institution,
+            department=self.other_department,
+            academic_session=self.session,
+            exam_date=self.exam_date,
+            section_name="Section 1",
+            starts_at=time(9),
+            ends_at=time(12),
+        )
+        ScheduledExamination.objects.create(
+            institution=self.institution,
+            period=existing_period,
+            course=other_course,
+            venue_names=[hall.name],
+        )
+        period = ExaminationPeriod.objects.create(
+            institution=self.institution,
+            department=self.department,
+            academic_session=self.session,
+            exam_date=self.exam_date,
+            section_name="Section 1",
+            starts_at=time(10),
+            ends_at=time(13),
+            status=ExaminationPeriod.Status.APPROVED,
+        )
+        ScheduledExamination.objects.create(
+            institution=self.institution,
+            period=period,
+            course=first_course,
+            venue_names=[hall.name],
+        )
+
+        with self.assertRaisesMessage(ValidationError, "candidates are already registered"):
+            generate_period_allocations(period, self.officer)
+
+    def test_exam_officer_can_publish_and_venue_counts_sum_per_hall(self):
+        course = self.make_course("CSC101")
+        first_hall = self.make_hall("Hall A", 3)
+        second_hall = self.make_hall("Hall B", 3)
+        self.register(course, 4)
+        response = self.post_section(course=course, hall=[first_hall, second_hall])
+        self.assertEqual(response.status_code, 302)
+        self.client.force_login(self.officer)
+        period = ExaminationPeriod.objects.get(department=self.department, exam_date=self.exam_date)
+        period.status = ExaminationPeriod.Status.APPROVED
+        period.save(update_fields=["status", "updated_at"])
+        generate_period_allocations(period, self.officer)
+
+        response = self.client.post(reverse("portal:exam-timetable-manage"), {
+            "action": "publish-section",
+            "period_id": str(period.pk),
+            "confirm_publish": "yes",
+        })
+
+        self.assertEqual(response.status_code, 302)
+        period.refresh_from_db()
+        self.assertEqual(period.status, ExaminationPeriod.Status.PUBLISHED)
+        self.assertEqual(period.allocations.count(), 4)
+        venue = self.client.get(reverse("portal:exam-venues"), {"session": self.session.pk, "date": self.exam_date.isoformat()})
+        self.assertEqual(venue.status_code, 200)
+        examination = venue.context["venue_sections"][0].visible_examinations[0]
+        self.assertEqual(examination.allocated_candidate_total, 4)
+        self.assertEqual(sum(row["candidate_count"] for row in examination.venue_rows), 4)
+
+    def test_hod_can_view_department_venues_but_cannot_manage_or_publish(self):
+        course = self.make_course("CSC101")
+        other_course = self.make_course("MTH101", self.other_department)
+        hall = self.make_hall("Main Hall", 10)
+        self.post_section(course=course, hall=hall)
+        other_period = ExaminationPeriod.objects.create(
+            institution=self.institution,
+            department=self.other_department,
+            academic_session=self.session,
+            exam_date=self.exam_date,
+            section_name="Section 1",
+            starts_at=time(13),
+            ends_at=time(16),
+        )
+        ScheduledExamination.objects.create(institution=self.institution, period=other_period, course=other_course)
+        period = ExaminationPeriod.objects.get(department=self.department, exam_date=self.exam_date)
+        self.client.force_login(self.hod)
+
+        page = self.client.get(reverse("portal:exam-venues"), {"session": self.session.pk})
+        create = self.client.get(reverse("portal:exam-timetable-manage"))
+        publish = self.client.post(reverse("portal:exam-period-detail", args=[period.pk]), {"action": "publish"})
+
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "CSC101")
+        self.assertNotContains(page, "MTH101")
+        self.assertEqual(create.status_code, 403)
+        self.assertEqual(publish.status_code, 403)
+
+    def test_exam_officer_navigation_has_new_exam_submenu_and_no_upload_link(self):
+        self.client.force_login(self.officer)
+
+        response = self.client.get(reverse("portal:exam-timetable-manage"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Create Exam Timetable")
+        self.assertContains(response, "Exam Venue")
+        self.assertNotContains(response, "Upload Examination Timetable")
+
+    def test_retired_upload_and_review_routes_are_not_exposed(self):
+        for route in (
+            "/examinations/timetables/",
+            "/examinations/timetables/1/review/",
+            "/examinations/timetables/1/file/",
+        ):
+            with self.subTest(route=route):
+                self.assertEqual(self.client.get(route).status_code, 404)
+
+    def test_course_and_hall_filters_return_only_matching_venue_rows(self):
+        first_course = self.make_course("CSC101")
+        second_course = self.make_course("CSC102")
+        first_hall = self.make_hall("Hall A", 10)
+        second_hall = self.make_hall("Hall B", 10)
+        for course, hall, start, section in (
+            (first_course, first_hall, time(9), "Section 1"),
+            (second_course, second_hall, time(13), "Section 2"),
+        ):
+            period = ExaminationPeriod.objects.create(
+                institution=self.institution, department=self.department, academic_session=self.session,
+                exam_date=self.exam_date, section_name=section, starts_at=start,
+                ends_at=time(start.hour + 3), status=ExaminationPeriod.Status.DRAFT,
+            )
+            ScheduledExamination.objects.create(
+                institution=self.institution, period=period, course=course, venue_names=[hall.name],
+            )
+        self.client.force_login(self.officer)
+
+        response = self.client.get(reverse("portal:exam-venues"), {
+            "session": self.session.pk, "date": self.exam_date.isoformat(), "course": "CSC101", "hall": "Hall A",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "CSC101")
+        self.assertContains(response, "Hall A")
+        self.assertNotContains(response, "CSC102")
+        self.assertNotContains(response, "Hall B")
+
+    def test_venue_page_keeps_draft_halls_pending_until_allocations_exist(self):
+        course = self.make_course("CSC101")
+        hall = self.make_hall("Main Hall", 10)
+        self.register(course, 1)
+        period = ExaminationPeriod.objects.create(
+            institution=self.institution,
+            department=self.department,
+            academic_session=self.session,
+            exam_date=self.exam_date,
+            section_name="Section 1",
+            starts_at=time(9),
+            ends_at=time(12),
+        )
+        examination = ScheduledExamination.objects.create(
+            institution=self.institution,
+            period=period,
+            course=course,
+            venue_names=[hall.name],
+        )
+        group = ExaminationGroup.objects.create(institution=self.institution, period=period, number=1)
+        ExaminationHallAssignment.objects.create(
+            institution=self.institution,
+            examination=examination,
+            group=group,
+            hall=hall,
+            planned_candidates=1,
+        )
+        self.client.force_login(self.officer)
+
+        response = self.client.get(reverse("portal:exam-venues"), {"session": self.session.pk})
+
+        self.assertEqual(response.status_code, 200)
+        row = response.context["venue_sections"][0].visible_examinations[0].venue_rows[0]
+        self.assertIsNone(row["candidate_count"])
+        self.assertEqual(response.context["venue_sections"][0].visible_examinations[0].registered_candidate_count, 1)
+        self.assertContains(response, "Seat allocation pending")
+        self.assertContains(response, "Registered: 1")
+
+    def test_institution_admin_sees_all_departments_but_not_other_institutions(self):
+        own_course = self.make_course("MTH101", self.other_department)
+        own_period = ExaminationPeriod.objects.create(
+            institution=self.institution, department=self.other_department, academic_session=self.session,
+            exam_date=self.exam_date, section_name="Section 1", starts_at=time(9), ends_at=time(12),
+        )
+        ScheduledExamination.objects.create(institution=self.institution, period=own_period, course=own_course, venue_names=[])
+        foreign_institution = Institution.objects.create(
+            name="Foreign University", institution_code="FOREIGN-TT", email="foreign@example.test", subdomain="foreign-tt",
+        )
+        foreign_faculty = Faculty.objects.create(institution=foreign_institution, name="Arts", code="ART")
+        foreign_department = Department.objects.create(
+            institution=foreign_institution, faculty=foreign_faculty, name="Foreign Department", code="FD",
+        )
+        foreign_session = AcademicSession.objects.create(institution=foreign_institution, name="2026/2027")
+        foreign_course = Course.objects.create(
+            institution=foreign_institution, department=foreign_department, academic_session=foreign_session,
+            code="ART101", title="Foreign Course", level="100", semester=Course.Semester.FIRST,
+        )
+        foreign_period = ExaminationPeriod.objects.create(
+            institution=foreign_institution, department=foreign_department, academic_session=foreign_session,
+            exam_date=self.exam_date, section_name="Section 1", starts_at=time(9), ends_at=time(12),
+        )
+        ScheduledExamination.objects.create(institution=foreign_institution, period=foreign_period, course=foreign_course)
+        self.client.force_login(self.admin)
+
+        response = self.client.get(reverse("portal:exam-venues"), {"session": self.session.pk})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "MTH101")
+        self.assertNotContains(response, "ART101")
+
+    def test_downloaded_timetable_contains_session_section_time_and_course_code(self):
+        course = self.make_course("CSC101")
+        hall = self.make_hall("Main Hall", 10)
+        self.post_section(course=course, hall=hall)
+        self.client.force_login(self.officer)
+
+        response = self.client.get(reverse("portal:exam-timetable-download"), {"session": self.session.pk})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "application/pdf")
+        self.assertIn(b"%PDF-1.4", response.content)
+        self.assertIn(b"2026/2027", response.content)
+        self.assertIn(b"Computer Science", response.content)
+        self.assertIn(b"Section 1", response.content)
+        self.assertIn(b"CSC101", response.content)
+
+    def test_publish_rolls_back_when_registered_candidates_exceed_physical_seats(self):
+        course = self.make_course("CSC101")
+        hall = self.make_hall("Small Hall", 1)
+        students = self.register(course, 2)
+        period = ExaminationPeriod.objects.create(
+            institution=self.institution, department=self.department, academic_session=self.session,
+            exam_date=self.exam_date, section_name="Section 1", starts_at=time(9), ends_at=time(12),
+            status=ExaminationPeriod.Status.APPROVED,
+        )
+        ScheduledExamination.objects.create(
+            institution=self.institution, period=period, course=course, venue_names=[hall.name],
+        )
+
+        with self.assertRaises(ValidationError):
+            generate_period_allocations(period, self.officer)
+        with self.assertRaises(ValidationError):
+            publish_period_allocations(period, self.officer)
+        period.refresh_from_db()
+        self.assertEqual(period.allocations.count(), 0)
+        self.assertEqual(len(students), 2)
+
+    def test_candidate_distribution_uses_fewest_sufficient_halls_and_balances_counts(self):
+        course = self.make_course("CSC180")
+        candidates = self.register(course, 180)
+        selected_halls = [self.make_hall(f"Core Hall {index}", capacity) for index, capacity in enumerate((65, 60, 55), 1)]
+        unused_halls = [self.make_hall(f"Overflow Hall {index}", 30) for index in range(1, 4)]
+        period = ExaminationPeriod.objects.create(
+            institution=self.institution, department=self.department, academic_session=self.session,
+            exam_date=self.exam_date, section_name="Section 1", starts_at=time(9), ends_at=time(12),
+            status=ExaminationPeriod.Status.APPROVED,
+        )
+        examination = ScheduledExamination.objects.create(
+            institution=self.institution,
+            period=period,
+            course=course,
+            venue_names=[hall.name for hall in selected_halls + unused_halls],
+        )
+
+        result = generate_period_allocations(period, self.officer)
+
+        assignments = list(examination.hall_assignments.order_by("hall__name"))
+        counts = [assignment.allocations.count() for assignment in assignments]
+        self.assertEqual(result["allocation_count"], len(candidates))
+        self.assertEqual(len(assignments), 3)
+        self.assertEqual(sum(counts), 180)
+        self.assertLessEqual(max(counts) - min(counts), 10)
+        self.assertTrue(all(assignment.hall in selected_halls for assignment in assignments))

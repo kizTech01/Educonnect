@@ -22,7 +22,7 @@
         <label>Reason for regeneration or publication note<input type="text" name="reason" maxlength="1000" placeholder="Required to revise published allocations"></label>
         {% if period.status == "approved" %}<button class="primary-btn" type="submit" name="action" value="generate">Generate allocations</button>{% endif %}
         {% if period.status != "published" and period.allocations.exists %}<button class="ghost-btn" type="submit" name="action" value="regenerate">Regenerate draft</button>{% endif %}
-        {% if period.status != "published" and period.allocations.exists %}<button class="primary-btn" type="submit" name="action" value="publish">Publish allocations</button>{% endif %}
+        {% if period.status != "published" and period.allocations.exists %}<label><input type="checkbox" name="confirm_publish" value="yes"> I reviewed the generated seat allocations.</label><button class="primary-btn" type="submit" name="action" value="publish">Publish allocations</button>{% endif %}
         {% if period.status == "published" %}<button class="ghost-btn" type="submit" name="action" value="revise-published">Revise published allocations</button><p class="muted-note">A post-publication revision requires a reason. Changed students receive updated in-app and email reminders, and their previous daily cards are superseded.</p>{% endif %}
     </form>
     {% endif %}
@@ -34,26 +34,10 @@
         <article class="exam-course-card">
             <h3>{{ examination.course.code }} — {{ examination.title }}</h3>
             <p class="muted-note">{{ examination.course.department.name }} · {{ examination.candidate_count }} allocated candidates</p>
-            {% if examination.edit_form %}
-                <details class="exam-timetable-edit">
-                    <summary>Edit timetable entry</summary>
-                    <form method="post" class="form-grid">
-                        {% csrf_token %}
-                        <input type="hidden" name="action" value="edit-timetable">
-                        <input type="hidden" name="examination_id" value="{{ examination.id }}">
-                        {{ examination.edit_form.non_field_errors }}
-                        <label>Course {{ examination.edit_form.course }}{{ examination.edit_form.course.errors }}</label>
-                        <label>Date {{ examination.edit_form.exam_date }}{{ examination.edit_form.exam_date.errors }}</label>
-                        <label>Start time {{ examination.edit_form.starts_at }}{{ examination.edit_form.starts_at.errors }}</label>
-                        <label>End time {{ examination.edit_form.ends_at }}{{ examination.edit_form.ends_at.errors }}</label>
-                        <label>Halls {{ examination.edit_form.venues }}{{ examination.edit_form.venues.errors }}</label>
-                        <button class="primary-btn" type="submit">Save timetable entry</button>
-                    </form>
-                </details>
-            {% elif period.status == "published" %}
+            {% if period.status == "published" %}
                 <p class="muted-note">Published timetable entries are locked.</p>
             {% elif period.allocations.exists %}
-                <p class="muted-note">Edit this timetable before student seat allocations are generated.</p>
+                <p class="muted-note">This section has generated seat allocations and cannot be edited until they are safely revised.</p>
             {% endif %}
             {% if examination.hall_assignments.all %}<div class="table-wrap"><table><thead><tr><th>Group</th><th>Hall</th><th>Planned candidates</th></tr></thead><tbody>
                 {% for assignment in examination.hall_assignments.all %}<tr><td>Group {{ assignment.group.number }}</td><td>{{ assignment.hall.name }}</td><td>{{ assignment.planned_candidates }}</td></tr>{% endfor %}
@@ -85,5 +69,5 @@
 </section>{% endif %}
 
 {% if audits %}<section class="panel-card"><div class="panel-head"><h2>Allocation history</h2></div><ul>{% for event in audits %}<li>{{ event.created_at|date:"d M Y H:i" }} — {{ event.get_action_display|default:event.action }}{% if event.actor %} by {{ event.actor.full_name }}{% endif %}{% if event.reason %}: {{ event.reason }}{% endif %}</li>{% endfor %}</ul></section>{% endif %}
-<style>.exam-seatmap-layout{display:grid;grid-auto-columns:max-content;grid-auto-rows:minmax(5rem,max-content);align-items:start;gap:1rem}.exam-seatmap-layout>h3{grid-column:1/-1}.exam-course-card{padding:1rem 0;border-bottom:1px solid #e2e8e3}.exam-course-card:last-child{border-bottom:0}.exam-timetable-edit{margin:.8rem 0}.exam-timetable-edit summary{cursor:pointer;color:var(--primary-color,#17603a);font-weight:600}.exam-timetable-edit form{margin-top:.8rem}.exam-seatmap-block{margin:.7rem 0;padding:.65rem;border:1px dashed #a7b6aa;border-radius:8px;overflow-x:auto}.exam-seatmap-block h4{margin:.1rem 0 .5rem}.exam-seatmap-row{display:flex;align-items:flex-start;gap:.7rem;padding:.45rem 0;border-top:1px solid #edf0ed}.exam-seatmap-row>strong{min-width:4.5rem}.exam-seatmap-seats{display:flex;gap:.25rem}.exam-seatmap-seat{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;min-width:2.8rem;min-height:2.1rem;padding:.25rem;border-radius:6px;font-size:.78rem}.exam-seatmap-seat small{font-size:.6rem;max-width:5rem;overflow:hidden;text-overflow:ellipsis}.exam-seatmap-seat.available{background:#e7f3ea;color:#17442a}.exam-seatmap-seat.occupied{background:#fff0c8;color:#6b4a00}.exam-seatmap-seat.unavailable{background:#eceeed;color:#6d7470}</style>
+<style>.exam-seatmap-layout{display:grid;grid-auto-columns:max-content;grid-auto-rows:minmax(5rem,max-content);align-items:start;gap:1rem}.exam-seatmap-layout>h3{grid-column:1/-1}.exam-course-card{padding:1rem 0;border-bottom:1px solid #e2e8e3}.exam-course-card:last-child{border-bottom:0}.exam-seatmap-block{margin:.7rem 0;padding:.65rem;border:1px dashed #a7b6aa;border-radius:8px;overflow-x:auto}.exam-seatmap-block h4{margin:.1rem 0 .5rem}.exam-seatmap-row{display:flex;align-items:flex-start;gap:.7rem;padding:.45rem 0;border-top:1px solid #edf0ed}.exam-seatmap-row>strong{min-width:4.5rem}.exam-seatmap-seats{display:flex;gap:.25rem}.exam-seatmap-seat{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;min-width:2.8rem;min-height:2.1rem;padding:.25rem;border-radius:6px;font-size:.78rem}.exam-seatmap-seat small{font-size:.6rem;max-width:5rem;overflow:hidden;text-overflow:ellipsis}.exam-seatmap-seat.available{background:#e7f3ea;color:#17442a}.exam-seatmap-seat.occupied{background:#fff0c8;color:#6b4a00}.exam-seatmap-seat.unavailable{background:#eceeed;color:#6d7470}</style>
 {% endblock %}

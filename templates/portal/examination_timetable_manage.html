@@ -1,0 +1,112 @@
+{% extends 'portal/dashboard_base.html' %}
+
+{% block title %}Create Exam Timetable | EduConnect{% endblock %}
+
+{% block dashboard_content %}
+<section class="panel-card">
+    <div class="panel-head">
+        <div><h2>{% if editing_period %}Edit examination section{% else %}Create examination section{% endif %}</h2><p class="muted-note">{{ department.name }} · Add courses and their registered halls, then review allocations before publishing.</p></div>
+        {% if selected_session %}<a class="ghost-btn no-print" href="{% url 'portal:exam-timetable-download' %}?session={{ selected_session.id }}">Download departmental PDF</a>{% endif %}
+    </div>
+    <form method="post" class="exam-section-form">
+        {% csrf_token %}
+        {% if editing_period %}<input type="hidden" name="period_id" value="{{ editing_period.id }}">{% endif %}
+        {{ form.non_field_errors }}
+        {% if editing_draft_allocation_count %}
+            <div class="draft-reset-notice" role="note">Saving this edit will remove {{ editing_draft_allocation_count }} existing draft seat allocation{{ editing_draft_allocation_count|pluralize }} and its hall-group records. Generate fresh allocations with the seating engine after saving.</div>
+            <label class="draft-reset-confirm"><input type="checkbox" name="confirm_draft_reset" value="yes"> I understand the existing draft seat allocations will be removed and need to be generated again.</label>
+        {% endif %}
+        <div class="form-grid exam-section-fields">
+            <label>{{ form.session.label }}{{ form.session }}{{ form.session.errors }}</label>
+            <label>{{ form.exam_date.label }}{{ form.exam_date }}{{ form.exam_date.errors }}</label>
+            <label>{{ form.section_name.label }}{{ form.section_name }}{{ form.section_name.errors }}</label>
+            <label>{{ form.starts_at.label }}{{ form.starts_at }}{{ form.starts_at.errors }}</label>
+            <label>{{ form.ends_at.label }}{{ form.ends_at }}{{ form.ends_at.errors }}</label>
+        </div>
+        <button type="button" id="load-exam-options" class="ghost-btn" data-edit-id="{% if editing_period %}{{ editing_period.id }}{% endif %}">Load courses for this session and date</button>
+        <h3>Assign courses and halls</h3>
+        <label class="course-search">Search courses<input type="search" id="exam-course-search" placeholder="Course code or title"></label>
+        <div class="table-wrap">
+            <table class="exam-course-selection">
+                <thead><tr><th>Select</th><th>Course</th><th>Level</th><th>Semester</th><th>Registered</th><th>Registered halls</th></tr></thead>
+                <tbody>
+                    {% for item in courses %}
+                        <tr data-exam-course-row data-search="{{ item.course.code|lower }} {{ item.course.title|lower }}">
+                            <td><input type="checkbox" name="course_ids" value="{{ item.course.id }}" aria-label="Select {{ item.course.code }}" {% if item.selected %}checked{% endif %}></td>
+                            <td><strong>{{ item.course.code }}</strong><br><span class="muted-note">{{ item.course.title }}</span></td>
+                            <td>{{ item.course.level }}</td>
+                            <td>{{ item.course.get_semester_display }}</td>
+                            <td>{{ item.candidate_count }}</td>
+                            <td>
+                                <select name="halls_{{ item.course.id }}" multiple size="3" aria-label="Halls for {{ item.course.code }}">
+                                    {% for hall in halls %}<option value="{{ hall.id }}" {% if hall.id|stringformat:"s" in item.selected_halls %}selected{% endif %}>{{ hall.name }} · {{ hall.active_capacity }} seats</option>{% endfor %}
+                                </select>
+                                {% if not halls %}<span class="muted-note">Register a hall with active physical seats first.</span>{% endif %}
+                            </td>
+                        </tr>
+                    {% empty %}<tr><td colspan="6">No eligible courses were found for this session and department.</td></tr>{% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <p class="muted-note">Use Ctrl or Command to select more than one hall for a course. Candidate counts use active registrations in the selected session.</p>
+        <div class="form-actions"><button type="submit" name="action" value="save-section" class="primary-btn">Save section draft</button>{% if editing_period %}<a class="ghost-btn" href="{% url 'portal:exam-timetable-manage' %}?session={{ editing_period.academic_session_id }}&amp;date={{ editing_period.exam_date|date:'Y-m-d' }}">Cancel edit</a>{% endif %}</div>
+    </form>
+</section>
+
+<section class="panel-card">
+    <div class="panel-head"><div><h2>Sections for the selected date</h2>{% if selected_session %}<p class="muted-note">{{ selected_session.name }}{% if selected_date %} · {{ selected_date }}{% endif %}</p>{% endif %}</div></div>
+    {% for period in sections %}
+        <article class="exam-section-card">
+            <div class="exam-section-title"><div><h3>{{ period.section_name }}</h3><p>{{ period.starts_at|time:"g:i A" }} – {{ period.ends_at|time:"g:i A" }} · {{ period.get_status_display }} · {{ period.course_count }} courses</p></div>
+                {% if period.status != "published" and not period.published_allocation_count %}<a class="ghost-btn small no-print" href="{% url 'portal:exam-timetable-manage' %}?session={{ period.academic_session_id }}&amp;date={{ period.exam_date|date:'Y-m-d' }}&amp;edit={{ period.id }}">Edit section</a>{% endif %}
+            </div>
+            <div class="table-wrap"><table><thead><tr><th>Course</th><th>Registered candidates</th><th>Assigned halls</th></tr></thead><tbody>
+                {% for examination in period.visible_examinations %}
+                    <tr><td><strong>{{ examination.course.code }}</strong> — {{ examination.course.title }}</td><td>{{ examination.registered_candidate_count }}</td><td>{{ examination.venue_names|join:", " }}</td></tr>
+                {% empty %}<tr><td colspan="3">No courses are assigned to this section.</td></tr>{% endfor %}
+            </tbody></table></div>
+            <div class="section-actions no-print">
+                <a class="ghost-btn small" href="{% url 'portal:exam-period-detail' period.id %}">Review seats and allocation details</a>
+                {% if period.status != "published" %}
+                    <form method="post" class="section-action-form">{% csrf_token %}<input type="hidden" name="action" value="publish-section"><input type="hidden" name="period_id" value="{{ period.id }}">
+                        <label><input type="checkbox" name="confirm_publish" value="yes"> I reviewed the listed courses, times, and halls.</label>
+                        <button type="submit" class="primary-btn">Publish section</button>
+                    </form>
+                    {% if not period.published_allocation_count %}<form method="post" class="section-action-form">{% csrf_token %}<input type="hidden" name="action" value="delete-section"><input type="hidden" name="period_id" value="{{ period.id }}"><label><input type="checkbox" name="confirm_remove" value="yes"> {% if period.draft_allocation_count %}Remove this section and its {{ period.draft_allocation_count }} draft seat allocation{{ period.draft_allocation_count|pluralize }}{% else %}Confirm removal of this draft section{% endif %}</label><button type="submit" class="ghost-btn danger-btn">Remove section</button></form>{% endif %}
+                {% endif %}
+            </div>
+        </article>
+    {% empty %}
+        <p class="muted-note">Choose a session and date above. There are no sections for this date yet.</p>
+    {% endfor %}
+</section>
+
+<style>
+.exam-section-form h3{margin:1.5rem 0 .6rem}.exam-section-fields{grid-template-columns:repeat(auto-fit,minmax(160px,1fr));align-items:end}.exam-section-fields label{display:flex;flex-direction:column;gap:.3rem}.course-search{display:flex;flex-direction:column;gap:.3rem;max-width:28rem;margin:.6rem 0}.exam-course-selection{min-width:760px}.exam-course-selection select{min-width:13rem;max-width:22rem}.exam-section-card{padding:1rem 0;border-bottom:1px solid var(--border-color,#ddd)}.exam-section-title{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem}.exam-section-title h3,.exam-section-title p{margin:.2rem 0}.section-actions{display:flex;flex-wrap:wrap;align-items:center;gap:1rem;margin-top:1rem}.section-action-form{display:flex;align-items:center;flex-wrap:wrap;gap:.55rem}.danger-btn{color:#992f2f}.draft-reset-notice{margin:.8rem 0;padding:.8rem 1rem;border-left:4px solid #b9821b;background:rgba(185,130,27,.1)}.draft-reset-confirm{display:block;margin:.4rem 0 1rem}.form-actions{display:flex;gap:.6rem;margin-top:1rem}@media(max-width:640px){.exam-section-title{display:block}.section-actions{align-items:flex-start;flex-direction:column}.section-action-form{align-items:flex-start;flex-direction:column}}
+</style>
+<script nonce="{{ request.csp_nonce }}">
+(() => {
+    const input = document.getElementById("exam-course-search");
+    if (input) {
+        input.addEventListener("input", () => {
+            const term = input.value.trim().toLowerCase();
+            document.querySelectorAll("[data-exam-course-row]").forEach((row) => {
+                row.hidden = term && !row.dataset.search.includes(term);
+            });
+        });
+    }
+    const loadButton = document.getElementById("load-exam-options");
+    if (loadButton) {
+        loadButton.addEventListener("click", () => {
+            const params = new URLSearchParams();
+            const session = document.querySelector('[name="session"]');
+            const examDate = document.querySelector('[name="exam_date"]');
+            if (session && session.value) params.set("session", session.value);
+            if (examDate && examDate.value) params.set("date", examDate.value);
+            if (loadButton.dataset.editId) params.set("edit", loadButton.dataset.editId);
+            window.location.assign(`${window.location.pathname}?${params.toString()}`);
+        });
+    }
+})();
+</script>
+{% endblock %}

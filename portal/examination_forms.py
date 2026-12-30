@@ -1,18 +1,15 @@
-"""Forms for institution examination setup and timetable review."""
+"""Forms for examination setup, sections, halls, and seating rules."""
 
 import json
-import os
 
 from django import forms
 from django.core.exceptions import ValidationError
 
 from .models import (
     AcademicSession,
-    Course,
     ExaminationConfiguration,
     ExaminationHall,
     ExaminationSeatingRules,
-    ExaminationTimetableUpload,
 )
 
 
@@ -118,49 +115,24 @@ class ExaminationConfigurationForm(forms.ModelForm):
         return value
 
 
-class ExaminationTimetableUploadForm(forms.ModelForm):
-    class Meta:
-        model = ExaminationTimetableUpload
-        fields = ("file",)
+class ExaminationSectionForm(forms.Form):
+    session = forms.ModelChoiceField(queryset=AcademicSession.objects.none(), label="Examination session")
+    exam_date = forms.DateField(widget=forms.DateInput(attrs={"type": "date"}), label="Examination date")
+    section_name = forms.CharField(max_length=80, initial="Section 1", label="Section")
+    starts_at = forms.TimeField(widget=forms.TimeInput(attrs={"type": "time"}), label="Start time")
+    ends_at = forms.TimeField(widget=forms.TimeInput(attrs={"type": "time"}), label="End time")
 
-    def __init__(self, *args, institution=None, **kwargs):
+    def __init__(self, *args, institution, **kwargs):
         super().__init__(*args, **kwargs)
-        self.institution = institution
-
-    def clean_file(self):
-        uploaded = self.cleaned_data["file"]
-        suffix = os.path.splitext(uploaded.name)[1].lower()
-        if suffix not in {".pdf", ".jpg", ".jpeg", ".png", ".xlsx", ".docx", ".csv", ".txt"}:
-            raise ValidationError("Upload a PDF, JPG, JPEG, PNG, XLSX, DOCX, CSV, or TXT timetable.")
-        if uploaded.size > 20 * 1024 * 1024:
-            raise ValidationError("The timetable file must be 20 MB or smaller.")
-        return uploaded
-
-
-class ExaminationTimetableEntryForm(forms.Form):
-    course = forms.ModelChoiceField(queryset=Course.objects.none())
-    exam_date = forms.DateField(widget=forms.DateInput(attrs={"type": "date"}))
-    starts_at = forms.TimeField(widget=forms.TimeInput(attrs={"type": "time"}))
-    ends_at = forms.TimeField(widget=forms.TimeInput(attrs={"type": "time"}))
-    venues = forms.ModelMultipleChoiceField(
-        queryset=ExaminationHall.objects.none(),
-        widget=forms.SelectMultiple(attrs={"size": 4}),
-    )
-
-    def __init__(self, *args, institution, session, department=None, **kwargs):
-        super().__init__(*args, **kwargs)
-        courses = Course.objects.filter(
+        self.fields["session"].queryset = AcademicSession.objects.filter(
             institution_id=institution.pk,
-            academic_session=session,
-            semester=session.semester,
-        ).order_by("code")
-        if department is not None:
-            courses = courses.filter(department=department)
-        self.fields["course"].queryset = courses
-        self.fields["venues"].queryset = ExaminationHall.objects.filter(
-            institution_id=institution.pk,
-            is_active=True,
-        ).order_by("name")
+        ).order_by("-is_current", "-name")
+
+    def clean_section_name(self):
+        value = " ".join(self.cleaned_data["section_name"].split())
+        if not value:
+            raise ValidationError("Enter a section name or number.")
+        return value
 
     def clean(self):
         cleaned = super().clean()
@@ -169,16 +141,3 @@ class ExaminationTimetableEntryForm(forms.Form):
         if starts_at and ends_at and ends_at <= starts_at:
             self.add_error("ends_at", "The examination end time must be later than its start time.")
         return cleaned
-
-
-class TimetableReviewForm(forms.Form):
-    records = forms.CharField(widget=forms.Textarea(attrs={"rows": 22, "spellcheck": "false"}))
-
-    def clean_records(self):
-        try:
-            records = json.loads(self.cleaned_data["records"])
-        except json.JSONDecodeError as exc:
-            raise ValidationError(f"Review data is invalid JSON at line {exc.lineno}, column {exc.colno}.") from exc
-        if not isinstance(records, list) or len(records) > 2000:
-            raise ValidationError("The review data must be a list of no more than 2,000 examination entries.")
-        return records

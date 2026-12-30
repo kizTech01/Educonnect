@@ -17,7 +17,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.urls import reverse
 from django.utils import timezone
 
@@ -37,6 +37,7 @@ from .models import (
     ExaminationSeatingBlock,
     ExaminationSeatingRules,
     ExaminationTimetableUpload,
+    Institution,
     ScheduledExamination,
     StudentCourseRegistration,
     StudentExamAllocation,
@@ -814,16 +815,74 @@ def distribute_course_counts(course_count, courses_per_group=6):
 
 
 def _eligible_students(examination):
+    return eligible_exam_candidates(examination.course, examination.period.academic_session)
+
+
+def eligible_exam_candidates(course, session):
     return list(User.all_objects.filter(
-        institution_id=examination.institution_id,
+        institution_id=course.institution_id,
         role=User.Role.STUDENT,
         is_active=True,
-        student_registrations__institution_id=examination.institution_id,
-        student_registrations__course=examination.course,
-        student_registrations__session=examination.period.academic_session,
+        student_registrations__institution_id=course.institution_id,
+        student_registrations__course=course,
+        student_registrations__session=session,
         student_registrations__is_active=True,
         student_registrations__superseded_at__isnull=True,
     ).distinct().order_by("pk"))
+
+
+def eligible_exam_candidate_count(course, session):
+    return User.all_objects.filter(
+        institution_id=course.institution_id,
+        role=User.Role.STUDENT,
+        is_active=True,
+        student_registrations__institution_id=course.institution_id,
+        student_registrations__course=course,
+        student_registrations__session=session,
+        student_registrations__is_active=True,
+        student_registrations__superseded_at__isnull=True,
+    ).distinct().count()
+
+
+def validate_no_overlapping_candidate_exams(*, institution_id, session, exam_date, starts_at, ends_at, courses, exclude_period_id=None):
+    course_ids = [course.pk for course in courses]
+    if not course_ids:
+        return
+    candidates = StudentCourseRegistration.objects.filter(
+        institution_id=institution_id,
+        session=session,
+        course_id__in=course_ids,
+        is_active=True,
+        superseded_at__isnull=True,
+        student__institution_id=institution_id,
+        student__role=User.Role.STUDENT,
+        student__is_active=True,
+    ).values("student_id")
+    overlapping_registrations = StudentCourseRegistration.objects.filter(
+        institution_id=institution_id,
+        student_id__in=candidates,
+        is_active=True,
+        superseded_at__isnull=True,
+        student__institution_id=institution_id,
+        student__role=User.Role.STUDENT,
+        student__is_active=True,
+        course__scheduled_examinations__institution_id=institution_id,
+        course__scheduled_examinations__period__institution_id=institution_id,
+        course__scheduled_examinations__period__exam_date=exam_date,
+        course__scheduled_examinations__period__starts_at__lt=ends_at,
+        course__scheduled_examinations__period__ends_at__gt=starts_at,
+        course__scheduled_examinations__period__academic_session=F("session"),
+    )
+    if exclude_period_id:
+        overlapping_registrations = overlapping_registrations.exclude(
+            course__scheduled_examinations__period_id=exclude_period_id,
+        )
+    conflict = overlapping_registrations.values("course__code").distinct().first()
+    if conflict:
+        raise ValidationError(
+            f"Some candidates are already registered for {conflict['course__code']} in an overlapping examination section. "
+            "Move the affected courses to non-overlapping sections before saving."
+        )
 
 
 def _rules_for(institution_id, session_id, hall_id):
@@ -889,7 +948,7 @@ def _seat_is_allowed(examination, student, seat, accepted, rules):
     return True
 
 
-def _candidate_assignments(examination, students, group_number, groups, seats_by_hall, loads, accepted, assignment_map):
+def _candidate_assignments(examination, students, group_number, groups, seats_by_hall, loads, accepted, assignment_map, *, extra_halls=0):
     halls = list(ExaminationHall.objects.filter(
         institution_id=examination.institution_id,
         is_active=True,
@@ -897,11 +956,27 @@ def _candidate_assignments(examination, students, group_number, groups, seats_by
     ).prefetch_related("seats__block").order_by("pk"))
     if not halls:
         raise ValidationError(f"{examination.course.code} has no approved active venue.")
+    loads.last_placed_count = 0
+    random.shuffle(halls)
+    halls.sort(key=lambda hall: max(0, loads.capacity_by_hall.get(hall.pk, 0) - loads[hall.pk]), reverse=True)
+    required_halls = 0
+    available_capacity = 0
+    for hall in halls:
+        remaining = max(0, loads.capacity_by_hall.get(hall.pk, 0) - loads[hall.pk])
+        if remaining:
+            available_capacity += remaining
+            required_halls += 1
+            if available_capacity >= len(students):
+                break
+    if available_capacity < len(students):
+        loads.last_placed_count = available_capacity
+        return False
+    halls = halls[:min(len(halls), required_halls + extra_halls)]
     planned = []
     for student in students:
         choices = halls[:]
         random.shuffle(choices)
-        choices.sort(key=lambda hall: loads[hall.pk] / max(loads.capacity_by_hall.get(hall.pk, 0), 1))
+        choices.sort(key=lambda hall: loads.course_counts[(examination.pk, hall.pk)])
         placed = None
         for hall in choices:
             if loads[hall.pk] >= loads.capacity_by_hall.get(hall.pk, 0):
@@ -947,6 +1022,7 @@ def _candidate_assignments(examination, students, group_number, groups, seats_by
             return False
         hall, seat, assignment = placed
         loads[hall.pk] += 1
+        loads.course_counts[(examination.pk, hall.pk)] += 1
         if seat:
             loads.seat_ids.add(seat.pk)
         accepted.append({"student": student, "examination": examination, "hall_id": hall.pk, "seat": seat, "assignment": assignment})
@@ -956,6 +1032,7 @@ def _candidate_assignments(examination, students, group_number, groups, seats_by
             loads.separation_index[(hall.pk, ExaminationSeatingRules.SeparationScope.DEPARTMENT, examination.course.department_id)].append(current)
             loads.separation_index[(hall.pk, ExaminationSeatingRules.SeparationScope.SESSION, None)].append(current)
         planned.append(accepted[-1])
+        loads.last_placed_count = len(planned)
     return planned
 
 
@@ -966,11 +1043,71 @@ class _HallLoads(defaultdict):
         self.capacity_by_hall = {}
         self.rules_by_hall = {}
         self.separation_index = defaultdict(list)
+        self.course_counts = defaultdict(int)
+        self.last_placed_count = 0
+
+
+@transaction.atomic
+def discard_unpublished_section_allocations(period, *, institution_id, department_id):
+    """Remove only draft allocations and groups owned by one section.
+
+    Callers must hold the section lock and keep the related section update in
+    the same transaction. Allocation rows protect their hall assignments, so
+    drafts are deleted first, followed by the section's groups and assignments.
+    Physical halls, seats, students, registrations, and layouts are untouched.
+    """
+    if period.institution_id != institution_id or period.department_id != department_id:
+        raise ValidationError("This examination section is outside your institution or department.")
+
+    if period.status == ExaminationPeriod.Status.PUBLISHED or period.allocations.filter(is_published=True).exists():
+        raise ValidationError("Published examination allocations cannot be removed through this operation.")
+
+    # A group belongs to the entire section. Refuse legacy mixed-department or
+    # mismatched-institution data instead of deleting records another owner may
+    # still depend on.
+    if period.examinations.exclude(institution_id=institution_id).exists():
+        raise ValidationError("This section contains examination records outside your institution.")
+    if period.examinations.exclude(course__department_id=department_id).exists():
+        raise ValidationError("This section contains courses outside your assigned department.")
+    if period.allocations.exclude(institution_id=institution_id).exists():
+        raise ValidationError("This section contains allocations outside your institution.")
+
+    draft_allocations = StudentExamAllocation.objects.filter(
+        institution_id=institution_id,
+        period_id=period.pk,
+        is_published=False,
+        examination__course__department_id=department_id,
+    )
+    allocation_count = draft_allocations.count()
+    draft_allocations.delete()
+
+    # Hall assignments cascade from their groups. Any remaining allocation
+    # means that group data is still in use and must be preserved.
+    if StudentExamAllocation.objects.filter(period_id=period.pk).exists():
+        raise ValidationError("This section contains allocations that cannot be removed within your department scope.")
+    ExaminationGroup.objects.filter(
+        institution_id=institution_id,
+        period_id=period.pk,
+    ).delete()
+    return allocation_count
 
 
 @transaction.atomic
 def generate_period_allocations(period, actor, *, reason="", regenerate=False, allow_published=False):
-    period = ExaminationPeriod.objects.select_for_update().get(pk=period.pk, institution_id=period.institution_id)
+    Institution.objects.select_for_update().get(pk=period.institution_id)
+    requested_period_id = period.pk
+    period_ids = list(ExaminationPeriod.objects.filter(
+        institution_id=period.institution_id,
+        exam_date=period.exam_date,
+        starts_at__lt=period.ends_at,
+        ends_at__gt=period.starts_at,
+    ).values_list("pk", flat=True))
+    locked_periods = list(ExaminationPeriod.objects.select_for_update().filter(
+        pk__in=period_ids,
+    ).order_by("pk"))
+    period = next((item for item in locked_periods if item.pk == requested_period_id), None)
+    if period is None:
+        raise ValidationError("The examination section changed while allocations were starting. Try again.")
     was_published = period.status == ExaminationPeriod.Status.PUBLISHED
     if was_published and not (regenerate and allow_published):
         raise ValidationError("Published allocations require the controlled post-publication revision action.")
@@ -1022,6 +1159,15 @@ def generate_period_allocations(period, actor, *, reason="", regenerate=False, a
     if clashes:
         sample = ", ".join(f"student {student_id}: {', '.join(codes)}" for student_id, codes in list(clashes.items())[:5])
         raise ValidationError(f"Some students are registered for simultaneous courses and cannot receive two seats ({sample}). Correct the timetable or registrations.")
+    validate_no_overlapping_candidate_exams(
+        institution_id=period.institution_id,
+        session=period.academic_session,
+        exam_date=period.exam_date,
+        starts_at=period.starts_at,
+        ends_at=period.ends_at,
+        courses=[examination.course for examination in examinations],
+        exclude_period_id=period.pk,
+    )
 
     venue_ids = set()
     for exam in examinations:
@@ -1069,13 +1215,24 @@ def generate_period_allocations(period, actor, *, reason="", regenerate=False, a
         ).select_for_update().select_related("block").order_by("block__display_order", "row_number", "column_number"))
         for hall in all_halls
     }
+    overlapping_period_ids = [item.pk for item in locked_periods if item.pk != period.pk]
+    occupied_elsewhere = set(StudentExamAllocation.objects.filter(
+        institution_id=period.institution_id,
+        period_id__in=overlapping_period_ids,
+        seat__isnull=False,
+    ).values_list("seat_id", flat=True))
     error = None
     final_accepted = None
-    for _attempt in range(12):
+    maximum_halls = max((len(examination.venue_names or []) for examination in examinations), default=0)
+    for attempt in range(max(12, maximum_halls + 1)):
         accepted = []
         loads = _HallLoads()
         trial_seats_by_hall = {hall_id: list(hall_seats) for hall_id, hall_seats in seats_by_hall.items()}
-        loads.capacity_by_hall = {hall_id: len(hall_seats) for hall_id, hall_seats in trial_seats_by_hall.items()}
+        loads.seat_ids.update(occupied_elsewhere)
+        loads.capacity_by_hall = {
+            hall_id: sum(seat.pk not in occupied_elsewhere for seat in hall_seats)
+            for hall_id, hall_seats in trial_seats_by_hall.items()
+        }
         assignment_map = {}
         order = examinations[:]
         random.shuffle(order)
@@ -1086,11 +1243,16 @@ def generate_period_allocations(period, actor, *, reason="", regenerate=False, a
             random.shuffle(candidates)
             result = _candidate_assignments(
                 examination, candidates, group_number_by_examination[examination.pk], groups,
-                trial_seats_by_hall, loads, accepted, assignment_map,
+                trial_seats_by_hall, loads, accepted, assignment_map, extra_halls=attempt,
             )
             if result is False:
                 success = False
-                error = f"Capacity or seating separation rules prevent assigning every {examination.course.code} candidate."
+                shortage = max(0, len(candidates) - loads.last_placed_count)
+                error = (
+                    "Capacity or seating separation rules prevent a complete allocation. "
+                    f"{examination.course.code}: {shortage} of {len(candidates)} candidates could not be seated "
+                    "using the selected active physical seats."
+                )
                 break
         if success:
             final_accepted = accepted
@@ -1262,9 +1424,32 @@ def publish_period_allocations(period, actor):
     period = ExaminationPeriod.objects.select_for_update().get(pk=period.pk, institution_id=period.institution_id)
     if period.status == ExaminationPeriod.Status.PUBLISHED:
         return period.allocations.count()
-    allocations = list(period.allocations.select_related("student", "examination__course", "hall_assignment__hall"))
+    examinations = list(period.examinations.select_related("course").order_by("course__code"))
+    if not examinations:
+        raise ValidationError("Add at least one course to this section before publishing.")
+    allocations = list(period.allocations.select_related(
+        "student", "examination__course", "hall_assignment__hall", "seat",
+    ))
     if not allocations:
         raise ValidationError("Generate valid seat allocations before publishing this period.")
+    allocations_by_exam = defaultdict(list)
+    for allocation in allocations:
+        allocations_by_exam[allocation.examination_id].append(allocation)
+        if not allocation.seat_id or not allocation.seat.is_active:
+            raise ValidationError("Every candidate must have an active physical seat before this section can be published.")
+    for examination in examinations:
+        eligible_count = eligible_exam_candidate_count(examination.course, period.academic_session)
+        allocated_count = len(allocations_by_exam[examination.pk])
+        if allocated_count != eligible_count:
+            mismatch = (
+                f"{eligible_count - allocated_count} eligible candidates do not have a seat"
+                if allocated_count < eligible_count
+                else f"{allocated_count - eligible_count} candidates no longer have an active registration"
+            )
+            raise ValidationError(
+                f"{examination.course.code} allocations do not match the current registrations: {mismatch}. "
+                "Regenerate allocations before publishing."
+            )
     now = timezone.now()
     StudentExamAllocation.objects.filter(pk__in=[allocation.pk for allocation in allocations]).update(is_published=True, published_at=now)
     period.status = ExaminationPeriod.Status.PUBLISHED

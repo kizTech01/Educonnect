@@ -37,7 +37,7 @@
                                                     <span>{{ examination.venue_names|join:", " }}</span>
                                                 </div>
                                             {% endfor %}
-                                            <a class="ghost-btn small" href="{% url 'portal:exam-period-detail' period.id %}">Open / edit</a>
+                                            <a class="ghost-btn small" href="{% url 'portal:exam-period-detail' period.id %}">View period details</a>
                                         </div>
                                     {% empty %}<span class="table-cell-muted">—</span>{% endfor %}
                                 </td>

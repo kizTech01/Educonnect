@@ -959,7 +959,7 @@ ROLE_MODULES = {
     # day-to-day workspace. The HOD-specific navigation is assembled with the
     # lecturer menu in ``sidebar_links`` below.
     User.Role.HOD: (("Lecturers", "lecturers"),),
-    User.Role.EXAM_OFFICER: (("Exam Timetable", "exam-timetable"), ("Exam Eligibility", "eligibility"), ("Course Registrations", "registrations"), ("Exam Cards", "exam-cards"), ("All Results", "results"), ("Reports", "reports")),
+    User.Role.EXAM_OFFICER: (("Exam Eligibility", "eligibility"), ("Course Registrations", "registrations"), ("Exam Cards", "exam-cards"), ("All Results", "results"), ("Reports", "reports")),
     User.Role.SENATE_MEMBER: (("Academic Reports", "reports"), ("Course Catalogue", "courses")),
     User.Role.PARENT_GUARDIAN: (("Linked Students", "linked-students"), ("Academic Progress", "progress"), ("Payments", "payments")),
 }
@@ -1103,7 +1103,7 @@ def sidebar_links(request):
             {"label": "Examination Management", "children": [
                 {"label": "Lecture Halls", "url_name": "portal:exam-halls"},
                 {"label": "Seating Rules", "url_name": "portal:exam-seating-rules"},
-                {"label": "Upload Examination Timetable", "url_name": "portal:exam-timetables"},
+                {"label": "Examination Venues", "url_name": "portal:exam-venues"},
             ]},
             {"label": "Courses", "url_name": "portal:admin-courses"},
             {"label": "Users", "url_name": "portal:admin-users"},
@@ -1144,7 +1144,9 @@ def sidebar_links(request):
             })
         links = [
             {"label": "Dashboard", "url_name": "portal:lecturer-dashboard"},
-            {"label": "Exam Timetable", "url_name": "portal:exam-timetable"},
+            {"label": "Examination", "children": [
+                {"label": "Exam Venue", "url_name": "portal:exam-venues"},
+            ]},
             {"label": "Programmes", "url_name": "portal:hod-programmes"},
             {"label": "Project", "children": project_children},
             {
@@ -1153,7 +1155,13 @@ def sidebar_links(request):
             },
         ]
     elif selected_role == User.Role.EXAM_OFFICER:
-        links = [{"label": "Dashboard", "url_name": "portal:lecturer-dashboard"}]
+        links = [
+            {"label": "Dashboard", "url_name": "portal:lecturer-dashboard"},
+            {"label": "Examination", "children": [
+                {"label": "Create Exam Timetable", "url_name": "portal:exam-timetable-manage"},
+                {"label": "Exam Venue", "url_name": "portal:exam-venues"},
+            ]},
+        ]
         links.extend(
             {
                 "label": label,
@@ -1162,10 +1170,7 @@ def sidebar_links(request):
                 "badge_label": "unapproved exam card",
             }
             if slug == "exam-cards"
-            else {"label": label, "url_name": "portal:exam-timetable"}
-            if slug == "exam-timetable"
-            else
-            {"label": label, "url_name": "portal:department-all-results"}
+            else {"label": label, "url_name": "portal:department-all-results"}
             if slug == "results"
             else {"label": label, "url_name": "portal:hod-reports"}
             if slug == "reports"
@@ -1222,8 +1227,15 @@ def sidebar_links(request):
             })
         if project_children:
             links.insert(1, {"label": "Project", "children": project_children})
-        if request.user.has_role(User.Role.EXAM_OFFICER, User.Role.HOD):
-            links.insert(1, {"label": "Exam Timetable", "url_name": "portal:exam-timetable"})
+        if request.user.has_role(User.Role.EXAM_OFFICER):
+            links.insert(1, {"label": "Examination", "children": [
+                {"label": "Create Exam Timetable", "url_name": "portal:exam-timetable-manage"},
+                {"label": "Exam Venue", "url_name": "portal:exam-venues"},
+            ]})
+        elif request.user.has_role(User.Role.HOD):
+            links.insert(1, {"label": "Examination", "children": [
+                {"label": "Exam Venue", "url_name": "portal:exam-venues"},
+            ]})
         if request.user.has_role(User.Role.EXAM_OFFICER):
             links.insert(-1, {
                 "label": "Exam Cards",

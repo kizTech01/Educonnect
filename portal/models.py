@@ -3611,8 +3611,17 @@ class ExaminationPeriod(TimeStampedModel):
         PUBLISHED = "published", "Published"
 
     academic_session = models.ForeignKey(AcademicSession, on_delete=models.PROTECT, related_name="examination_periods")
+    department = models.ForeignKey(
+        Department,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="examination_periods",
+        help_text="Department that owns this section. Null is retained for legacy institution-wide timetables.",
+    )
     timetable_upload = models.ForeignKey(ExaminationTimetableUpload, null=True, blank=True, on_delete=models.SET_NULL, related_name="periods")
     exam_date = models.DateField()
+    section_name = models.CharField(max_length=80, default="Section 1")
     starts_at = models.TimeField()
     ends_at = models.TimeField()
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
@@ -3621,15 +3630,23 @@ class ExaminationPeriod(TimeStampedModel):
     class Meta:
         ordering = ["exam_date", "starts_at", "pk"]
         constraints = [
-            models.UniqueConstraint(fields=["institution", "academic_session", "exam_date", "starts_at", "ends_at"], name="unique_exam_period_per_session"),
+            models.UniqueConstraint(
+                fields=["institution", "department", "academic_session", "exam_date", "starts_at", "ends_at"],
+                name="unique_exam_period_per_department_session",
+            ),
         ]
-        indexes = [models.Index(fields=["institution", "exam_date", "status"]) ]
+        indexes = [
+            models.Index(fields=["institution", "exam_date", "status"]),
+            models.Index(fields=["institution", "department", "exam_date"]),
+        ]
 
     def clean(self):
         if self.ends_at <= self.starts_at:
             raise ValidationError({"ends_at": "The examination end time must be later than its start time."})
         if self.academic_session_id and self.institution_id and self.academic_session.institution_id != self.institution_id:
             raise ValidationError({"academic_session": "The academic session must belong to this institution."})
+        if self.department_id and self.institution_id and self.department.institution_id != self.institution_id:
+            raise ValidationError({"department": "The department must belong to this institution."})
 
 
 class ScheduledExamination(TimeStampedModel):
@@ -3648,6 +3665,8 @@ class ScheduledExamination(TimeStampedModel):
     def clean(self):
         if self.period_id and self.course_id and self.period.institution_id != self.course.institution_id:
             raise ValidationError("A scheduled course and its period must belong to the same institution.")
+        if self.period_id and self.course_id and self.period.department_id and self.period.department_id != self.course.department_id:
+            raise ValidationError({"course": "The course must belong to the department that owns this examination section."})
 
     @property
     def title(self):
