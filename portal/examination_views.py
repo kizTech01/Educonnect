@@ -1802,7 +1802,7 @@ def verify_daily_exam_card(request, token):
     try:
         payload = signing.loads(token, salt=CARD_SIGNING_SALT)
         card = DailyExamCard.objects.select_related(
-            "student", "student__department__faculty", "student__programme", "academic_session",
+            "institution", "student", "student__department__faculty", "student__programme", "academic_session",
         ).get(
             pk=payload.get("card"),
             version=payload.get("version"),
@@ -1823,7 +1823,8 @@ def verify_daily_exam_card(request, token):
         session=card.academic_session,
         is_active=True,
         superseded_at__isnull=True,
-    ).select_related("course").order_by("course__code")
+        course_id__in=allocations.values_list("examination__course_id", flat=True),
+    ).select_related("course").distinct().order_by("course__code")
     if request.user.has_role(User.Role.HOD) and not request.user.has_role(User.Role.ADMIN, User.Role.EXAM_OFFICER):
         registered_courses = registered_courses.filter(course__department_id__in=staff_department_ids(request.user))
     return render(request, "portal/daily_exam_card_verification.html", dashboard_context(

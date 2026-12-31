@@ -5,9 +5,9 @@
 {% block dashboard_content %}
 <section class="panel-card">
     <div class="panel-head"><h2>Daily examination card verified</h2><span class="status-pill success">Valid</span></div>
-    <p>This card is current for {{ card.exam_date|date:"d F Y" }}.</p>
-    <div class="detail-grid"><p><strong>Student:</strong> {{ card.student.full_name }}</p><p><strong>Matric No.:</strong> {{ card.student.id_number|default:card.student.username }}</p><p><strong>Faculty:</strong> {{ card.student.department.faculty.name|default:"—" }}</p><p><strong>Department:</strong> {{ card.student.department.name|default:"—" }}</p><p><strong>Programme:</strong> {{ card.student.programme.name|default:"—" }}</p><p><strong>Level:</strong> {{ card.student.level|default:"—" }}</p><p><strong>Session:</strong> {{ card.academic_session.name }}</p><p><strong>Semester:</strong> {{ card.academic_session.get_semester_display }}</p></div>
-    <h3>Registered Courses</h3>
+    <p>This examination clearance card was issued by {{ card.institution.name }} and is current for {{ card.exam_date|date:"d F Y" }}.</p>
+    <div class="detail-grid"><p><strong>Student:</strong> {{ card.student.full_name }}</p><p><strong>Matric No.:</strong> {{ card.student.id_number|default:card.student.username }}</p><p><strong>Faculty:</strong> {{ card.student.department.faculty.name|default:"—" }}</p><p><strong>Department:</strong> {{ card.student.department.name|default:"—" }}</p><p><strong>Programme:</strong> {{ card.student.programme.name|default:"—" }}</p><p><strong>Level:</strong> {{ card.student.level|default:"—" }}</p><p><strong>Session:</strong> {{ card.academic_session.name }}</p><p><strong>Semester:</strong> {{ card.academic_session.get_semester_display }}</p><p><strong>Card status:</strong> Valid for examination clearance</p></div>
+    <h3>Registered Courses for This Exam Day</h3>
     <ul>{% for registration in registered_courses %}<li>{{ registration.course.code }} — {{ registration.course.title }}</li>{% empty %}<li>No registered courses recorded for this session.</li>{% endfor %}</ul>
     <h3>Examinations and Seats</h3>
     {% if allocations %}<div class="table-wrap"><table><thead><tr><th>Time</th><th>Course</th><th>Hall</th><th>Seat</th></tr></thead><tbody>

@@ -907,6 +907,11 @@ class ExaminationManagementTests(TestCase):
     def test_daily_exam_card_uses_shared_card_layout_and_qr_verification_is_staff_scoped(self):
         course = self.make_course()
         student = self.make_student("card-student", course, "STU-CARD")
+        other_course = self.make_course("CSC102", "Course Scheduled Another Day")
+        StudentCourseRegistration.objects.create(
+            institution=self.institution, student=student, course=other_course, session=self.session,
+            is_active=True,
+        )
         hall = self.make_hall()
         period = self.make_period()
         from .models import ScheduledExamination
@@ -916,6 +921,12 @@ class ExaminationManagementTests(TestCase):
         )
         generate_period_allocations(period, self.officer)
         publish_period_allocations(period, self.officer)
+        other_period = self.make_period(exam_date=period.exam_date + timedelta(days=1))
+        ScheduledExamination.objects.create(
+            institution=self.institution, period=other_period, course=other_course, venue_names=[hall.name],
+        )
+        generate_period_allocations(other_period, self.officer)
+        publish_period_allocations(other_period, self.officer)
         self.client.force_login(student)
         preview = self.client.get(reverse("portal:student-daily-exam-card", args=[period.exam_date.isoformat()]))
         self.assertEqual(preview.status_code, 200)
@@ -938,4 +949,13 @@ class ExaminationManagementTests(TestCase):
         self.assertEqual(verification.status_code, 200)
         self.assertContains(verification, "Daily examination card verified")
         self.assertContains(verification, "Registered Courses")
+        self.assertContains(verification, "Registered Courses for This Exam Day")
+        self.assertContains(verification, "Card status:")
+        self.assertContains(verification, "Faculty:")
+        self.assertContains(verification, "Department:")
+        self.assertContains(verification, "Programme:")
+        self.assertContains(verification, "Level:")
+        self.assertContains(verification, "Session:")
+        self.assertContains(verification, "Semester:")
         self.assertContains(verification, course.code)
+        self.assertNotContains(verification, other_course.code)
