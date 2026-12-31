@@ -310,7 +310,7 @@ def build_exam_card_pdf(
     courses_heading: str = "REGISTERED COURSES",
     examinations: list[dict[str, str]] | None = None,
 ) -> bytes:
-    student_rows = [(label, value) for label, value in fields if label not in {"Department", "Clearance"}][:6] or [("Details", "")]
+    student_rows = [(label, value) for label, value in fields if label not in {"Department", "Clearance"}][:7] or [("Details", "")]
     page_width = 595 if a4 else CARD_WIDTH
     examinations = [item for item in (examinations or []) if isinstance(item, dict)]
     course_entries = [course.strip() for course in (registered_courses or []) if course and course.strip()]
@@ -577,6 +577,183 @@ def build_exam_card_pdf(
         ).format(size=len(objects) + 1, startxref=xref_offset).encode("ascii")
     )
 
+    pdf.extend(xref)
+    return b"".join(pdf)
+
+
+def build_exam_timetable_pdf(
+    *,
+    institution_name: str,
+    department_name: str,
+    session_name: str,
+    semester_name: str,
+    rows: list[dict],
+    school_logo_bytes: bytes | None = None,
+) -> bytes:
+    """Render an institution-branded, grid-based examination timetable."""
+    page_width = 595
+    page_height = 842
+    left = 28
+    table_width = page_width - (left * 2)
+    day_column_width = 96
+    navy = _rgb(0.08, 0.16, 0.34)
+    light_blue = _rgb(0.92, 0.94, 0.97)
+    grid = _rgb(0.57, 0.64, 0.74)
+    body = _rgb(0.14, 0.15, 0.17)
+    grouped_rows = rows or []
+    time_slots = sorted({slot for row in grouped_rows for slot in row.get("slots", {})})
+    if not time_slots:
+        time_slots = [(None, None)]
+    slot_groups = [time_slots[index:index + 3] for index in range(0, len(time_slots), 3)]
+    if not slot_groups:
+        slot_groups = [[(None, None)]]
+
+    expanded_rows: list[dict] = []
+    for row in grouped_rows:
+        largest_cell = max((len(examinations) for examinations in row.get("slots", {}).values()), default=0)
+        continuation_count = max(1, ceil(largest_cell / 8))
+        for continuation_index in range(continuation_count):
+            start = continuation_index * 8
+            end = start + 8
+            expanded_rows.append({
+                "date": row["date"],
+                "continued": continuation_index > 0,
+                "slots": {
+                    slot: row.get("slots", {}).get(slot, [])[start:end]
+                    for slot in time_slots
+                },
+            })
+
+    pages: list[tuple[list[dict], list[tuple]]] = []
+    table_top = 638
+    available_height = 470
+    for slots in slot_groups:
+        page_rows: list[dict] = []
+        used_height = 0
+        for row in expanded_rows:
+            max_entries = max((len(row.get("slots", {}).get(slot, [])) for slot in slots), default=0)
+            row_height = max(68, 50 * max_entries + 10)
+            if page_rows and used_height + row_height > available_height:
+                pages.append((page_rows, slots))
+                page_rows = []
+                used_height = 0
+            page_rows.append({**row, "_height": min(row_height, available_height)})
+            used_height += min(row_height, available_height)
+        if page_rows or not grouped_rows:
+            pages.append((page_rows, slots))
+
+    logo = _load_logo(school_logo_bytes)
+    objects: list[bytes] = [b"<< /Type /Catalog /Pages 2 0 R >>", b"", b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>"]
+    logo_object_id = None
+    if logo:
+        logo_width, logo_height, logo_bytes, logo_filter = logo
+        logo_object_id = len(objects) + 1
+        objects.append(_build_image_object(logo_bytes, logo_width, logo_height, logo_filter))
+
+    page_object_ids: list[int] = []
+    for page_number, (page_rows, slots) in enumerate(pages, start=1):
+        commands: list[str] = ["q"]
+        if logo:
+            logo_width, logo_height, _, _ = logo
+            render_width = 42
+            render_height = min(42, render_width * logo_height / logo_width)
+            render_width = render_height * logo_width / logo_height
+            commands.extend(["q", f"{render_width:.2f} 0 0 {render_height:.2f} {(page_width - render_width) / 2:.2f} 777 cm", "/TimetableLogo Do", "Q"])
+        else:
+            initials = "".join(word[0] for word in institution_name.split()[:3]).upper() or "EC"
+            commands.extend(_rect_commands(page_width / 2 - 19, 782, 38, 28, fill=navy))
+            commands.extend(_centered_text(page_width / 2, 791, initials, font="F2", size=11, color=_rgb(1, 1, 1), bold=True))
+        title = f"{semester_name} Examination Timetable" if semester_name else "Examination Timetable"
+        commands.extend(_centered_text(page_width / 2, 751, institution_name, font="F2", size=_fit_font_size(institution_name, table_width - 20, 19, bold=True), color=navy, bold=True))
+        commands.extend(_centered_text(page_width / 2, 724, title, font="F2", size=13, color=body, bold=True))
+        department_line = department_name or "All Departments"
+        detail_line = f"{department_line} · All Levels · {session_name} Session"
+        commands.extend(_centered_text(page_width / 2, 702, detail_line, font="F1", size=_fit_font_size(detail_line, table_width - 24, 9.8), color=body))
+        if len(slot_groups) > 1:
+            commands.extend(_centered_text(page_width / 2, 684, f"Time slots {slot_groups.index(slots) + 1} of {len(slot_groups)}", font="F1", size=8, color=body))
+
+        slot_column_width = (table_width - day_column_width) / len(slots)
+        header_y = table_top - 36
+        commands.extend(_rect_commands(left, header_y, day_column_width, 36, fill=navy, stroke=grid, line_width=0.75))
+        commands.extend(_centered_text(left + day_column_width / 2, header_y + 14, "Day / Date", font="F2", size=9.5, color=_rgb(1, 1, 1), bold=True))
+        for index, slot in enumerate(slots):
+            x = left + day_column_width + (index * slot_column_width)
+            commands.extend(_rect_commands(x, header_y, slot_column_width, 36, fill=navy, stroke=grid, line_width=0.75))
+            if slot[0] is None:
+                label = "Examinations"
+            else:
+                start = slot[0].strftime("%I:%M %p").lstrip("0")
+                end = slot[1].strftime("%I:%M %p").lstrip("0")
+                label = f"{start} – {end}"
+            commands.extend(_centered_text(x + slot_column_width / 2, header_y + 14, label, font="F2", size=_fit_font_size(label, slot_column_width - 8, 9.3, bold=True), color=_rgb(1, 1, 1), bold=True))
+
+        current_y = header_y
+        if not page_rows:
+            empty_height = 60
+            commands.extend(_rect_commands(left, current_y - empty_height, table_width, empty_height, fill=_rgb(1, 1, 1), stroke=grid, line_width=0.75))
+            commands.extend(_centered_text(page_width / 2, current_y - 34, "No examination courses have been scheduled for this session.", font="F1", size=9.5, color=body))
+            current_y -= empty_height
+        for row in page_rows:
+            row_height = row["_height"]
+            row_bottom = current_y - row_height
+            exam_date = row["date"]
+            commands.extend(_rect_commands(left, row_bottom, day_column_width, row_height, fill=light_blue, stroke=grid, line_width=0.75))
+            date_label = exam_date.strftime("%d %b %Y")
+            day_label = exam_date.strftime("%A") + (" (continued)" if row.get("continued") else "")
+            commands.extend(_centered_text(left + day_column_width / 2, row_bottom + (row_height / 2) + 4, day_label, font="F2", size=_fit_font_size(day_label, day_column_width - 8, 9.6, bold=True), color=body, bold=True))
+            commands.extend(_centered_text(left + day_column_width / 2, row_bottom + (row_height / 2) - 11, date_label, font="F1", size=8.5, color=body))
+            for index, slot in enumerate(slots):
+                x = left + day_column_width + (index * slot_column_width)
+                commands.extend(_rect_commands(x, row_bottom, slot_column_width, row_height, fill=_rgb(1, 1, 1), stroke=grid, line_width=0.75))
+                examinations = row.get("slots", {}).get(slot, [])
+                top = current_y - 11
+                content_width = slot_column_width - 12
+                for examination in examinations:
+                    code = str(examination.get("code", ""))
+                    title_lines = _wrap_pdf_text(str(examination.get("title", "")), content_width, 7.3, max_lines=2)
+                    halls = str(examination.get("halls", "")) or "Hall to be confirmed"
+                    hall_lines = _wrap_pdf_text(halls, content_width, 6.6, max_lines=2)
+                    commands.extend(_centered_text(x + slot_column_width / 2, top, code, font="F2", size=_fit_font_size(code, content_width, 10.2, bold=True), color=navy, bold=True))
+                    text_y = top - 12
+                    for title_line in title_lines:
+                        commands.extend(_centered_text(x + slot_column_width / 2, text_y, title_line, font="F1", size=7.3, color=body))
+                        text_y -= 9
+                    for hall_line in hall_lines:
+                        commands.extend(_centered_text(x + slot_column_width / 2, text_y, hall_line, font="F1", size=6.6, color=_rgb(0.35, 0.36, 0.39)))
+                        text_y -= 8
+                    top = text_y - 5
+        commands.extend(_text_lines(left, 54, "Be seated 30 minutes before each paper. Bring your student ID card and exam clearance.", font="F1", size=8.2, color=body))
+        commands.extend(_line_commands(left, 35, left + 90, 35, stroke=body, line_width=0.65))
+        commands.extend(_text_lines(left, 23, "Exam Officer", font="F1", size=8, color=body))
+        commands.extend(_line_commands(page_width - left - 90, 35, page_width - left, 35, stroke=body, line_width=0.65))
+        commands.extend(_text_lines(page_width - left - 72, 23, "Head of Department", font="F1", size=8, color=body))
+        if len(pages) > 1:
+            commands.extend(_centered_text(page_width / 2, 23, f"Page {page_number} of {len(pages)}", font="F1", size=7.5, color=body))
+        commands.append("Q")
+        content = "\n".join(commands).encode("latin-1", errors="replace")
+        content_object_id = len(objects) + 1
+        objects.append(b"<< /Length " + str(len(content)).encode("ascii") + b" >>\nstream\n" + content + b"\nendstream")
+        page_object_id = len(objects) + 1
+        page_object_ids.append(page_object_id)
+        image_resources = f"/XObject << /TimetableLogo {logo_object_id} 0 R >>" if logo_object_id else ""
+        objects.append((
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width} {page_height}] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> {image_resources} >> /Contents {content_object_id} 0 R >>"
+        ).encode("ascii"))
+    kids = " ".join(f"{page_id} 0 R" for page_id in page_object_ids)
+    objects[1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_object_ids)} >>".encode("ascii")
+    pdf = [b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n"]
+    offsets = [0]
+    current_offset = len(pdf[0])
+    for object_number, body in enumerate(objects, start=1):
+        object_bytes = f"{object_number} 0 obj\n".encode("ascii") + body + b"\nendobj\n"
+        offsets.append(current_offset)
+        pdf.append(object_bytes)
+        current_offset += len(object_bytes)
+    xref_offset = current_offset
+    xref = [f"xref\n0 {len(objects) + 1}\n".encode("ascii"), b"0000000000 65535 f \n"]
+    xref.extend(f"{offset:010d} 00000 n \n".encode("ascii") for offset in offsets[1:])
+    xref.append(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n".encode("ascii"))
     pdf.extend(xref)
     return b"".join(pdf)
 

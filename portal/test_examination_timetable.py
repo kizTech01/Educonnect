@@ -20,6 +20,9 @@ from .models import (
     ExaminationTimeRange,
     Faculty,
     Institution,
+    Programme,
+    Curriculum,
+    CurriculumCourse,
     ScheduledExamination,
     StudentCourseRegistration,
     StudentExamAllocation,
@@ -165,6 +168,59 @@ class ExaminationTimetableWorkflowTests(TestCase):
         self.assertEqual(self.post_section(course=next_day_course, hall=hall, name="Morning", date=next_day).status_code, 302)
         self.assertEqual(ExaminationPeriod.objects.filter(department=self.department, time_range__name="Morning").count(), 2)
 
+    def test_exam_officer_can_edit_and_delete_unused_time_ranges(self):
+        self.client.force_login(self.officer)
+        url = reverse("portal:exam-timetable-manage")
+        created = self.client.post(url, {
+            "action": "create-time-range", "name": "Morning", "starts_at": "09:00", "ends_at": "12:00",
+        })
+        self.assertEqual(created.status_code, 302)
+        time_range = ExaminationTimeRange.objects.get(department=self.department, name="Morning")
+
+        edited = self.client.post(url, {
+            "action": "save-time-range", "time_range_id": str(time_range.pk),
+            "name": "Early", "starts_at": "08:30", "ends_at": "11:30",
+        })
+
+        self.assertEqual(edited.status_code, 302)
+        time_range.refresh_from_db()
+        self.assertEqual(time_range.name, "Early")
+        self.assertEqual(time_range.starts_at, time(8, 30))
+        deleted = self.client.post(url, {"action": "delete-time-range", "time_range_id": str(time_range.pk)})
+        self.assertEqual(deleted.status_code, 302)
+        self.assertFalse(ExaminationTimeRange.objects.filter(pk=time_range.pk).exists())
+
+    def test_course_list_includes_shared_curriculum_courses_once_and_halls_without_layouts(self):
+        programme_one = Programme.objects.create(
+            institution=self.institution, department=self.department, name="Computer Science", code="BCSC",
+        )
+        programme_two = Programme.objects.create(
+            institution=self.institution, department=self.department, name="Cyber Security", code="BCYS",
+        )
+        course = Course.objects.create(
+            institution=self.institution, department=self.department, code="CSC201", title="Data Structures",
+            level="200", semester=Course.Semester.SECOND,
+        )
+        for version, programme in enumerate((programme_one, programme_two), start=1):
+            curriculum = Curriculum.objects.create(
+                institution=self.institution, department=self.department, programme=programme,
+                effective_session=self.session, version=version,
+            )
+            CurriculumCourse.objects.create(
+                institution=self.institution, curriculum=curriculum, course=course,
+                level="200", semester=Course.Semester.FIRST, credit_units=3,
+            )
+        hall = ExaminationHall.objects.create(institution=self.institution, name="No Layout Hall")
+        self.client.force_login(self.officer)
+
+        response = self.client.get(reverse("portal:exam-timetable-manage"), {"session": self.session.pk})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(sum(item["course"].pk == course.pk for item in response.context["courses"]), 1)
+        selected_hall = next(item for item in response.context["halls"] if item.pk == hall.pk)
+        self.assertEqual(selected_hall.active_capacity, 0)
+        self.assertContains(response, "no seat layout")
+
     def test_venue_menu_has_no_section_filter(self):
         self.client.force_login(self.officer)
         response = self.client.get(reverse("portal:exam-venues"), {"session": self.session.pk})
@@ -244,6 +300,56 @@ class ExaminationTimetableWorkflowTests(TestCase):
             action="departmental_timetable_section_removed",
             old_value__section_name="Section 1",
         ).exists())
+
+    def test_exam_officer_can_edit_and_delete_published_timetable_sections(self):
+        from .models import DailyExamCard
+
+        course = self.make_course("CSC101")
+        student = self.register(course, 1)[0]
+        hall = self.make_hall("Main Hall", 10)
+        self.post_section(course=course, hall=hall)
+        period = ExaminationPeriod.objects.get(department=self.department, exam_date=self.exam_date)
+        period.status = ExaminationPeriod.Status.APPROVED
+        period.save(update_fields=["status", "updated_at"])
+        generate_period_allocations(period, self.officer)
+        publish_period_allocations(period, self.officer)
+
+        self.client.force_login(student)
+        preview = self.client.get(reverse("portal:student-daily-exam-card", args=[self.exam_date.isoformat()]))
+        card = preview.context["card"]
+        self.client.force_login(self.officer)
+        edit_payload = {
+            "action": "save-section", "period_id": str(period.pk),
+            "session": str(self.session.pk), "exam_date": self.exam_date.isoformat(),
+            "time_range": str(period.time_range_id), "course_ids": [str(course.pk)],
+            f"halls_{course.pk}": [str(hall.pk)], "confirm_draft_reset": "yes",
+        }
+        edited = self.client.post(reverse("portal:exam-timetable-manage"), edit_payload)
+        self.assertEqual(edited.status_code, 302)
+        period.refresh_from_db()
+        card.refresh_from_db()
+        self.assertEqual(period.status, ExaminationPeriod.Status.DRAFT)
+        self.assertFalse(period.allocations.exists())
+        self.assertTrue(card.is_superseded)
+
+        period.status = ExaminationPeriod.Status.APPROVED
+        period.save(update_fields=["status", "updated_at"])
+        generate_period_allocations(period, self.officer)
+        publish_period_allocations(period, self.officer)
+        self.client.force_login(student)
+        replacement_preview = self.client.get(reverse("portal:student-daily-exam-card", args=[self.exam_date.isoformat()]))
+        replacement_card = replacement_preview.context["card"]
+        self.client.force_login(self.officer)
+        deleted = self.client.post(reverse("portal:exam-timetable-manage"), {
+            "action": "delete-section", "period_id": str(period.pk), "confirm_remove": "yes",
+        })
+
+        self.assertEqual(deleted.status_code, 302)
+        self.assertFalse(ExaminationPeriod.objects.filter(pk=period.pk).exists())
+        self.assertFalse(StudentExamAllocation.objects.filter(period_id=period.pk).exists())
+        replacement_card.refresh_from_db()
+        self.assertTrue(replacement_card.is_superseded)
+        self.assertTrue(ExamAllocationAudit.objects.filter(action="departmental_timetable_section_removed").exists())
 
     def test_edit_cleans_draft_allocations_and_allows_fresh_engine_generation(self):
         old_course = self.make_course("CSC101")
@@ -330,7 +436,7 @@ class ExaminationTimetableWorkflowTests(TestCase):
         self.assertTrue(StudentCourseRegistration.objects.filter(pk=registration_id).exists())
         self.assertContains(response, "unpublished draft seat allocation")
 
-    def test_edit_and_remove_reject_published_allocations(self):
+    def test_published_section_edit_requires_confirmation_and_rebuilds_draft(self):
         course = self.make_course("CSC101")
         replacement = self.make_course("CSC102")
         hall = self.make_hall("Main Hall", 10)
@@ -341,30 +447,28 @@ class ExaminationTimetableWorkflowTests(TestCase):
         from .examination_services import publish_period_allocations
         publish_period_allocations(period, self.officer)
 
-        edit_response = self.client.post(reverse("portal:exam-timetable-manage"), {
+        edit_payload = {
             "action": "save-section",
             "period_id": str(period.pk),
-            "confirm_draft_reset": "yes",
             "session": str(self.session.pk),
             "exam_date": self.exam_date.isoformat(),
             "time_range": str(period.time_range_id),
             "course_ids": [str(replacement.pk)],
             f"halls_{replacement.pk}": [str(hall.pk)],
-        })
+        }
+        edit_response = self.client.post(reverse("portal:exam-timetable-manage"), edit_payload)
         self.assertEqual(edit_response.status_code, 200)
-        self.assertContains(edit_response, "Published examination allocations cannot be removed through this operation.")
-        self.assertTrue(ScheduledExamination.objects.filter(period=period, course=course).exists())
-        self.assertFalse(ScheduledExamination.objects.filter(period=period, course=replacement).exists())
-
-        remove_response = self.client.post(reverse("portal:exam-timetable-manage"), {
-            "action": "delete-section",
-            "period_id": str(period.pk),
-            "confirm_remove": "yes",
-        })
-        self.assertEqual(remove_response.status_code, 200)
-        self.assertContains(remove_response, "Published examination allocations cannot be removed through this operation.")
-        self.assertTrue(ExaminationPeriod.objects.filter(pk=period.pk).exists())
+        self.assertContains(edit_response, "Editing this published section withdraws its current student seat arrangements.")
         self.assertTrue(StudentExamAllocation.objects.filter(pk=allocation.pk, is_published=True).exists())
+
+        edit_payload["confirm_draft_reset"] = "yes"
+        confirmed_edit = self.client.post(reverse("portal:exam-timetable-manage"), edit_payload)
+        self.assertEqual(confirmed_edit.status_code, 302)
+        period.refresh_from_db()
+        self.assertEqual(period.status, ExaminationPeriod.Status.DRAFT)
+        self.assertFalse(period.allocations.exists())
+        self.assertFalse(ScheduledExamination.objects.filter(period=period, course=course).exists())
+        self.assertTrue(ScheduledExamination.objects.filter(period=period, course=replacement).exists())
 
     def test_edit_rolls_back_draft_cleanup_when_section_save_fails(self):
         from unittest.mock import patch
@@ -863,7 +967,7 @@ class ExaminationTimetableWorkflowTests(TestCase):
         self.assertContains(response, "MTH101")
         self.assertNotContains(response, "ART101")
 
-    def test_downloaded_timetable_contains_session_section_time_and_course_code(self):
+    def test_downloaded_timetable_matches_departmental_grid_with_session_department_and_course(self):
         course = self.make_course("CSC101")
         hall = self.make_hall("Main Hall", 10)
         self.post_section(course=course, hall=hall)
@@ -876,8 +980,39 @@ class ExaminationTimetableWorkflowTests(TestCase):
         self.assertIn(b"%PDF-1.4", response.content)
         self.assertIn(b"2026/2027", response.content)
         self.assertIn(b"Computer Science", response.content)
-        self.assertIn(b"Section 1", response.content)
+        self.assertIn(b"First Semester Examination Timetable", response.content)
         self.assertIn(b"CSC101", response.content)
+        from io import BytesIO
+        from pypdf import PdfReader
+
+        page = PdfReader(BytesIO(response.content)).pages[0]
+        extracted_text = page.extract_text()
+        self.assertEqual(float(page.mediabox.width), 595)
+        self.assertEqual(float(page.mediabox.height), 842)
+        self.assertIn("Computer Science", extracted_text)
+        self.assertIn("CSC101", extracted_text)
+
+    def test_student_can_download_only_registered_published_courses_in_their_timetable(self):
+        own_course = self.make_course("CSC101")
+        other_course = self.make_course("CSC102")
+        own_student = self.register(own_course, 1)[0]
+        self.register(other_course, 1, prefix="other-csc")
+        hall = self.make_hall("Main Hall", 10)
+        self.post_section(course=own_course, hall=hall, name="Morning", starts="09:00", ends="12:00")
+        self.post_section(course=other_course, hall=hall, name="Afternoon", starts="13:00", ends="16:00")
+        for course in (own_course, other_course):
+            period = ExaminationPeriod.objects.get(department=self.department, examinations__course=course)
+            period.status = ExaminationPeriod.Status.APPROVED
+            period.save(update_fields=["status", "updated_at"])
+            generate_period_allocations(period, self.officer)
+            publish_period_allocations(period, self.officer)
+
+        self.client.force_login(own_student)
+        response = self.client.get(reverse("portal:exam-timetable-download"), {"session": self.session.pk})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"CSC101", response.content)
+        self.assertNotIn(b"CSC102", response.content)
 
     def test_publish_rolls_back_when_registered_candidates_exceed_physical_seats(self):
         course = self.make_course("CSC101")

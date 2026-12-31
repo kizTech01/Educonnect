@@ -1,20 +1,24 @@
 {% extends 'portal/dashboard_base.html' %}
 
-{% block title %}Examination Seat | EduConnect{% endblock %}
+{% block title %}Examination | EduConnect{% endblock %}
 
 {% block dashboard_content %}
 <section class="panel-card">
-    <div class="panel-head"><h2>EXAMINATION SEAT</h2></div>
-    <p class="muted-note">Only your own published examination arrangements are shown here. Your daily card contains every examination assigned to you on the selected date.</p>
-    {% if allocations %}<div class="table-wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Course</th><th>Venue</th><th>Group</th><th>Seat</th><th>Status</th><th>Daily card</th></tr></thead><tbody>
-        {% for allocation in allocations %}<tr>
-            <td>{{ allocation.period.exam_date|date:"D, d M Y" }}</td><td>{{ allocation.period.starts_at|time:"g:i A" }} – {{ allocation.period.ends_at|time:"g:i A" }}</td>
-            <td><strong>{{ allocation.examination.course.code }}</strong><br>{{ allocation.examination.title }}</td>
-            <td>{{ allocation.hall_assignment.hall.name }}</td><td>{{ allocation.hall_assignment.group.number }}</td>
-            <td>{% if allocation.seat %}<strong class="exam-seat-number">{{ allocation.assigned_seat_number }}</strong>{% else %}<strong>No physical seat allocation</strong>{% endif %}</td><td>Published</td>
-            <td><a class="ghost-btn small" href="{% url 'portal:student-daily-exam-card' allocation.period.exam_date|date:'Y-m-d' %}">View daily card</a></td>
-        </tr>{% endfor %}
-    </tbody></table></div>{% else %}<p class="muted-note">You do not have published examination seat allocations yet.</p>{% endif %}
+    <div class="panel-head"><div><h2>Examination</h2><p class="muted-note">Your published exam days and registered course timetable downloads.</p></div></div>
+    {% if timetable_downloads %}
+        <div class="timetable-downloads"><strong>Download your examination timetable</strong>{% for item in timetable_downloads %}<a class="ghost-btn small" href="{{ item.url }}">{{ item.session.name }} · {{ item.session.get_semester_display }}</a>{% endfor %}</div>
+    {% endif %}
+    <h3>Published exam days</h3>
+    {% if exam_days %}
+        <div class="exam-day-list">
+            {% for day in exam_days %}
+                <a class="exam-day-link" href="{% url 'portal:student-daily-exam-card' day.date|date:'Y-m-d' %}">
+                    <span><strong>{{ day.date|date:"l" }}</strong><br>{{ day.date|date:"d F Y" }}</span>
+                    <span class="muted-note">{{ day.allocations|length }} course{{ day.allocations|length|pluralize }} · View courses and download exam card</span>
+                </a>
+            {% endfor %}
+        </div>
+    {% else %}<p class="muted-note">You do not have published examination days yet.</p>{% endif %}
 </section>
-<style>.exam-seat-number{display:inline-block;padding:.35rem .6rem;border-radius:7px;background:#e8f4ec;color:#175632;font-size:1.1rem}</style>
+<style>.timetable-downloads{display:flex;align-items:center;flex-wrap:wrap;gap:.55rem;margin:.8rem 0 1.5rem}.exam-day-list{display:grid;gap:.65rem}.exam-day-link{display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:1rem;border:1px solid var(--border-color,#ddd);border-radius:10px;text-decoration:none;color:inherit}.exam-day-link:hover{border-color:var(--primary-color,#17603a);background:rgba(23,96,58,.04)}.exam-day-link>span:last-child{text-align:right}@media(max-width:640px){.exam-day-link{align-items:flex-start;flex-direction:column}.exam-day-link>span:last-child{text-align:left}}</style>
 {% endblock %}

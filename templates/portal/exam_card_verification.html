@@ -11,7 +11,9 @@
         <div class="detail-grid">
             <p><strong>Student:</strong> {{ student.full_name }}</p>
             <p><strong>Matric No.:</strong> {{ student.id_number|default:"Not supplied" }}</p>
+            <p><strong>Faculty:</strong> {{ student.department.faculty.name|default:"Not supplied" }}</p>
             <p><strong>Department:</strong> {{ payment.department.name }}</p>
+            <p><strong>Programme:</strong> {{ student.programme.name|default:"Not supplied" }}</p>
             <p><strong>Level:</strong> {{ student.level|default:"Not supplied" }}</p>
             <p><strong>Session:</strong> {{ payment.session.name }}</p>
             <p><strong>Semester:</strong> {{ payment.semester_label }}</p>

@@ -10,11 +10,12 @@ from django.contrib import messages
 from django.core import signing
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Prefetch, Q
+from django.db.models import Count, F, Prefetch, Q
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.text import slugify
 from django.views.decorators.http import require_http_methods
 
 from .examination_forms import (
@@ -32,6 +33,7 @@ from .examination_services import (
     eligible_exam_candidate_count,
     publish_period_allocations,
     save_hall_layout,
+    _notify_removed_allocation,
     validate_no_overlapping_candidate_exams,
 )
 from .models import (
@@ -43,8 +45,10 @@ from .models import (
     ExaminationPeriod,
     ExaminationSeatingRules,
     ExaminationTimeRange,
+    DailyExamCard,
     AcademicSession,
     Course,
+    CurriculumCourse,
     Department,
     Institution,
     RoleAssignment,
@@ -53,7 +57,7 @@ from .models import (
     StudentExamAllocation,
     User,
 )
-from .pdf import build_exam_card_pdf, build_pdf_document
+from .pdf import build_exam_card_pdf, build_exam_timetable_pdf, build_pdf_document
 from .views import dashboard_context, hod_department_for, role_required, staff_department_ids
 
 
@@ -297,10 +301,53 @@ def _active_exam_halls(institution_id):
             filter=Q(seats__is_active=True, seats__block__is_active=True),
             distinct=True,
         ),
-    ).filter(active_capacity__gt=0).order_by("name")
+    ).order_by("name")
+
+
+def _department_exam_courses(department, session):
+    """Return each shared catalogue course once when it belongs to this session.
+
+    New programme curricula carry their own level and semester metadata, while
+    older catalogues still store these values directly on Course. Include both
+    shapes so every programme course is schedulable without repeating shared
+    courses in the officer's list.
+    """
+    return Course.objects.filter(
+        institution_id=department.institution_id,
+        department=department,
+        is_available=True,
+    ).filter(
+        Q(academic_session=session, semester=session.semester)
+        | Q(
+            curriculum_entries__curriculum__department=department,
+            curriculum_entries__curriculum__effective_session=session,
+            curriculum_entries__semester=session.semester,
+        )
+        | Q(
+            curricula__department=department,
+            curricula__effective_session=session,
+            curricula__course_entries__semester=session.semester,
+        )
+        | Q(
+            programmes__department=department,
+            programmes__curricula__effective_session=session,
+            programmes__curricula__course_entries__semester=session.semester,
+        )
+        | Q(
+            programmes__department=department,
+            programmes__curricula__effective_session=session,
+            semester=session.semester,
+        )
+        | Q(
+            programmes__department=department,
+            semester=session.semester,
+            curriculum_entries__isnull=True,
+        )
+    ).select_related("department").distinct().order_by("code")
 
 
 def _exam_section_course_rows(courses, session, *, selected_ids=None, selected_halls=None):
+    courses = list(courses)
     selected_ids = {str(value) for value in (selected_ids or [])}
     selected_halls = selected_halls or {}
     counts = {
@@ -316,9 +363,19 @@ def _exam_section_course_rows(courses, session, *, selected_ids=None, selected_h
             student__is_active=True,
         ).values("course_id").annotate(candidate_count=Count("student_id", distinct=True))
     }
+    curriculum_levels = defaultdict(set)
+    for entry in CurriculumCourse.objects.filter(
+        course__in=courses,
+        curriculum__department_id=courses[0].department_id if courses else None,
+        curriculum__effective_session=session,
+        semester=session.semester,
+    ).values_list("course_id", "level") if courses else []:
+        curriculum_levels[entry[0]].add(entry[1])
     return [
         {
             "course": course,
+            "level_label": " / ".join(sorted(curriculum_levels[course.pk])) or course.level,
+            "semester_label": session.get_semester_display(),
             "candidate_count": counts.get(course.pk, 0),
             "selected": str(course.pk) in selected_ids,
             "selected_halls": {str(value) for value in selected_halls.get(str(course.pk), [])},
@@ -403,13 +460,89 @@ def _validate_section_halls_and_candidates(*, courses, session, exam_date, start
             )
 
 
+def _clear_section_allocations(period, *, institution_id, department_id, notify_students=False):
+    """Clear one department section's allocations before a confirmed revision."""
+    if period.institution_id != institution_id or period.department_id != department_id:
+        raise ValidationError("This examination section is outside your institution or department.")
+    if period.examinations.exclude(
+        institution_id=institution_id,
+        course__institution_id=institution_id,
+        course__department_id=department_id,
+    ).exists():
+        raise ValidationError("This section contains examination records outside your department or institution.")
+    if period.groups.exclude(institution_id=institution_id).exists():
+        raise ValidationError("This section contains examination groups outside your institution.")
+    linked_assignments = ExaminationHallAssignment.objects.filter(
+        Q(group__period_id=period.pk) | Q(examination__period_id=period.pk),
+    ).distinct()
+    if linked_assignments.exclude(
+        institution_id=institution_id,
+        group__institution_id=institution_id,
+        group__period_id=period.pk,
+        examination__institution_id=institution_id,
+        examination__period_id=period.pk,
+        examination__course__institution_id=institution_id,
+        examination__course__department_id=department_id,
+        hall__institution_id=institution_id,
+    ).exists():
+        raise ValidationError("This section contains hall assignments linked outside its department or institution.")
+    linked_allocations = StudentExamAllocation.objects.filter(
+        Q(period_id=period.pk) | Q(examination__period_id=period.pk)
+        | Q(hall_assignment__group__period_id=period.pk)
+        | Q(hall_assignment__examination__period_id=period.pk),
+    ).distinct()
+    if linked_allocations.exclude(
+        institution_id=institution_id,
+        period_id=period.pk,
+        examination__period_id=period.pk,
+        examination__institution_id=institution_id,
+        examination__course__department_id=department_id,
+        student__institution_id=institution_id,
+        hall_assignment__group__period_id=period.pk,
+        hall_assignment__examination_id=F("examination_id"),
+    ).exists():
+        raise ValidationError("This section contains allocations linked outside its department or institution.")
+    allocations = list(linked_allocations.select_related(
+        "student", "examination__course", "period", "hall_assignment__hall", "hall_assignment__group",
+    ))
+    if notify_students:
+        published_student_ids = {allocation.student_id for allocation in allocations if allocation.is_published}
+        if published_student_ids:
+            DailyExamCard.objects.filter(
+                institution_id=institution_id,
+                student_id__in=published_student_ids,
+                exam_date=period.exam_date,
+                is_superseded=False,
+            ).update(is_superseded=True)
+        for allocation in allocations:
+            if allocation.is_published:
+                transaction.on_commit(lambda item=allocation: _notify_removed_allocation(item))
+    allocation_count = len(allocations)
+    linked_allocations.delete()
+    period.groups.filter(institution_id=institution_id).delete()
+    return allocation_count
+
+
 @role_required(User.Role.EXAM_OFFICER)
 @require_http_methods(["GET", "POST"])
 def examination_timetable_manage(request):
     institution = request.user.institution
     department = _exam_officer_department(request.user)
     action = request.POST.get("action", "save-section") if request.method == "POST" else ""
-    creating_time_range = request.method == "POST" and action == "create-time-range"
+    editing_time_range_id = (
+        request.POST.get("time_range_id") if request.method == "POST"
+        else request.GET.get("edit_range")
+    )
+    editing_time_range = None
+    if editing_time_range_id:
+        editing_time_range = get_object_or_404(
+            ExaminationTimeRange.objects.filter(
+                institution_id=institution.pk,
+                department_id=department.pk,
+            ),
+            pk=editing_time_range_id,
+        )
+    managing_time_range = request.method == "POST" and action in {"create-time-range", "save-time-range"}
     periods_for_department = ExaminationPeriod.objects.filter(
         institution_id=institution.pk,
         department=department,
@@ -441,15 +574,20 @@ def examination_timetable_manage(request):
             "time_range": request.GET.get("time_range") or "",
         }
     form = ExaminationSectionForm(
-        request.POST if request.method == "POST" and not creating_time_range else None,
+        request.POST if request.method == "POST" and not managing_time_range else None,
         institution=institution,
         department=department,
         initial=initial,
     )
-    time_range_form = ExaminationTimeRangeForm(request.POST if creating_time_range else None)
+    time_range_form = ExaminationTimeRangeForm(
+        request.POST if managing_time_range else None,
+        instance=editing_time_range,
+    )
 
-    if request.method == "POST" and creating_time_range:
+    if request.method == "POST" and managing_time_range:
         try:
+            if action == "save-time-range" and not editing_time_range:
+                raise ValidationError("Choose a time range in your department to edit.")
             if not time_range_form.is_valid():
                 raise ValidationError(_form_errors(time_range_form))
             with transaction.atomic():
@@ -459,7 +597,67 @@ def examination_timetable_manage(request):
                 time_range.department = department
                 time_range.full_clean()
                 time_range.save()
-            messages.success(request, f"The {time_range.name} time range is ready to schedule.")
+                linked_periods = list(ExaminationPeriod.objects.select_for_update().filter(
+                    institution_id=institution.pk,
+                    department=department,
+                    time_range=time_range,
+                ).select_related("academic_session").prefetch_related("examinations__course", "examinations__hall_assignments__hall"))
+                for period in linked_periods:
+                    if period.status == ExaminationPeriod.Status.PUBLISHED or period.allocations.filter(is_published=True).exists():
+                        raise ValidationError(
+                            "This time range is used by a published timetable. Edit that section first so its published arrangements can be revised safely."
+                        )
+                    old_values = {
+                        "section_name": period.section_name,
+                        "starts_at": period.starts_at.strftime("%H:%M"),
+                        "ends_at": period.ends_at.strftime("%H:%M"),
+                    }
+                    overlapping = ExaminationPeriod.objects.filter(
+                        institution_id=institution.pk,
+                        exam_date=period.exam_date,
+                        starts_at__lt=time_range.ends_at,
+                        ends_at__gt=time_range.starts_at,
+                    ).exclude(pk=period.pk).select_related("department").prefetch_related("examinations__hall_assignments__hall")
+                    other_department_period = overlapping.filter(department=department).first()
+                    if other_department_period:
+                        raise ValidationError(
+                            f"Changing this time range would overlap {other_department_period.section_name} on {period.exam_date:%d %B %Y}."
+                        )
+                    section_halls = _period_hall_names(period)
+                    for other_period in overlapping:
+                        conflicts = section_halls & _period_hall_names(other_period)
+                        if conflicts:
+                            raise ValidationError(
+                                "Changing this time range would overlap an examination using "
+                                + ", ".join(sorted(conflicts))
+                                + "."
+                            )
+                    validate_no_overlapping_candidate_exams(
+                        institution_id=institution.pk,
+                        session=period.academic_session,
+                        exam_date=period.exam_date,
+                        starts_at=time_range.starts_at,
+                        ends_at=time_range.ends_at,
+                        courses=[exam.course for exam in period.examinations.all()],
+                        exclude_period_id=period.pk,
+                    )
+                    period.section_name = time_range.name
+                    period.starts_at = time_range.starts_at
+                    period.ends_at = time_range.ends_at
+                    period.save(update_fields=["section_name", "starts_at", "ends_at", "updated_at"])
+                    ExamAllocationAudit.objects.create(
+                        institution_id=institution.pk,
+                        period=period,
+                        actor=request.user,
+                        action="departmental_timetable_time_range_updated",
+                        old_value=old_values,
+                        new_value={
+                            "section_name": period.section_name,
+                            "starts_at": period.starts_at.strftime("%H:%M"),
+                            "ends_at": period.ends_at.strftime("%H:%M"),
+                        },
+                    )
+            messages.success(request, f"The {time_range.name} time range was {'updated' if editing_time_range else 'created'}.")
             return redirect("portal:exam-timetable-manage")
         except (ValidationError, IntegrityError) as exc:
             error_text = "; ".join(exc.messages) if isinstance(exc, ValidationError) else "A time range with these details already exists. Refresh and try again."
@@ -469,9 +667,35 @@ def examination_timetable_manage(request):
     elif request.method == "POST":
         discarded_allocation_count = 0
         try:
+            if action == "delete-time-range":
+                with transaction.atomic():
+                    Institution.objects.select_for_update().get(pk=institution.pk)
+                    time_range = get_object_or_404(
+                        ExaminationTimeRange.objects.select_for_update(),
+                        pk=request.POST.get("time_range_id"),
+                        institution_id=institution.pk,
+                        department=department,
+                    )
+                    if time_range.periods.exists():
+                        raise ValidationError(
+                            "This time range is used by one or more timetable sections. Remove or edit those sections before deleting the range."
+                        )
+                    old_value = {"id": time_range.pk, "name": time_range.name,
+                                 "starts_at": time_range.starts_at.strftime("%H:%M"),
+                                 "ends_at": time_range.ends_at.strftime("%H:%M")}
+                    time_range.delete()
+                    ExamAllocationAudit.objects.create(
+                        institution_id=institution.pk,
+                        actor=request.user,
+                        action="departmental_timetable_time_range_deleted",
+                        old_value=old_value,
+                    )
+                messages.success(request, "The unused time range was deleted.")
+                return redirect("portal:exam-timetable-manage")
+
             if action == "delete-section":
                 if request.POST.get("confirm_remove") != "yes":
-                    raise ValidationError("Confirm that you want to remove this draft section.")
+                    raise ValidationError("Confirm that you want to remove this examination section.")
                 with transaction.atomic():
                     Institution.objects.select_for_update().get(pk=institution.pk)
                     period = get_object_or_404(
@@ -482,11 +706,23 @@ def examination_timetable_manage(request):
                     )
                     period_session_id = period.academic_session_id
                     period_exam_date = period.exam_date.isoformat()
-                    discarded_allocation_count = discard_unpublished_section_allocations(
-                        period,
-                        institution_id=institution.pk,
-                        department_id=department.pk,
+                    had_published_allocations = (
+                        period.status == ExaminationPeriod.Status.PUBLISHED
+                        or period.allocations.filter(is_published=True).exists()
                     )
+                    if had_published_allocations:
+                        discarded_allocation_count = _clear_section_allocations(
+                            period,
+                            institution_id=institution.pk,
+                            department_id=department.pk,
+                            notify_students=True,
+                        )
+                    else:
+                        discarded_allocation_count = discard_unpublished_section_allocations(
+                            period,
+                            institution_id=institution.pk,
+                            department_id=department.pk,
+                        )
                     removed_courses = list(period.examinations.filter(
                         course__department=department,
                     ).values_list("course__code", flat=True))
@@ -505,7 +741,12 @@ def examination_timetable_manage(request):
                     remaining_courses = period.examinations.exists()
                     if not remaining_courses:
                         period.delete()
-                if discarded_allocation_count:
+                if discarded_allocation_count and had_published_allocations:
+                    messages.success(
+                        request,
+                        f"The examination section and its {discarded_allocation_count} published seat allocation(s) were removed. Affected students were notified.",
+                    )
+                elif discarded_allocation_count:
                     messages.success(
                         request,
                         f"The examination section was removed and {discarded_allocation_count} unpublished draft seat allocation(s) were deleted.",
@@ -558,14 +799,11 @@ def examination_timetable_manage(request):
             course_id_values = request.POST.getlist("course_ids")
             if not course_id_values:
                 raise ValidationError("Select at least one course for this section.")
-            courses = list(Course.objects.filter(
-                institution_id=institution.pk,
-                department=department,
-                academic_session=session,
-                semester=session.semester,
-                is_available=True,
-                pk__in=course_id_values,
-            ).select_related("department").order_by("code"))
+            courses = list(
+                _department_exam_courses(department, session)
+                .filter(pk__in=course_id_values)
+                .order_by("code")
+            )
             if len(courses) != len(set(course_id_values)):
                 raise ValidationError("One or more selected courses are not eligible for this session and department.")
 
@@ -596,6 +834,7 @@ def examination_timetable_manage(request):
                 starts_at = time_range.starts_at
                 ends_at = time_range.ends_at
                 target_period = None
+                revised_published_section = False
                 if edit_id:
                     target_period = get_object_or_404(
                         ExaminationPeriod.objects.select_for_update(),
@@ -603,18 +842,32 @@ def examination_timetable_manage(request):
                         institution_id=institution.pk,
                         department=department,
                     )
-                    if target_period.status == ExaminationPeriod.Status.PUBLISHED or target_period.allocations.filter(is_published=True).exists():
-                        raise ValidationError("Published examination allocations cannot be removed through this operation.")
+                    revised_published_section = (
+                        target_period.status == ExaminationPeriod.Status.PUBLISHED
+                        or target_period.allocations.filter(is_published=True).exists()
+                    )
+                    if revised_published_section and request.POST.get("confirm_draft_reset") != "yes":
+                        raise ValidationError(
+                            "Editing this published section withdraws its current student seat arrangements. Confirm to continue; fresh allocations must be generated and published afterward."
+                        )
                     has_draft_allocations = target_period.allocations.filter(is_published=False).exists()
-                    if has_draft_allocations and request.POST.get("confirm_draft_reset") != "yes":
+                    if has_draft_allocations and not revised_published_section and request.POST.get("confirm_draft_reset") != "yes":
                         raise ValidationError(
                             "Editing this section will remove its existing draft seat allocations. Confirm to continue; fresh allocations must be generated afterward."
                         )
-                    discarded_allocation_count = discard_unpublished_section_allocations(
-                        target_period,
-                        institution_id=institution.pk,
-                        department_id=department.pk,
-                    )
+                    if revised_published_section:
+                        discarded_allocation_count = _clear_section_allocations(
+                            target_period,
+                            institution_id=institution.pk,
+                            department_id=department.pk,
+                            notify_students=True,
+                        )
+                    else:
+                        discarded_allocation_count = discard_unpublished_section_allocations(
+                            target_period,
+                            institution_id=institution.pk,
+                            department_id=department.pk,
+                        )
 
                 scheduled_range = periods_for_department.select_for_update().filter(
                     exam_date=exam_date,
@@ -725,10 +978,16 @@ def examination_timetable_manage(request):
                     },
                 )
             if discarded_allocation_count:
-                messages.success(
-                    request,
-                    f"{section_name} was saved as a draft. Its {discarded_allocation_count} existing draft seat allocation(s) were removed; generate fresh allocations before publishing.",
-                )
+                if revised_published_section:
+                    messages.success(
+                        request,
+                        f"{section_name} was saved as a draft. Its {discarded_allocation_count} published seat allocation(s) were withdrawn and affected students were notified. Generate and publish fresh allocations.",
+                    )
+                else:
+                    messages.success(
+                        request,
+                        f"{section_name} was saved as a draft. Its {discarded_allocation_count} existing draft seat allocation(s) were removed; generate fresh allocations before publishing.",
+                    )
             else:
                 messages.success(request, f"{section_name} was saved as a draft. Review its course and hall assignments before publishing.")
             return redirect(reverse("portal:exam-timetable-manage") + "?" + urlencode({"session": session.pk, "date": exam_date.isoformat()}))
@@ -761,13 +1020,7 @@ def examination_timetable_manage(request):
     course_rows = []
     halls = list(_active_exam_halls(institution.pk))
     if selected_session:
-        courses = Course.objects.filter(
-            institution_id=institution.pk,
-            department=department,
-            academic_session=selected_session,
-            semester=selected_session.semester,
-            is_available=True,
-        ).select_related("department").order_by("code")
+        courses = _department_exam_courses(department, selected_session)
         selected_ids = request.POST.getlist("course_ids") if request.method == "POST" else []
         selected_halls = {}
         if request.method == "POST":
@@ -827,6 +1080,9 @@ def examination_timetable_manage(request):
         ).order_by("starts_at", "name"),
         editing_draft_allocation_count=(
             editing_period.allocations.filter(is_published=False).count() if editing_period else 0
+        ),
+        editing_published_allocation_count=(
+            editing_period.allocations.filter(is_published=True).count() if editing_period else 0
         ),
         courses=course_rows,
         halls=halls,
@@ -984,6 +1240,12 @@ def examination_venues(request):
             period.visible_examinations = section_courses
             venue_sections.append(period)
 
+    venue_days_by_date = {}
+    for period in venue_sections:
+        day = venue_days_by_date.setdefault(period.exam_date, {"date": period.exam_date, "periods": []})
+        day["periods"].append(period)
+    venue_days = [venue_days_by_date[key] for key in sorted(venue_days_by_date)]
+
     can_download = request.user.has_role(User.Role.EXAM_OFFICER)
     download_url = None
     if can_download and selected_session:
@@ -1002,6 +1264,7 @@ def examination_venues(request):
         hall_filter=hall_filter,
         search=search,
         venue_sections=venue_sections,
+        venue_days=venue_days,
         download_url=download_url,
     ))
 
@@ -1056,26 +1319,80 @@ def _timetable_pdf_lines(periods, department):
     return lines
 
 
-@role_required(User.Role.EXAM_OFFICER)
+@role_required(User.Role.EXAM_OFFICER, User.Role.STUDENT)
 @require_http_methods(["GET"])
 def download_department_exam_timetable(request):
-    department = _exam_officer_department(request.user)
-    session = get_object_or_404(
-        AcademicSession.objects.filter(institution_id=request.user.institution_id),
-        pk=request.GET.get("session"),
-    )
+    is_student = request.user.has_role(User.Role.STUDENT)
+    department = None if is_student else _exam_officer_department(request.user)
+    registered_course_ids = set()
+    if is_student:
+        registrations = StudentCourseRegistration.objects.filter(
+            institution_id=request.user.institution_id,
+            student=request.user,
+            is_active=True,
+            superseded_at__isnull=True,
+        )
+        session_ids = registrations.exclude(session_id__isnull=True).values_list("session_id", flat=True)
+        session = get_object_or_404(
+            AcademicSession.objects.filter(institution_id=request.user.institution_id, pk__in=session_ids),
+            pk=request.GET.get("session"),
+        )
+        registered_course_ids = set(registrations.filter(session=session).values_list("course_id", flat=True))
+    else:
+        session = get_object_or_404(
+            AcademicSession.objects.filter(institution_id=request.user.institution_id),
+            pk=request.GET.get("session"),
+        )
     periods = ExaminationPeriod.objects.filter(
         institution_id=request.user.institution_id,
-        department=department,
         academic_session=session,
-    ).order_by("exam_date", "starts_at")
-    pdf = build_pdf_document(
-        "Departmental Examination Timetable",
-        _timetable_pdf_lines(periods, department),
-        subtitle=f"Session: {session.name}    Department: {department.name}",
+        examinations__isnull=False,
+    )
+    if is_student:
+        periods = periods.filter(
+            status=ExaminationPeriod.Status.PUBLISHED,
+            examinations__course_id__in=registered_course_ids,
+        )
+    else:
+        periods = periods.filter(department=department)
+    examinations = ScheduledExamination.objects.filter(
+        institution_id=request.user.institution_id,
+        period__in=periods,
+    ).select_related("period", "course").prefetch_related("hall_assignments__hall").order_by(
+        "period__exam_date", "period__starts_at", "course__code",
+    )
+    if is_student:
+        examinations = examinations.filter(course_id__in=registered_course_ids)
+    else:
+        examinations = examinations.filter(course__department=department)
+    timetable_rows = {}
+    for examination in examinations:
+        period = examination.period
+        day_row = timetable_rows.setdefault(period.exam_date, {"date": period.exam_date, "slots": {}})
+        slot = (period.starts_at, period.ends_at)
+        hall_names = set(examination.venue_names or [])
+        hall_names.update(assignment.hall.name for assignment in examination.hall_assignments.all())
+        day_row["slots"].setdefault(slot, []).append({
+            "code": examination.course.code,
+            "title": examination.title,
+            "halls": ", ".join(sorted(hall_names)),
+        })
+    brand = request.user.institution
+    pdf = build_exam_timetable_pdf(
+        institution_name=brand.name,
+        department_name=(department.name if department else request.user.department.name if request.user.department_id else "Registered Courses"),
+        session_name=session.name,
+        semester_name=session.get_semester_display(),
+        rows=[timetable_rows[exam_date] for exam_date in sorted(timetable_rows)],
+        school_logo_bytes=bytes(brand.logo_data) if brand.logo_data else None,
     )
     response = HttpResponse(pdf, content_type="application/pdf")
-    response["Content-Disposition"] = f'attachment; filename="{department.code.lower()}-examination-timetable.pdf"'
+    filename_prefix = (
+        slugify(request.user.id_number or request.user.username) if is_student
+        else slugify(department.code) or str(department.pk)
+    )
+    session_slug = slugify(session.name) or str(session.pk)
+    response["Content-Disposition"] = f'attachment; filename="{filename_prefix}-{session_slug}-examination-timetable.pdf"'
     return response
 
 
@@ -1352,16 +1669,42 @@ def examination_period_detail(request, period_id):
 @role_required(User.Role.STUDENT)
 @require_http_methods(["GET"])
 def student_exam_seat_dashboard(request):
-    allocations = StudentExamAllocation.objects.filter(
+    allocations = list(StudentExamAllocation.objects.filter(
         institution_id=request.user.institution_id,
         student=request.user,
         is_published=True,
         period__status=ExaminationPeriod.Status.PUBLISHED,
     ).select_related(
         "period__academic_session", "examination__course", "hall_assignment__hall", "hall_assignment__group", "seat",
-    ).order_by("period__exam_date", "period__starts_at", "examination__course__code")
+    ).order_by("period__exam_date", "period__starts_at", "examination__course__code"))
+    days_by_date = {}
+    for allocation in allocations:
+        day = days_by_date.setdefault(allocation.period.exam_date, {
+            "date": allocation.period.exam_date,
+            "allocations": [],
+        })
+        day["allocations"].append(allocation)
+    registrations = StudentCourseRegistration.objects.filter(
+        institution_id=request.user.institution_id,
+        student=request.user,
+        is_active=True,
+        superseded_at__isnull=True,
+        session__isnull=False,
+    )
+    timetable_downloads = [
+        {
+            "session": session,
+            "url": reverse("portal:exam-timetable-download") + "?" + urlencode({"session": session.pk}),
+        }
+        for session in AcademicSession.objects.filter(
+            institution_id=request.user.institution_id,
+            pk__in=registrations.values_list("session_id", flat=True),
+        ).order_by("-is_current", "-name")
+    ]
     return render(request, "portal/student_exam_seats.html", dashboard_context(
-        request, "EXAMINATION SEAT", allocations=allocations,
+        request, "Examination", allocations=allocations,
+        exam_days=[days_by_date[key] for key in sorted(days_by_date)],
+        timetable_downloads=timetable_downloads,
     ))
 
 
@@ -1424,24 +1767,27 @@ def download_daily_exam_card(request, card_id):
     faculty = user.department.faculty.name if user.department_id and user.department.faculty_id else "-"
     programme = user.programme.name if user.programme_id else "-"
     fields = [
-        ("Student", user.full_name),
-        ("Matriculation Number", user.id_number or user.username),
+        ("Student Name", user.full_name),
+        ("Matric No.", user.id_number or user.username),
+        ("Level", user.level or "N/A"),
+        ("Examination Date", card.exam_date.strftime("%d %B %Y")),
         ("Faculty", faculty),
-        ("Department", department),
         ("Programme", programme),
+        ("Department", department),
+        ("Semester", allocations[0].period.academic_session.get_semester_display()),
         ("Examination Date", card.exam_date.strftime("%d %B %Y")),
     ]
     logo_bytes = bytes(user.institution.logo_data) if user.institution.logo_data else None
     pdf_bytes = build_exam_card_pdf(
         school_name=user.institution.name,
-        card_title="EduConnect Daily Examination Card",
+        card_title="Examination Clearance Card",
         session_label=", ".join(sorted({allocation.period.academic_session.name for allocation in allocations})),
         fields=fields,
         registered_courses=None,
         portrait_text=user.full_name,
         school_logo_bytes=logo_bytes,
         verification_url=verify_url,
-        a4=True,
+        a4=False,
         courses_heading="DAILY EXAMINATIONS",
         examinations=daily_examinations,
     )
@@ -1455,7 +1801,9 @@ def download_daily_exam_card(request, card_id):
 def verify_daily_exam_card(request, token):
     try:
         payload = signing.loads(token, salt=CARD_SIGNING_SALT)
-        card = DailyExamCard.objects.select_related("student", "academic_session").get(
+        card = DailyExamCard.objects.select_related(
+            "student", "student__department__faculty", "student__programme", "academic_session",
+        ).get(
             pk=payload.get("card"),
             version=payload.get("version"),
             institution_id=request.user.institution_id,
@@ -1469,6 +1817,16 @@ def verify_daily_exam_card(request, token):
         allocations = allocations.filter(examination__course__department_id__in=department_ids)
         if not allocations.exists():
             raise PermissionDenied
+    registered_courses = StudentCourseRegistration.objects.filter(
+        institution_id=card.institution_id,
+        student=card.student,
+        session=card.academic_session,
+        is_active=True,
+        superseded_at__isnull=True,
+    ).select_related("course").order_by("course__code")
+    if request.user.has_role(User.Role.HOD) and not request.user.has_role(User.Role.ADMIN, User.Role.EXAM_OFFICER):
+        registered_courses = registered_courses.filter(course__department_id__in=staff_department_ids(request.user))
     return render(request, "portal/daily_exam_card_verification.html", dashboard_context(
         request, "Verify Examination Card", card=card, allocations=allocations,
+        registered_courses=registered_courses,
     ))

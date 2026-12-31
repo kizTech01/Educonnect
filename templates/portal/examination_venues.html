@@ -16,27 +16,34 @@
     </form>
 </section>
 
-{% for period in venue_sections %}
-    <section class="panel-card venue-period">
-        <div class="panel-head"><div><h2>{{ period.exam_date|date:"l, d F Y" }}</h2><p>{{ period.starts_at|time:"g:i A" }} – {{ period.ends_at|time:"g:i A" }} · {{ period.academic_session.name }} · {{ period.get_status_display }}</p></div></div>
-        {% for examination in period.visible_examinations %}
-            <article class="venue-course">
-                <div class="venue-course-heading"><div><h3>{{ examination.course.code }} — {{ examination.title }}</h3><p class="muted-note">{{ examination.course.department.name }}{% if examination.course.level %} · Level {{ examination.course.level }}{% endif %}</p></div>
-                    {% if examination.has_candidate_allocations %}<strong class="venue-total">Course total: {{ examination.allocated_candidate_total }}</strong>{% else %}<strong class="venue-total">Registered: {{ examination.registered_candidate_count }}</strong>{% endif %}
+{% for day in venue_days %}
+    <section class="panel-card venue-day-card">
+        <details class="venue-day" {% if selected_date == day.date|date:'Y-m-d' %}open{% endif %}>
+            <summary><span>{{ day.date|date:"l, d F Y" }}</span><span class="muted-note">{{ day.periods|length }} examination time range{{ day.periods|length|pluralize }}</span></summary>
+            {% for period in day.periods %}
+                <div class="venue-period">
+                    <div class="venue-period-heading"><h3>{{ period.starts_at|time:"g:i A" }} – {{ period.ends_at|time:"g:i A" }}</h3><span class="muted-note">{{ period.academic_session.name }} · {{ period.get_status_display }}</span></div>
+                    {% for examination in period.visible_examinations %}
+                        <article class="venue-course">
+                            <div class="venue-course-heading"><div><h3>{{ examination.course.code }} — {{ examination.title }}</h3><p class="muted-note">{{ examination.course.department.name }}{% if examination.course.level %} · Level {{ examination.course.level }}{% endif %}</p></div>
+                                {% if examination.has_candidate_allocations %}<strong class="venue-total">Course total: {{ examination.allocated_candidate_total }}</strong>{% else %}<strong class="venue-total">Registered: {{ examination.registered_candidate_count }}</strong>{% endif %}
+                            </div>
+                            <div class="table-wrap"><table><thead><tr><th>Examination hall</th><th>Candidates allocated</th></tr></thead><tbody>
+                                {% for row in examination.venue_rows %}<tr><td>{{ row.hall.name }}</td><td>{% if row.candidate_count != None %}{{ row.candidate_count }}{% else %}<span class="table-cell-muted">Seat allocation pending</span>{% endif %}</td></tr>{% empty %}<tr><td colspan="2">No examination hall has been assigned to this course.</td></tr>{% endfor %}
+                                {% if examination.has_candidate_allocations %}<tr class="venue-total-row"><th>Course total across assigned halls</th><th>{{ examination.allocated_candidate_total }}</th></tr>{% endif %}
+                            </tbody></table></div>
+                            {% if not examination.has_candidate_allocations %}<p class="muted-note">{{ examination.registered_candidate_count }} eligible candidates are registered. Per-hall candidate counts appear after seat allocation is generated.</p>{% endif %}
+                        </article>
+                    {% endfor %}
                 </div>
-                <div class="table-wrap"><table><thead><tr><th>Examination hall</th><th>Candidates allocated</th></tr></thead><tbody>
-                    {% for row in examination.venue_rows %}<tr><td>{{ row.hall.name }}</td><td>{% if row.candidate_count != None %}{{ row.candidate_count }}{% else %}<span class="table-cell-muted">Seat allocation pending</span>{% endif %}</td></tr>{% empty %}<tr><td colspan="2">No examination hall has been assigned to this course.</td></tr>{% endfor %}
-                    {% if examination.has_candidate_allocations %}<tr class="venue-total-row"><th>Course total across assigned halls</th><th>{{ examination.allocated_candidate_total }}</th></tr>{% endif %}
-                </tbody></table></div>
-                {% if not examination.has_candidate_allocations %}<p class="muted-note">{{ examination.registered_candidate_count }} eligible candidates are registered. Per-hall candidate counts appear after seat allocation is generated.</p>{% endif %}
-            </article>
-        {% endfor %}
+            {% endfor %}
+        </details>
     </section>
 {% empty %}
     <section class="panel-card"><div class="empty-state"><h2>No examination venues found</h2><p class="muted-note">Choose a session or adjust the date, department, course, and hall filters. No timetable or hall allocations may exist for the selected criteria yet.</p></div></section>
 {% endfor %}
 
 <style>
-.venue-filter-grid{grid-template-columns:repeat(auto-fit,minmax(175px,1fr));align-items:end}.venue-filter-grid label{display:flex;flex-direction:column;gap:.3rem}.venue-period .panel-head{margin-bottom:.4rem}.venue-course{padding:1rem 0;border-top:1px solid var(--border-color,#ddd)}.venue-course-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem}.venue-course-heading h3,.venue-course-heading p{margin:.2rem 0}.venue-total{white-space:nowrap;color:var(--primary-color,#17603a)}.venue-total-row{background:rgba(23,96,58,.07)}.empty-state{padding:1.5rem 0}@media(max-width:640px){.venue-course-heading{display:block}.venue-total{display:inline-block;margin-top:.35rem}}@media print{.dashboard-sidebar,.dashboard-topbar,.no-print,.venue-filter-grid{display:none!important}.dashboard-layout{display:block}.dashboard-main{width:100%;padding:0}.panel-card{box-shadow:none;border:0;break-inside:avoid}.venue-period{break-before:page}.venue-course{break-inside:avoid}body{background:#fff}}
+.venue-filter-grid{grid-template-columns:repeat(auto-fit,minmax(175px,1fr));align-items:end}.venue-filter-grid label{display:flex;flex-direction:column;gap:.3rem}.venue-day>summary{display:flex;align-items:center;justify-content:space-between;gap:1rem;cursor:pointer;font-size:1.12rem;font-weight:700}.venue-period{padding-top:1rem}.venue-period-heading{display:flex;align-items:center;justify-content:space-between;gap:1rem}.venue-period-heading h3{margin:.2rem 0}.venue-course{padding:1rem 0;border-top:1px solid var(--border-color,#ddd)}.venue-course-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem}.venue-course-heading h3,.venue-course-heading p{margin:.2rem 0}.venue-total{white-space:nowrap;color:var(--primary-color,#17603a)}.venue-total-row{background:rgba(23,96,58,.07)}.empty-state{padding:1.5rem 0}@media(max-width:640px){.venue-course-heading,.venue-period-heading{display:block}.venue-total{display:inline-block;margin-top:.35rem}}@media print{.dashboard-sidebar,.dashboard-topbar,.no-print,.venue-filter-grid{display:none!important}.dashboard-layout{display:block}.dashboard-main{width:100%;padding:0}.panel-card{box-shadow:none;border:0;break-inside:avoid}.venue-day:not([open]){display:none}.venue-course{break-inside:avoid}body{background:#fff}}
 </style>
 {% endblock %}

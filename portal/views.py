@@ -1275,7 +1275,7 @@ def sidebar_links(request):
                 "label": "Project",
                 "url_name": "portal:student-project-home",
             })
-        links.insert(1, {"label": "EXAMINATION SEAT", "url_name": "portal:exam-seat-dashboard"})
+        links.insert(1, {"label": "Examination", "url_name": "portal:exam-seat-dashboard"})
         links.insert(-1, {"label": "EduConnect AI", "url_name": "portal:ai-assistant"})
     if selected_role in {User.Role.HOD, User.Role.EXAM_OFFICER}:
         links.append({"label": "Profile", "url_name": "portal:profile"})
@@ -7608,11 +7608,13 @@ def download_exam_card(request, payment_id):
     passport_photo_bytes = _read_stored_file(payment.student.passport_photo)
     pdf_bytes = build_exam_card_pdf(
         school_name=card_brand.name if card_brand else "Educonnect",
-        card_title="Departmental Examination Clearance Card",
+        card_title="Examination Clearance Card",
         session_label=payment.session.name,
         fields=[
             ("Student Name", payment.student.full_name),
             ("Matric No.", payment.student.id_number or "N/A"),
+            ("Faculty", payment.student.department.faculty.name if payment.student.department_id and payment.student.department.faculty_id else "-"),
+            ("Programme", payment.student.programme.name if payment.student.programme_id else "-"),
             ("Department", payment.department.name),
             ("Level", payment.student.level or "N/A"),
             ("Semester", payment.semester_label),

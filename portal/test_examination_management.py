@@ -839,7 +839,8 @@ class ExaminationManagementTests(TestCase):
         self.client.force_login(own_student)
         response = self.client.get(reverse("portal:exam-seat-dashboard"))
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, own_student.id_number)
+        self.assertContains(response, "Published exam days")
+        self.assertContains(response, period.exam_date.strftime("%Y-%m-%d"))
         self.assertNotContains(response, other_student.id_number)
 
     @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
@@ -903,7 +904,7 @@ class ExaminationManagementTests(TestCase):
         self.assertIsNone(reminder.claimed_at)
         self.assertLessEqual(reminder.scheduled_for, timezone.now())
 
-    def test_daily_exam_card_pdf_is_a4_and_qr_verification_is_staff_scoped(self):
+    def test_daily_exam_card_uses_shared_card_layout_and_qr_verification_is_staff_scoped(self):
         course = self.make_course()
         student = self.make_student("card-student", course, "STU-CARD")
         hall = self.make_hall()
@@ -926,11 +927,15 @@ class ExaminationManagementTests(TestCase):
         from pypdf import PdfReader
 
         page = PdfReader(BytesIO(response.content)).pages[0]
-        self.assertEqual(float(page.mediabox.width), 595)
-        self.assertEqual(float(page.mediabox.height), 842)
+        self.assertEqual(float(page.mediabox.width), 760)
+        self.assertGreater(float(page.mediabox.height), 400)
+        self.assertIn(course.code, page.extract_text())
+        self.assertIn(student.exam_allocations.get(period=period).assigned_seat_number, page.extract_text())
         self.assertIn(b"/Im3", response.content)
         token = signing.dumps({"card": card.pk, "version": card.version}, salt="portal.daily-examination-card", compress=True)
         self.client.force_login(self.officer)
         verification = self.client.get(reverse("portal:verify-daily-exam-card", args=[token]))
         self.assertEqual(verification.status_code, 200)
         self.assertContains(verification, "Daily examination card verified")
+        self.assertContains(verification, "Registered Courses")
+        self.assertContains(verification, course.code)

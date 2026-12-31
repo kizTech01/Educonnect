@@ -5,7 +5,7 @@
 {% block dashboard_content %}
 <section class="panel-card daily-exam-card-preview">
     <div class="panel-head"><h2>{{ institution.name }}</h2><span class="status-pill success">Official daily examination card</span></div>
-    <h3>EDUCONNECT DAILY EXAMINATION CARD</h3>
+    <h3>EXAMINATION CLEARANCE CARD</h3>
     <p><strong>Examination date:</strong> {{ exam_date|date:"l, d F Y" }}</p>
     <div class="detail-grid">
         <p><strong>Student:</strong> {{ request.user.full_name }}</p>

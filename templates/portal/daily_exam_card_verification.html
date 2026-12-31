@@ -6,7 +6,10 @@
 <section class="panel-card">
     <div class="panel-head"><h2>Daily examination card verified</h2><span class="status-pill success">Valid</span></div>
     <p>This card is current for {{ card.exam_date|date:"d F Y" }}.</p>
-    <div class="detail-grid"><p><strong>Student:</strong> {{ card.student.full_name }}</p><p><strong>Matriculation:</strong> {{ card.student.id_number|default:card.student.username }}</p><p><strong>Department:</strong> {{ card.student.department.name|default:"—" }}</p><p><strong>Session:</strong> {{ card.academic_session.name }}</p></div>
+    <div class="detail-grid"><p><strong>Student:</strong> {{ card.student.full_name }}</p><p><strong>Matric No.:</strong> {{ card.student.id_number|default:card.student.username }}</p><p><strong>Faculty:</strong> {{ card.student.department.faculty.name|default:"—" }}</p><p><strong>Department:</strong> {{ card.student.department.name|default:"—" }}</p><p><strong>Programme:</strong> {{ card.student.programme.name|default:"—" }}</p><p><strong>Level:</strong> {{ card.student.level|default:"—" }}</p><p><strong>Session:</strong> {{ card.academic_session.name }}</p><p><strong>Semester:</strong> {{ card.academic_session.get_semester_display }}</p></div>
+    <h3>Registered Courses</h3>
+    <ul>{% for registration in registered_courses %}<li>{{ registration.course.code }} — {{ registration.course.title }}</li>{% empty %}<li>No registered courses recorded for this session.</li>{% endfor %}</ul>
+    <h3>Examinations and Seats</h3>
     {% if allocations %}<div class="table-wrap"><table><thead><tr><th>Time</th><th>Course</th><th>Hall</th><th>Seat</th></tr></thead><tbody>
         {% for allocation in allocations %}<tr><td>{{ allocation.period.starts_at|time:"g:i A" }} – {{ allocation.period.ends_at|time:"g:i A" }}</td><td>{{ allocation.examination.course.code }} — {{ allocation.examination.title }}</td><td>{{ allocation.hall_assignment.hall.name }}</td><td>{{ allocation.assigned_seat_number|default:"No physical seat allocation" }}</td></tr>{% endfor %}
     </tbody></table></div>{% endif %}

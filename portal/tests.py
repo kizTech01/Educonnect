@@ -3888,6 +3888,7 @@ class DashboardAndCourseFlowTests(TestCase):
         self.assertIn(self.student.full_name.encode("utf-8"), response.content)
         self.assertIn(self.free_course.code.encode("utf-8"), response.content)
         self.assertIn(self.paid_course.code.encode("utf-8"), response.content)
+        self.assertIn(b"EXAMINATION CLEARANCE CARD", response.content)
         self.assertIn(b"SESSION", response.content)
         self.assertIn(self.session.name.encode("utf-8"), response.content)
 
