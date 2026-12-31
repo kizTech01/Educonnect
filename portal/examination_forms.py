@@ -10,6 +10,7 @@ from .models import (
     ExaminationConfiguration,
     ExaminationHall,
     ExaminationSeatingRules,
+    ExaminationTimeRange,
 )
 
 
@@ -118,21 +119,35 @@ class ExaminationConfigurationForm(forms.ModelForm):
 class ExaminationSectionForm(forms.Form):
     session = forms.ModelChoiceField(queryset=AcademicSession.objects.none(), label="Examination session")
     exam_date = forms.DateField(widget=forms.DateInput(attrs={"type": "date"}), label="Examination date")
-    section_name = forms.CharField(max_length=80, initial="Section 1", label="Section")
-    starts_at = forms.TimeField(widget=forms.TimeInput(attrs={"type": "time"}), label="Start time")
-    ends_at = forms.TimeField(widget=forms.TimeInput(attrs={"type": "time"}), label="End time")
+    time_range = forms.ModelChoiceField(queryset=ExaminationTimeRange.objects.none(), label="Exam time range")
 
-    def __init__(self, *args, institution, **kwargs):
+    def __init__(self, *args, institution, department, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["session"].queryset = AcademicSession.objects.filter(
             institution_id=institution.pk,
         ).order_by("-is_current", "-name")
+        self.fields["time_range"].queryset = ExaminationTimeRange.objects.filter(
+            institution_id=institution.pk,
+            department_id=department.pk,
+        ).order_by("starts_at", "name")
 
-    def clean_section_name(self):
-        value = " ".join(self.cleaned_data["section_name"].split())
-        if not value:
-            raise ValidationError("Enter a section name or number.")
-        return value
+
+class ExaminationTimeRangeForm(forms.ModelForm):
+    class Meta:
+        model = ExaminationTimeRange
+        fields = ("name", "starts_at", "ends_at")
+        labels = {
+            "name": "Time range name",
+            "starts_at": "Starting time",
+            "ends_at": "Ending time",
+        }
+        widgets = {
+            "starts_at": forms.TimeInput(attrs={"type": "time"}),
+            "ends_at": forms.TimeInput(attrs={"type": "time"}),
+        }
+
+    def clean_name(self):
+        return " ".join(self.cleaned_data["name"].split())
 
     def clean(self):
         cleaned = super().clean()

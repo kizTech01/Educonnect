@@ -4,8 +4,26 @@
 
 {% block dashboard_content %}
 <section class="panel-card">
+    <div class="panel-head"><div><h2>1. Create exam time ranges</h2><p class="muted-note">Set up the time slots your department will use. A time range can be scheduled once per day.</p></div></div>
+    <form method="post" class="form-grid exam-time-range-form">
+        {% csrf_token %}
+        <input type="hidden" name="action" value="create-time-range">
+        {{ time_range_form.non_field_errors }}
+        <label>{{ time_range_form.name.label }}{{ time_range_form.name }}{{ time_range_form.name.errors }}</label>
+        <label>{{ time_range_form.starts_at.label }}{{ time_range_form.starts_at }}{{ time_range_form.starts_at.errors }}</label>
+        <label>{{ time_range_form.ends_at.label }}{{ time_range_form.ends_at }}{{ time_range_form.ends_at.errors }}</label>
+        <div><button type="submit" class="primary-btn">Add time range</button></div>
+    </form>
+    {% if time_ranges %}
+        <div class="table-wrap"><table><thead><tr><th>Time range</th><th>Starts</th><th>Ends</th></tr></thead><tbody>
+            {% for time_range in time_ranges %}<tr><td>{{ time_range.name }}</td><td>{{ time_range.starts_at|time:"g:i A" }}</td><td>{{ time_range.ends_at|time:"g:i A" }}</td></tr>{% endfor %}
+        </tbody></table></div>
+    {% else %}<p class="muted-note">Create a time range before scheduling exams.</p>{% endif %}
+</section>
+
+<section class="panel-card">
     <div class="panel-head">
-        <div><h2>{% if editing_period %}Edit examination section{% else %}Create examination section{% endif %}</h2><p class="muted-note">{{ department.name }} · Add courses and their registered halls, then review allocations before publishing.</p></div>
+        <div><h2>2. Schedule courses for a date and time range</h2><p class="muted-note">{{ department.name }} · Choose a date and a time range, then add courses and their halls. Save another range for this date or choose a different date.</p></div>
         {% if selected_session %}<a class="ghost-btn no-print" href="{% url 'portal:exam-timetable-download' %}?session={{ selected_session.id }}">Download departmental PDF</a>{% endif %}
     </div>
     <form method="post" class="exam-section-form">
@@ -19,9 +37,7 @@
         <div class="form-grid exam-section-fields">
             <label>{{ form.session.label }}{{ form.session }}{{ form.session.errors }}</label>
             <label>{{ form.exam_date.label }}{{ form.exam_date }}{{ form.exam_date.errors }}</label>
-            <label>{{ form.section_name.label }}{{ form.section_name }}{{ form.section_name.errors }}</label>
-            <label>{{ form.starts_at.label }}{{ form.starts_at }}{{ form.starts_at.errors }}</label>
-            <label>{{ form.ends_at.label }}{{ form.ends_at }}{{ form.ends_at.errors }}</label>
+            <label>{{ form.time_range.label }}{{ form.time_range }}{{ form.time_range.errors }}</label>
         </div>
         <button type="button" id="load-exam-options" class="ghost-btn" data-edit-id="{% if editing_period %}{{ editing_period.id }}{% endif %}">Load courses for this session and date</button>
         <h3>Assign courses and halls</h3>
@@ -82,7 +98,7 @@
 </section>
 
 <style>
-.exam-section-form h3{margin:1.5rem 0 .6rem}.exam-section-fields{grid-template-columns:repeat(auto-fit,minmax(160px,1fr));align-items:end}.exam-section-fields label{display:flex;flex-direction:column;gap:.3rem}.course-search{display:flex;flex-direction:column;gap:.3rem;max-width:28rem;margin:.6rem 0}.exam-course-selection{min-width:760px}.exam-course-selection select{min-width:13rem;max-width:22rem}.exam-section-card{padding:1rem 0;border-bottom:1px solid var(--border-color,#ddd)}.exam-section-title{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem}.exam-section-title h3,.exam-section-title p{margin:.2rem 0}.section-actions{display:flex;flex-wrap:wrap;align-items:center;gap:1rem;margin-top:1rem}.section-action-form{display:flex;align-items:center;flex-wrap:wrap;gap:.55rem}.danger-btn{color:#992f2f}.draft-reset-notice{margin:.8rem 0;padding:.8rem 1rem;border-left:4px solid #b9821b;background:rgba(185,130,27,.1)}.draft-reset-confirm{display:block;margin:.4rem 0 1rem}.form-actions{display:flex;gap:.6rem;margin-top:1rem}@media(max-width:640px){.exam-section-title{display:block}.section-actions{align-items:flex-start;flex-direction:column}.section-action-form{align-items:flex-start;flex-direction:column}}
+.exam-section-form h3{margin:1.5rem 0 .6rem}.exam-time-range-form{grid-template-columns:repeat(auto-fit,minmax(160px,1fr));align-items:end}.exam-time-range-form label,.exam-section-fields label{display:flex;flex-direction:column;gap:.3rem}.exam-section-fields{grid-template-columns:repeat(auto-fit,minmax(160px,1fr));align-items:end}.course-search{display:flex;flex-direction:column;gap:.3rem;max-width:28rem;margin:.6rem 0}.exam-course-selection{min-width:760px}.exam-course-selection select{min-width:13rem;max-width:22rem}.exam-section-card{padding:1rem 0;border-bottom:1px solid var(--border-color,#ddd)}.exam-section-title{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem}.exam-section-title h3,.exam-section-title p{margin:.2rem 0}.section-actions{display:flex;flex-wrap:wrap;align-items:center;gap:1rem;margin-top:1rem}.section-action-form{display:flex;align-items:center;flex-wrap:wrap;gap:.55rem}.danger-btn{color:#992f2f}.draft-reset-notice{margin:.8rem 0;padding:.8rem 1rem;border-left:4px solid #b9821b;background:rgba(185,130,27,.1)}.draft-reset-confirm{display:block;margin:.4rem 0 1rem}.form-actions{display:flex;gap:.6rem;margin-top:1rem}@media(max-width:640px){.exam-section-title{display:block}.section-actions{align-items:flex-start;flex-direction:column}.section-action-form{align-items:flex-start;flex-direction:column}}
 </style>
 <script nonce="{{ request.csp_nonce }}">
 (() => {
@@ -101,8 +117,10 @@
             const params = new URLSearchParams();
             const session = document.querySelector('[name="session"]');
             const examDate = document.querySelector('[name="exam_date"]');
+            const timeRange = document.querySelector('[name="time_range"]');
             if (session && session.value) params.set("session", session.value);
             if (examDate && examDate.value) params.set("date", examDate.value);
+            if (timeRange && timeRange.value) params.set("time_range", timeRange.value);
             if (loadButton.dataset.editId) params.set("edit", loadButton.dataset.editId);
             window.location.assign(`${window.location.pathname}?${params.toString()}`);
         });

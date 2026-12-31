@@ -17,6 +17,7 @@ from .models import (
     ExaminationPeriod,
     ExaminationSeat,
     ExaminationSeatingRules,
+    ExaminationTimeRange,
     Faculty,
     Institution,
     ScheduledExamination,
@@ -106,13 +107,17 @@ class ExaminationTimetableWorkflowTests(TestCase):
     def post_section(self, *, officer=None, course, hall, name="Section 1", starts="09:00", ends="12:00", date=None):
         officer = officer or self.officer
         selected_halls = hall if isinstance(hall, (list, tuple)) else [hall]
+        time_range, _ = ExaminationTimeRange.objects.get_or_create(
+            institution=self.institution,
+            department=course.department,
+            name=name,
+            defaults={"starts_at": time.fromisoformat(starts), "ends_at": time.fromisoformat(ends)},
+        )
         payload = {
             "action": "save-section",
             "session": str(self.session.pk),
             "exam_date": (date or self.exam_date).isoformat(),
-            "section_name": name,
-            "starts_at": starts,
-            "ends_at": ends,
+            "time_range": str(time_range.pk),
             "course_ids": [str(course.pk)],
             f"halls_{course.pk}": [str(item.pk) for item in selected_halls],
         }
@@ -127,6 +132,45 @@ class ExaminationTimetableWorkflowTests(TestCase):
             "seat", "hall_assignment", "hall_assignment__group",
         ).get(period=period)
         return allocation
+
+    def test_exam_officer_creates_time_ranges_and_can_schedule_each_once_per_day(self):
+        hall = self.make_hall("Main Hall", 20)
+        self.client.force_login(self.officer)
+        for name, starts_at, ends_at in (
+            ("Morning", "09:00", "12:00"),
+            ("Afternoon", "13:00", "16:00"),
+        ):
+            response = self.client.post(reverse("portal:exam-timetable-manage"), {
+                "action": "create-time-range",
+                "name": name,
+                "starts_at": starts_at,
+                "ends_at": ends_at,
+            })
+            self.assertEqual(response.status_code, 302)
+
+        self.assertEqual(ExaminationTimeRange.objects.filter(department=self.department).count(), 2)
+        morning_course = self.make_course("CSC101")
+        afternoon_course = self.make_course("CSC102")
+        next_day_course = self.make_course("CSC103")
+        self.assertEqual(self.post_section(course=morning_course, hall=hall, name="Morning").status_code, 302)
+        self.assertEqual(self.post_section(course=afternoon_course, hall=hall, name="Afternoon", starts="13:00", ends="16:00").status_code, 302)
+
+        duplicate_course = self.make_course("CSC104")
+        duplicate = self.post_section(course=duplicate_course, hall=hall, name="Morning")
+        self.assertEqual(duplicate.status_code, 200)
+        self.assertContains(duplicate, "time range is already scheduled for this department on this date")
+        self.assertEqual(ExaminationPeriod.objects.filter(department=self.department, exam_date=self.exam_date).count(), 2)
+
+        next_day = self.exam_date + timedelta(days=1)
+        self.assertEqual(self.post_section(course=next_day_course, hall=hall, name="Morning", date=next_day).status_code, 302)
+        self.assertEqual(ExaminationPeriod.objects.filter(department=self.department, time_range__name="Morning").count(), 2)
+
+    def test_venue_menu_has_no_section_filter(self):
+        self.client.force_login(self.officer)
+        response = self.client.get(reverse("portal:exam-venues"), {"session": self.session.pk})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, 'name="section"')
 
     def test_exam_officer_creates_multiple_named_sections_on_the_same_date(self):
         morning = self.make_course("CSC101")
@@ -171,9 +215,7 @@ class ExaminationTimetableWorkflowTests(TestCase):
             "period_id": str(period.pk),
             "session": str(self.session.pk),
             "exam_date": self.exam_date.isoformat(),
-            "section_name": "Section 1",
-            "starts_at": "09:00",
-            "ends_at": "12:00",
+            "time_range": str(period.time_range_id),
             "course_ids": [str(new_course.pk)],
             f"halls_{new_course.pk}": [str(hall.pk)],
         })
@@ -227,9 +269,7 @@ class ExaminationTimetableWorkflowTests(TestCase):
             "period_id": str(period.pk),
             "session": str(self.session.pk),
             "exam_date": self.exam_date.isoformat(),
-            "section_name": "Section 1",
-            "starts_at": "09:00",
-            "ends_at": "12:00",
+            "time_range": str(period.time_range_id),
             "course_ids": [str(new_course.pk)],
             f"halls_{new_course.pk}": [str(hall.pk)],
         }
@@ -307,9 +347,7 @@ class ExaminationTimetableWorkflowTests(TestCase):
             "confirm_draft_reset": "yes",
             "session": str(self.session.pk),
             "exam_date": self.exam_date.isoformat(),
-            "section_name": "Section 1",
-            "starts_at": "09:00",
-            "ends_at": "12:00",
+            "time_range": str(period.time_range_id),
             "course_ids": [str(replacement.pk)],
             f"halls_{replacement.pk}": [str(hall.pk)],
         })
@@ -348,9 +386,7 @@ class ExaminationTimetableWorkflowTests(TestCase):
                 "confirm_draft_reset": "yes",
                 "session": str(self.session.pk),
                 "exam_date": self.exam_date.isoformat(),
-                "section_name": "Section 1",
-                "starts_at": "09:00",
-                "ends_at": "12:00",
+                "time_range": str(period.time_range_id),
                 "course_ids": [str(replacement.pk)],
                 f"halls_{replacement.pk}": [str(hall.pk)],
             })
@@ -361,6 +397,70 @@ class ExaminationTimetableWorkflowTests(TestCase):
         self.assertTrue(ExaminationGroup.objects.filter(pk=group_id).exists())
         self.assertTrue(ScheduledExamination.objects.filter(period=period, course=old_course).exists())
         self.assertFalse(ScheduledExamination.objects.filter(period=period, course=replacement).exists())
+
+    def test_removing_section_rolls_back_cleanup_when_audit_write_fails(self):
+        from unittest.mock import patch
+        from django.core.exceptions import ValidationError
+
+        course = self.make_course("CSC101")
+        hall = self.make_hall("Main Hall", 10)
+        self.register(course, 1)
+        self.post_section(course=course, hall=hall)
+        period = ExaminationPeriod.objects.get(department=self.department, exam_date=self.exam_date)
+        allocation = self.generate_draft_for(period)
+        group_id = allocation.hall_assignment.group_id
+        assignment_id = allocation.hall_assignment_id
+
+        with patch.object(ExamAllocationAudit, "save", side_effect=ValidationError("forced audit failure")):
+            response = self.client.post(reverse("portal:exam-timetable-manage"), {
+                "action": "delete-section",
+                "period_id": str(period.pk),
+                "confirm_remove": "yes",
+            })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "forced audit failure")
+        self.assertTrue(ExaminationPeriod.objects.filter(pk=period.pk).exists())
+        self.assertTrue(StudentExamAllocation.objects.filter(pk=allocation.pk, is_published=False).exists())
+        self.assertTrue(ExaminationGroup.objects.filter(pk=group_id).exists())
+        self.assertTrue(ExaminationHallAssignment.objects.filter(pk=assignment_id).exists())
+        self.assertTrue(ScheduledExamination.objects.filter(period=period, course=course).exists())
+
+    def test_cleanup_rejects_hall_assignments_linked_to_another_section(self):
+        from .examination_services import generate_period_allocations
+
+        first_course = self.make_course("CSC101")
+        second_course = self.make_course("CSC102")
+        hall = self.make_hall("Main Hall", 10)
+        self.register(first_course, 1)
+        self.register(second_course, 1, prefix="second-csc")
+        self.post_section(course=first_course, hall=hall, name="Section 1", starts="09:00", ends="12:00")
+        self.post_section(course=second_course, hall=hall, name="Section 2", starts="13:00", ends="16:00")
+        first_period = ExaminationPeriod.objects.get(department=self.department, section_name="Section 1")
+        second_period = ExaminationPeriod.objects.get(department=self.department, section_name="Section 2")
+        first_allocation = self.generate_draft_for(first_period)
+        second_allocation = self.generate_draft_for(second_period)
+        second_group = second_period.groups.get()
+
+        # Simulate malformed legacy data. Deleting the first section's group
+        # must not cascade through an assignment that now points to the second
+        # section's group.
+        ExaminationHallAssignment.objects.filter(pk=first_allocation.hall_assignment_id).update(group=second_group)
+
+        response = self.client.post(reverse("portal:exam-timetable-manage"), {
+            "action": "delete-section",
+            "period_id": str(first_period.pk),
+            "confirm_remove": "yes",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "linked outside its department or institution")
+        self.assertTrue(ExaminationPeriod.objects.filter(pk=first_period.pk).exists())
+        self.assertTrue(ExaminationPeriod.objects.filter(pk=second_period.pk).exists())
+        self.assertTrue(StudentExamAllocation.objects.filter(pk=first_allocation.pk, is_published=False).exists())
+        self.assertTrue(StudentExamAllocation.objects.filter(pk=second_allocation.pk, is_published=False).exists())
+        self.assertTrue(ExaminationGroup.objects.filter(pk=second_group.pk).exists())
+        self.assertTrue(ExaminationHallAssignment.objects.filter(pk=first_allocation.hall_assignment_id).exists())
 
     def test_exam_officer_cannot_remove_another_department_or_institution_section(self):
         from .examination_services import generate_period_allocations
@@ -469,7 +569,22 @@ class ExaminationTimetableWorkflowTests(TestCase):
     def test_officer_cannot_assign_another_department_course(self):
         foreign_course = self.make_course("MTH101", self.other_department)
         hall = self.make_hall("Main Hall", 20)
-        response = self.post_section(course=foreign_course, hall=hall)
+        time_range = ExaminationTimeRange.objects.create(
+            institution=self.institution,
+            department=self.department,
+            name="Morning",
+            starts_at=time.fromisoformat("09:00"),
+            ends_at=time.fromisoformat("12:00"),
+        )
+        self.client.force_login(self.officer)
+        response = self.client.post(reverse("portal:exam-timetable-manage"), {
+            "action": "save-section",
+            "session": str(self.session.pk),
+            "exam_date": self.exam_date.isoformat(),
+            "time_range": str(time_range.pk),
+            "course_ids": [str(foreign_course.pk)],
+            f"halls_{foreign_course.pk}": [str(hall.pk)],
+        })
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "not eligible for this session and department")

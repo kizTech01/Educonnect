@@ -1059,24 +1059,73 @@ def discard_unpublished_section_allocations(period, *, institution_id, departmen
     if period.institution_id != institution_id or period.department_id != department_id:
         raise ValidationError("This examination section is outside your institution or department.")
 
-    if period.status == ExaminationPeriod.Status.PUBLISHED or period.allocations.filter(is_published=True).exists():
+    if period.status == ExaminationPeriod.Status.PUBLISHED:
         raise ValidationError("Published examination allocations cannot be removed through this operation.")
 
-    # A group belongs to the entire section. Refuse legacy mixed-department or
-    # mismatched-institution data instead of deleting records another owner may
-    # still depend on.
-    if period.examinations.exclude(institution_id=institution_id).exists():
+    linked_allocations = StudentExamAllocation.objects.filter(
+        Q(period_id=period.pk)
+        | Q(examination__period_id=period.pk)
+        | Q(hall_assignment__group__period_id=period.pk)
+        | Q(hall_assignment__examination__period_id=period.pk),
+    ).distinct()
+    if linked_allocations.filter(is_published=True).exists():
+        raise ValidationError("Published examination allocations cannot be removed through this operation.")
+
+    # Section groups cascade to their hall assignments. Check both sides of
+    # that relationship first: legacy or damaged rows can point an assignment
+    # at a different section's group or examination, and deleting either side
+    # would otherwise reach records the officer does not own.
+    if period.examinations.exclude(
+        institution_id=institution_id,
+        course__institution_id=institution_id,
+    ).exists():
         raise ValidationError("This section contains examination records outside your institution.")
     if period.examinations.exclude(course__department_id=department_id).exists():
         raise ValidationError("This section contains courses outside your assigned department.")
-    if period.allocations.exclude(institution_id=institution_id).exists():
+
+    groups = ExaminationGroup.objects.filter(period_id=period.pk)
+    if groups.exclude(institution_id=institution_id).exists():
+        raise ValidationError("This section contains examination groups outside your institution.")
+
+    linked_assignments = ExaminationHallAssignment.objects.filter(
+        Q(group__period_id=period.pk) | Q(examination__period_id=period.pk),
+    ).distinct()
+    if linked_assignments.exclude(
+        institution_id=institution_id,
+        group__period_id=period.pk,
+        examination__period_id=period.pk,
+        examination__institution_id=institution_id,
+        examination__course__institution_id=institution_id,
+        examination__course__department_id=department_id,
+        hall__institution_id=institution_id,
+    ).exists():
+        raise ValidationError("This section contains hall-group records linked outside its department or institution.")
+
+    if linked_allocations.exclude(
+        institution_id=institution_id,
+        examination__institution_id=institution_id,
+        examination__course__institution_id=institution_id,
+        student__institution_id=institution_id,
+    ).exists():
         raise ValidationError("This section contains allocations outside your institution.")
+    if linked_allocations.exclude(examination__course__department_id=department_id).exists():
+        raise ValidationError("This section contains allocations outside your assigned department.")
+    if linked_allocations.exclude(
+        period_id=period.pk,
+        examination__period_id=period.pk,
+        hall_assignment__group__period_id=period.pk,
+        hall_assignment__examination_id=F("examination_id"),
+    ).exists():
+        raise ValidationError("This section contains allocations linked to another examination section.")
 
     draft_allocations = StudentExamAllocation.objects.filter(
         institution_id=institution_id,
         period_id=period.pk,
         is_published=False,
+        examination__period_id=period.pk,
         examination__course__department_id=department_id,
+        hall_assignment__group__period_id=period.pk,
+        hall_assignment__examination_id=F("examination_id"),
     )
     allocation_count = draft_allocations.count()
     draft_allocations.delete()

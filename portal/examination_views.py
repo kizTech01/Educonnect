@@ -22,6 +22,7 @@ from .examination_forms import (
     ExaminationHallForm,
     ExaminationSectionForm,
     ExaminationSeatingRulesForm,
+    ExaminationTimeRangeForm,
 )
 from .examination_services import (
     card_for_student_day,
@@ -41,6 +42,7 @@ from .models import (
     ExaminationHallAssignment,
     ExaminationPeriod,
     ExaminationSeatingRules,
+    ExaminationTimeRange,
     AcademicSession,
     Course,
     Department,
@@ -406,6 +408,8 @@ def _validate_section_halls_and_candidates(*, courses, session, exam_date, start
 def examination_timetable_manage(request):
     institution = request.user.institution
     department = _exam_officer_department(request.user)
+    action = request.POST.get("action", "save-section") if request.method == "POST" else ""
+    creating_time_range = request.method == "POST" and action == "create-time-range"
     periods_for_department = ExaminationPeriod.objects.filter(
         institution_id=institution.pk,
         department=department,
@@ -423,9 +427,7 @@ def examination_timetable_manage(request):
         initial = {
             "session": editing_period.academic_session_id,
             "exam_date": editing_period.exam_date,
-            "section_name": editing_period.section_name,
-            "starts_at": editing_period.starts_at,
-            "ends_at": editing_period.ends_at,
+            "time_range": editing_period.time_range_id,
         }
         if request.method == "GET":
             initial["session"] = request.GET.get("session") or initial["session"]
@@ -436,16 +438,35 @@ def examination_timetable_manage(request):
                 institution_id=institution.pk, is_current=True,
             ).values_list("pk", flat=True).first(),
             "exam_date": request.GET.get("date") or "",
-            "section_name": "Section 1",
+            "time_range": request.GET.get("time_range") or "",
         }
     form = ExaminationSectionForm(
-        request.POST if request.method == "POST" else None,
+        request.POST if request.method == "POST" and not creating_time_range else None,
         institution=institution,
+        department=department,
         initial=initial,
     )
+    time_range_form = ExaminationTimeRangeForm(request.POST if creating_time_range else None)
 
-    if request.method == "POST":
-        action = request.POST.get("action", "save-section")
+    if request.method == "POST" and creating_time_range:
+        try:
+            if not time_range_form.is_valid():
+                raise ValidationError(_form_errors(time_range_form))
+            with transaction.atomic():
+                Institution.objects.select_for_update().get(pk=institution.pk)
+                time_range = time_range_form.save(commit=False)
+                time_range.institution = institution
+                time_range.department = department
+                time_range.full_clean()
+                time_range.save()
+            messages.success(request, f"The {time_range.name} time range is ready to schedule.")
+            return redirect("portal:exam-timetable-manage")
+        except (ValidationError, IntegrityError) as exc:
+            error_text = "; ".join(exc.messages) if isinstance(exc, ValidationError) else "A time range with these details already exists. Refresh and try again."
+            time_range_form.add_error(None, error_text)
+            messages.error(request, error_text)
+
+    elif request.method == "POST":
         discarded_allocation_count = 0
         try:
             if action == "delete-section":
@@ -530,9 +551,10 @@ def examination_timetable_manage(request):
 
             session = form.cleaned_data["session"]
             exam_date = form.cleaned_data["exam_date"]
-            section_name = form.cleaned_data["section_name"]
-            starts_at = form.cleaned_data["starts_at"]
-            ends_at = form.cleaned_data["ends_at"]
+            time_range = form.cleaned_data["time_range"]
+            section_name = time_range.name
+            starts_at = time_range.starts_at
+            ends_at = time_range.ends_at
             course_id_values = request.POST.getlist("course_ids")
             if not course_id_values:
                 raise ValidationError("Select at least one course for this section.")
@@ -563,6 +585,16 @@ def examination_timetable_manage(request):
 
             with transaction.atomic():
                 Institution.objects.select_for_update().get(pk=institution.pk)
+                time_range = ExaminationTimeRange.objects.select_for_update().filter(
+                    pk=time_range.pk,
+                    institution_id=institution.pk,
+                    department_id=department.pk,
+                ).first()
+                if not time_range:
+                    raise ValidationError("Choose a time range assigned to your department.")
+                section_name = time_range.name
+                starts_at = time_range.starts_at
+                ends_at = time_range.ends_at
                 target_period = None
                 if edit_id:
                     target_period = get_object_or_404(
@@ -583,24 +615,22 @@ def examination_timetable_manage(request):
                         institution_id=institution.pk,
                         department_id=department.pk,
                     )
-                else:
-                    target_period = ExaminationPeriod.objects.select_for_update().filter(
-                        institution_id=institution.pk,
-                        department=department,
-                        academic_session=session,
-                        exam_date=exam_date,
-                        starts_at=starts_at,
-                        ends_at=ends_at,
-                    ).first()
-                    if target_period and target_period.section_name.casefold() != section_name.casefold():
-                        raise ValidationError("A section already uses this time. Edit that section instead of creating a duplicate.")
-                    if target_period and (target_period.status == ExaminationPeriod.Status.PUBLISHED or target_period.allocations.filter(is_published=True).exists()):
-                        raise ValidationError("Published examination allocations cannot be removed through this operation.")
-                    if target_period and target_period.allocations.exists():
-                        raise ValidationError("The matching section already has draft allocations. Open the section with Edit and confirm the draft allocation reset.")
+
+                scheduled_range = periods_for_department.select_for_update().filter(
+                    exam_date=exam_date,
+                    time_range=time_range,
+                )
+                if target_period:
+                    scheduled_range = scheduled_range.exclude(pk=target_period.pk)
+                if scheduled_range.exists():
+                    raise ValidationError(
+                        f"The {time_range.name} time range is already scheduled for this department on this date. "
+                        "Choose another time range or date."
+                    )
 
                 if target_period:
                     target_period.exam_date = exam_date
+                    target_period.time_range = time_range
                     target_period.starts_at = starts_at
                     target_period.ends_at = ends_at
                     target_period.section_name = section_name
@@ -613,6 +643,7 @@ def examination_timetable_manage(request):
                         department=department,
                         academic_session=session,
                         exam_date=exam_date,
+                        time_range=time_range,
                         section_name=section_name,
                         starts_at=starts_at,
                         ends_at=ends_at,
@@ -681,6 +712,8 @@ def examination_timetable_manage(request):
                     old_value={"course_ids": sorted(previous_course_ids)},
                     new_value={
                         "department_id": department.pk,
+                        "time_range_id": time_range.pk,
+                        "time_range_name": time_range.name,
                         "section_name": section_name,
                         "exam_date": exam_date.isoformat(),
                         "starts_at": starts_at.strftime("%H:%M"),
@@ -787,6 +820,11 @@ def examination_timetable_manage(request):
         selected_session=selected_session,
         selected_date=selected_date,
         form=form,
+        time_range_form=time_range_form,
+        time_ranges=ExaminationTimeRange.objects.filter(
+            institution_id=institution.pk,
+            department_id=department.pk,
+        ).order_by("starts_at", "name"),
         editing_draft_allocation_count=(
             editing_period.allocations.filter(is_published=False).count() if editing_period else 0
         ),
@@ -886,12 +924,9 @@ def examination_venues(request):
             messages.error(request, "Choose a valid examination date.")
         if parsed_date:
             filtered_periods = filtered_periods.filter(exam_date=parsed_date)
-    section_filter = request.GET.get("section", "").strip()
     course_filter = request.GET.get("course", "").strip()
     hall_filter = request.GET.get("hall", "").strip()
     search = request.GET.get("search", "").strip()
-    if section_filter:
-        filtered_periods = filtered_periods.filter(section_name__icontains=section_filter)
     if course_filter:
         filtered_periods = filtered_periods.filter(
             Q(examinations__course__code__icontains=course_filter)
@@ -963,7 +998,6 @@ def examination_venues(request):
         department=department,
         date_options=date_options,
         selected_date=selected_date,
-        section_filter=section_filter,
         course_filter=course_filter,
         hall_filter=hall_filter,
         search=search,

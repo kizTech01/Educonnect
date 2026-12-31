@@ -3604,6 +3604,45 @@ class ExaminationTimetableUpload(TimeStampedModel):
             raise ValidationError({"uploaded_by": "The uploader must belong to this institution."})
 
 
+class ExaminationTimeRange(TimeStampedModel):
+    """A department-owned exam slot that can be assigned to one date at a time."""
+
+    department = models.ForeignKey(
+        Department,
+        on_delete=models.PROTECT,
+        related_name="examination_time_ranges",
+    )
+    name = models.CharField(max_length=80)
+    starts_at = models.TimeField()
+    ends_at = models.TimeField()
+
+    class Meta:
+        ordering = ["starts_at", "name", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["institution", "department", "name"],
+                name="unique_exam_time_range_name",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(ends_at__gt=models.F("starts_at")),
+                name="exam_range_end_after_start",
+            ),
+        ]
+        indexes = [models.Index(fields=["institution", "department", "starts_at"])]
+
+    def clean(self):
+        errors = {}
+        if self.department_id and self.institution_id and self.department.institution_id != self.institution_id:
+            errors["department"] = "The time range department must belong to this institution."
+        if self.starts_at and self.ends_at and self.ends_at <= self.starts_at:
+            errors["ends_at"] = "The examination end time must be later than its start time."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.name} ({self.starts_at:%H:%M}–{self.ends_at:%H:%M})"
+
+
 class ExaminationPeriod(TimeStampedModel):
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
@@ -3618,6 +3657,13 @@ class ExaminationPeriod(TimeStampedModel):
         on_delete=models.PROTECT,
         related_name="examination_periods",
         help_text="Department that owns this section. Null is retained for legacy institution-wide timetables.",
+    )
+    time_range = models.ForeignKey(
+        ExaminationTimeRange,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="periods",
     )
     timetable_upload = models.ForeignKey(ExaminationTimetableUpload, null=True, blank=True, on_delete=models.SET_NULL, related_name="periods")
     exam_date = models.DateField()
@@ -3634,6 +3680,11 @@ class ExaminationPeriod(TimeStampedModel):
                 fields=["institution", "department", "academic_session", "exam_date", "starts_at", "ends_at"],
                 name="unique_exam_period_per_department_session",
             ),
+            models.UniqueConstraint(
+                fields=["institution", "department", "exam_date", "time_range"],
+                condition=models.Q(time_range__isnull=False),
+                name="unique_exam_day_time_range",
+            ),
         ]
         indexes = [
             models.Index(fields=["institution", "exam_date", "status"]),
@@ -3647,6 +3698,11 @@ class ExaminationPeriod(TimeStampedModel):
             raise ValidationError({"academic_session": "The academic session must belong to this institution."})
         if self.department_id and self.institution_id and self.department.institution_id != self.institution_id:
             raise ValidationError({"department": "The department must belong to this institution."})
+        if self.time_range_id:
+            if self.time_range.institution_id != self.institution_id:
+                raise ValidationError({"time_range": "The time range must belong to this institution."})
+            if self.time_range.department_id != self.department_id:
+                raise ValidationError({"time_range": "The time range must belong to this department."})
 
 
 class ScheduledExamination(TimeStampedModel):
