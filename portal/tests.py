@@ -1753,6 +1753,15 @@ class DashboardAndCourseFlowTests(TestCase):
         self.assertTrue(course.curriculum_entries.filter(
             curriculum__programme=programme,
         ).exists())
+        self.assertIn(programme, form.fields["programmes"].queryset)
+
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse("portal:admin-courses"))
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(any(
+            item["id"] == programme.id and item["department__name"] == other_department.name
+            for item in response.context["course_programmes"]
+        ))
 
     def test_student_course_filter_rejects_another_department(self):
         other_department = Department.objects.create(name="Mathematics", code="MTH")

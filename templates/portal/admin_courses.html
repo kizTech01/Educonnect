@@ -15,7 +15,7 @@
             <label>Course title {{ form.title }} {{ form.title.errors }}</label>
             <label>Course code {{ form.code }} {{ form.code.errors }}</label>
             <label>Lecturer {{ form.lecturer }} {{ form.lecturer.errors }}</label>
-            <label id="course-programmes-field" {% if not form.department.value %}hidden{% endif %}>Programme(s) {{ form.programmes }} {{ form.programmes.errors }}<small class="muted-note">Choose from programmes in the selected department. Leave empty for a department-wide course.</small></label>
+            <label id="course-programmes-field" {% if not form.department.value %}hidden{% endif %}>Programme(s) {{ form.programmes }} {{ form.programmes.errors }}<small class="muted-note">Choose programmes from any department in this institution to share the course. Leave empty for a department-wide course.</small></label>
             <label>Level {{ form.level }} {{ form.level.errors }}</label>
             <label>Semester {{ form.semester }} {{ form.semester.errors }}</label>
             <label>Course file {{ form.file }} {{ form.file.errors }}</label>
@@ -26,7 +26,7 @@
             {% else %}
                 <p class="muted-note">Paid courses are disabled by the institution administrator. New courses are saved as free.</p>
             {% endif %}
-            <p class="muted-note">The selected department owns this course, so only one of its lecturers can teach it. Select programmes from that department to limit the course to those programmes. Leave programmes empty for a department-wide course.</p>
+            <p class="muted-note">The selected department owns this course, so only one of its lecturers can teach it. You can share it with programmes in other departments at this institution. Leave programmes empty for a department-wide course.</p>
             <button type="submit" class="primary-btn">Save Course</button>
         </form>
     </div>
@@ -157,14 +157,14 @@
     programmes.replaceChildren();
     programmes.disabled = !chosenDepartment;
     if (!chosenDepartment) return;
-    const matching = items.filter(item => String(item.department_id) === chosenDepartment);
+    const matching = items;
     if (!matching.length) {
-      programmes.add(new Option("No programmes in this department", ""));
+      programmes.add(new Option("No programmes in this institution", ""));
       programmes.disabled = true;
       return;
     }
     matching.forEach(item => {
-      programmes.add(new Option(`${item.name} (${item.code})`, item.id, selected.has(String(item.id)), selected.has(String(item.id))));
+      programmes.add(new Option(`${item.name} (${item.code}) — ${item["department__name"]}`, item.id, selected.has(String(item.id)), selected.has(String(item.id))));
     });
     selected = new Set(Array.from(programmes.selectedOptions).map(option => option.value));
   };

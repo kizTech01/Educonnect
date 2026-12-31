@@ -586,12 +586,19 @@ class CourseForm(CoursePricingMixin, StyledModelForm):
         if not selected_department and self.instance.department_id:
             selected_department = self.instance.department_id
         if selected_department:
-            self.fields["programmes"].queryset = Programme.objects.select_related("department").filter(
-                department_id=selected_department,
-                is_active=True,
-            )
+            department_queryset = Department.objects.filter(pk=selected_department)
             if institution is not None:
-                self.fields["programmes"].queryset = self.fields["programmes"].queryset.filter(institution=institution)
+                department_queryset = department_queryset.filter(institution=institution)
+            selected_department_record = department_queryset.only("institution_id").first()
+            if selected_department_record:
+                # A catalogue course is owned by one department, but it may be
+                # shared through programme curricula across departments in the
+                # same institution. Resolve the tenant from the selected owner
+                # department, never from an untrusted programme ID in the POST.
+                self.fields["programmes"].queryset = Programme.objects.select_related("department").filter(
+                    institution_id=selected_department_record.institution_id,
+                    is_active=True,
+                ).order_by("department__name", "name")
             lecturer_queryset = User.objects.filter(
                 role=User.Role.LECTURER,
                 department_id=selected_department,
@@ -609,8 +616,8 @@ class CourseForm(CoursePricingMixin, StyledModelForm):
         programmes = cleaned.get("programmes")
         if programmes and not department:
             self.add_error("programmes", "Select the department before choosing its programmes.")
-        elif department and programmes and programmes.exclude(department=department).exists():
-            self.add_error("programmes", "Every selected programme must belong to the selected department.")
+        elif department and programmes and programmes.exclude(institution_id=department.institution_id).exists():
+            self.add_error("programmes", "Every selected programme must belong to the same institution as the course department.")
         lecturer = cleaned.get("lecturer")
         if lecturer and (not department or lecturer.department_id != department.id):
             self.add_error("lecturer", "Choose a lecturer in the selected department.")

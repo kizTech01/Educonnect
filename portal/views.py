@@ -7129,7 +7129,9 @@ def admin_courses(request):
         edit_form=edit_form,
         courses=courses,
         paid_courses_enabled=institution.paid_courses_enabled,
-        course_programmes=list(Programme.objects.filter(institution=institution, is_active=True).values("id", "name", "code", "department_id")),
+        course_programmes=list(Programme.objects.filter(institution=institution, is_active=True).values(
+            "id", "name", "code", "department_id", "department__name",
+        )),
         course_lecturers=list(User.objects.filter(
             institution=institution,
             role=User.Role.LECTURER,
